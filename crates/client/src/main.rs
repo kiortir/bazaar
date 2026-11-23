@@ -15,6 +15,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         kiotalk_core::APP_NAME,
         options,
-        Box::new(|_cc| Ok(Box::new(app::App::new()))),
+        Box::new(|cc| {
+            // Стандартное Ctrl+Q закрывало бы окно в обход вопроса о записи.
+            cc.egui_ctx.options_mut(|options| options.quit_shortcuts.clear());
+            Ok(Box::new(app::App::new()))
+        }),
     )
 }

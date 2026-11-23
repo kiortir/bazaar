@@ -1,20 +1,30 @@
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::Context;
-use futures_util::StreamExt;
 use kiotalk_core::invite::{parse, service_base};
+use kiotalk_core::recording::InterruptReason;
 use livekit::e2ee::{
     E2eeOptions, EncryptionType,
     key_provider::{KeyProvider, KeyProviderOptions},
 };
 use livekit::prelude::*;
-use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use tokio::sync::mpsc;
 
-use crate::api;
+use crate::{
+    api,
+    recording_indicator::{self, Recorders, Signal},
+    recorder::Recorder,
+};
 
 /// Так часто обновляется список устройств: так подхватываются наушники, подключённые во встрече.
 const DEVICES_REFRESH: Duration = Duration::from_secs(2);
+/// Пока идёт запись, сообщение о ней повторяется так часто: его получают вошедшие позже
+/// и переподключившиеся участники.
+const ANNOUNCE: Duration = Duration::from_secs(5);
 
 /// Так SDK 0.12 показывает отказ сервера на рукопожатии. Сервер LiveKit отвечает 500, когда комната
 /// заполнена, и причину не передаёт (`ErrMaxParticipantsExceeded`, `pkg/rtc/errors.go` сервера).
@@ -42,8 +52,23 @@ pub enum SessionCommand {
     SelectMicrophone(String),
     /// Переключает устройство вывода.
     SelectOutput(String),
-    /// Выходит из встречи.
+    /// Начинает запись встречи в новую папку внутри `parent`.
+    StartRecording { parent: PathBuf },
+    /// Заканчивает запись.
+    StopRecording,
+    /// Выходит из встречи; идущая запись закрывается до выхода.
     Leave,
+}
+
+/// Запись на этом компьютере — то, что показывает окно встречи.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingState {
+    /// Записи нет.
+    Idle,
+    /// Идёт запись; в значении — папка с файлами.
+    Active(PathBuf),
+    /// Запись закончилась; в значении — папка с готовыми файлами.
+    Finished(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +101,9 @@ pub enum UiEvent {
         microphone: Option<String>,
         output: Option<String>,
     },
+    Recording(RecordingState),
+    /// Кто из остальных участников пишет встречу, в порядке появления.
+    Recorders(Vec<String>),
     /// Сообщение во встрече, не мешающее её продолжать: микрофон недоступен, устройство не переключилось.
     Notice(String),
     /// Встреча закончилась: участник вышел сам (`notice` пуста) или соединение оборвалось.
@@ -174,9 +202,14 @@ async fn run(
     let mut remote_rows: Vec<ParticipantRow> = Vec::new();
     let mut microphone: Option<String> = None;
     let mut output: Option<String> = None;
+    let mut recording: Option<Recorder> = None;
+    let mut recorders = Recorders::default();
+    // Передатчик живёт, пока работает сессия: приёмник не закрывается, когда записи нет.
+    let (interrupted_tx, mut interrupted_rx) = mpsc::unbounded_channel();
 
     let mut devices_tick =
         tokio::time::interval_at(tokio::time::Instant::now() + DEVICES_REFRESH, DEVICES_REFRESH);
+    let mut announce_tick = tokio::time::interval(ANNOUNCE);
     let mut devices_now = device_lists(audio.as_ref());
     let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
 
@@ -189,6 +222,11 @@ async fn run(
                 &speaking,
                 &remote_rows,
             ));
+        };
+    }
+    macro_rules! send_recorders {
+        () => {
+            let _ = tx.send(UiEvent::Recorders(recorders.names()));
         };
     }
 
@@ -219,14 +257,24 @@ async fn run(
                         send_participants!();
                     }
                     RoomEvent::ParticipantConnected(participant) => {
-                        upsert_row(&mut remote_rows, &participant.identity().to_string(), &participant.name());
+                        let identity = participant.identity().to_string();
+                        upsert_row(&mut remote_rows, &identity, &participant.name());
+                        if let Some(recording) = &mut recording {
+                            recording.joined(&identity, &participant.name());
+                        }
                         send_participants!();
                     }
                     RoomEvent::ParticipantDisconnected(participant) => {
                         let identity = participant.identity().to_string();
                         remote_rows.retain(|row| row.identity != identity);
                         speaking.remove(&identity);
+                        // Пишущий вышел: его индикатор больше не показывают.
+                        recorders.stopped(&identity);
+                        if let Some(recording) = &mut recording {
+                            recording.left(&identity);
+                        }
                         send_participants!();
+                        send_recorders!();
                     }
                     RoomEvent::TrackPublished { publication, participant } => {
                         let active = !publication.is_muted();
@@ -237,6 +285,11 @@ async fn run(
                     RoomEvent::TrackUnpublished { publication, participant } => {
                         let identity = participant.identity().to_string();
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), false);
+                        if publication.source() == TrackSource::Microphone {
+                            if let Some(recording) = &mut recording {
+                                recording.detach(&identity);
+                            }
+                        }
                         send_participants!();
                     }
                     RoomEvent::TrackMuted { publication, participant } => {
@@ -250,30 +303,45 @@ async fn run(
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
                         send_participants!();
                     }
-                    RoomEvent::LocalTrackPublished { publication, .. }
-                    | RoomEvent::LocalTrackRepublished { publication, .. }
+                    RoomEvent::LocalTrackPublished { publication, track, .. }
+                    | RoomEvent::LocalTrackRepublished { publication, track, .. }
                         if publication.source() == TrackSource::Microphone => {
                         published = Some(publication.sid());
+                        if let (Some(recording), LocalTrack::Audio(track)) = (&mut recording, track) {
+                            recording.capture(&local_identity, track.rtc_track());
+                        }
                     }
                     RoomEvent::LocalTrackUnpublished { publication, .. }
                         if publication.source() == TrackSource::Microphone => {
                         published = None;
+                        if let Some(recording) = &mut recording {
+                            recording.detach(&local_identity);
+                        }
                     }
-                    RoomEvent::TrackSubscribed { track, participant, .. } => {
-                        // Отладочный журнал: число декодированных кадров показывает, что расшифровка идёт.
-                        if let RemoteTrack::Audio(audio_track) = track {
+                    RoomEvent::TrackSubscribed { track, publication, participant, .. } => {
+                        if publication.source() == TrackSource::Microphone {
+                            if let (Some(recording), RemoteTrack::Audio(track)) = (&mut recording, track) {
+                                recording.capture(&participant.identity().to_string(), track.rtc_track());
+                            }
+                        }
+                    }
+                    RoomEvent::TrackUnsubscribed { publication, participant, .. } => {
+                        if publication.source() == TrackSource::Microphone {
+                            if let Some(recording) = &mut recording {
+                                recording.detach(&participant.identity().to_string());
+                            }
+                        }
+                    }
+                    RoomEvent::DataReceived { payload, topic, participant: Some(participant), .. } => {
+                        if let Some((signal, name)) =
+                            recording_indicator::parse(topic.as_deref(), &payload, &participant.name())
+                        {
                             let identity = participant.identity().to_string();
-                            let mut stream = NativeAudioStream::new(audio_track.rtc_track(), 48_000, 1);
-                            tokio::spawn(async move {
-                                let (mut count, mut report_at) = (0u64, 2_400u64);
-                                while let Some(_frame) = stream.next().await {
-                                    count += 1;
-                                    if count == report_at {
-                                        log::debug!("кадры {identity}: {count}");
-                                        report_at += 2_400;
-                                    }
-                                }
-                            });
+                            match signal {
+                                Signal::Started => recorders.started(&identity, &name),
+                                Signal::Stopped => recorders.stopped(&identity),
+                            }
+                            send_recorders!();
                         }
                     }
                     // Событие несёт тип из протокола; свой тип SDK получается из него через `Into`.
@@ -331,7 +399,46 @@ async fn run(
                         devices_now = device_lists(audio.as_ref());
                         let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
                     }
+                    SessionCommand::StartRecording { parent } => {
+                        if recording.is_none() {
+                            match Recorder::start(&room, &remote_rows, &parent, interrupted_tx.clone()) {
+                                Ok(recorder) => {
+                                    announce(&room, Signal::Started);
+                                    let state = RecordingState::Active(recorder.folder().to_path_buf());
+                                    let _ = tx.send(UiEvent::Recording(state));
+                                    recording = Some(recorder);
+                                }
+                                Err(error) => {
+                                    log::warn!("запись не началась: {error}");
+                                    let _ = tx.send(UiEvent::Notice(format!("Не удалось начать запись: {error}")));
+                                }
+                            }
+                        }
+                    }
+                    SessionCommand::StopRecording => {
+                        if let Some(recorder) = recording.take() {
+                            announce(&room, Signal::Stopped);
+                            stop_recording(recorder, &tx).await;
+                        }
+                    }
                 }
+            }
+            // Писатель сам закончил запись: прервал из-за ошибки или упал. Файлы уже закрыты.
+            interrupted = interrupted_rx.recv() => {
+                let active = recording.take();
+                let (reason, folder) = match interrupted {
+                    Some(interrupted) => (interrupted.reason, interrupted.folder),
+                    None => {
+                        log::error!("писатель записи остановился без сообщения");
+                        (
+                            InterruptReason::WriteError,
+                            active.map_or_else(PathBuf::new, |recorder| recorder.folder().to_path_buf()),
+                        )
+                    }
+                };
+                announce(&room, Signal::Stopped);
+                let _ = tx.send(UiEvent::Recording(RecordingState::Finished(folder.clone())));
+                let _ = tx.send(UiEvent::Notice(interruption_notice(reason, &folder)));
             }
             _ = devices_tick.tick() => {
                 let lists = device_lists(audio.as_ref());
@@ -340,9 +447,22 @@ async fn run(
                     let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
                 }
             }
+            // Повтор сообщает о записи тем, кто вошёл позже или переподключился.
+            _ = announce_tick.tick() => {
+                if recording.is_some() {
+                    announce(&room, Signal::Started);
+                }
+            }
         }
     };
 
+    // Запись закрывается до выхода из комнаты: участники успевают получить «запись остановлена».
+    if let Some(recorder) = recording.take() {
+        announce(&room, Signal::Stopped);
+        if let Err(error) = recorder.stop().await {
+            log::warn!("запись: {error}");
+        }
+    }
     let _ = room.close().await;
     drop(audio);
     let notice = match end {
@@ -371,6 +491,44 @@ fn disconnected_end(reason: DisconnectReason) -> End {
             End::Lost(CONNECTION_LOST.to_string())
         }
     }
+}
+
+/// Посылает всем остальным сообщение о записи. Отправка уходит в отдельную задачу: при обрыве
+/// связи канал данных может долго не открываться, а цикл сессии не должен этого ждать.
+fn announce(room: &Room, signal: Signal) {
+    let participant = room.local_participant();
+    let packet = recording_indicator::message(signal, &participant.name());
+    tokio::spawn(async move {
+        if let Err(error) = participant.publish_data(packet).await {
+            log::warn!("сообщение о записи не ушло: {error}");
+        }
+    });
+}
+
+/// Заканчивает запись и сообщает окну, где лежат файлы.
+async fn stop_recording(recorder: Recorder, tx: &mpsc::UnboundedSender<UiEvent>) {
+    let folder = recorder.folder().to_path_buf();
+    let finished = UiEvent::Recording(RecordingState::Finished(folder.clone()));
+    match recorder.stop().await {
+        Ok(()) => {
+            let _ = tx.send(finished);
+            let _ = tx.send(UiEvent::Notice(format!("Запись сохранена: {}", folder.display())));
+        }
+        Err(error) => {
+            log::warn!("запись: {error}");
+            let _ = tx.send(finished);
+            let _ = tx.send(UiEvent::Notice(format!("Запись остановлена с ошибкой: {error}")));
+        }
+    }
+}
+
+/// Сообщение окна о записи, которую прервала ошибка.
+fn interruption_notice(reason: InterruptReason, folder: &Path) -> String {
+    let reason = match reason {
+        InterruptReason::DiskFull => "закончилось место на диске",
+        InterruptReason::WriteError => "ошибка записи",
+    };
+    format!("Запись остановлена: {reason}. Файлы: {}", folder.display())
 }
 
 /// Переводит ошибку подключения к комнате в сообщение окна и признак кнопки «Повторить».
@@ -597,6 +755,19 @@ mod tests {
         };
         assert_eq!(microphone, None);
         assert_eq!(output, Some("s2".to_string()));
+    }
+
+    #[test]
+    fn interruption_notice_names_the_reason_and_the_folder() {
+        let folder = PathBuf::from("C:/Записи/встреча");
+        assert_eq!(
+            interruption_notice(InterruptReason::DiskFull, &folder),
+            "Запись остановлена: закончилось место на диске. Файлы: C:/Записи/встреча"
+        );
+        assert_eq!(
+            interruption_notice(InterruptReason::WriteError, &folder),
+            "Запись остановлена: ошибка записи. Файлы: C:/Записи/встреча"
+        );
     }
 
     #[test]

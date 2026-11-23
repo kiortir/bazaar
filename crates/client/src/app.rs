@@ -1,17 +1,23 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use kiotalk_core::{APP_NAME, invite::service_base, settings::Settings};
 use tokio::sync::mpsc;
 
 use crate::api::{ApiError, CreatedRoom};
-use crate::room_screen::{self, RoomAction, RoomState};
-use crate::session::{self, Device, ParticipantRow, SessionCommand, UiEvent};
+use crate::room_screen::{self, ExitAction, RoomAction, RoomState};
+use crate::session::{self, Device, ParticipantRow, RecordingState, SessionCommand, UiEvent};
 use crate::start_screen::{
     self, SettingsAction, StartAction, StartError, StartForm, validate_join_form,
 };
 
 /// Результат запроса «Создать встречу»: из фоновой задачи в окно.
 type CreateResult = Result<CreatedRoom, ApiError>;
+
+/// Столько окно ждёт выхода из встречи после подтверждения: не отпустила — закрывается и так.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 enum Screen {
     Start(StartForm),
@@ -29,6 +35,9 @@ struct RoomView {
     /// Идентификаторы выбранных устройств; `None` — системное устройство по умолчанию.
     microphone: Option<String>,
     output: Option<String>,
+    recording: RecordingState,
+    /// Кто из остальных участников пишет встречу.
+    recorders: Vec<String>,
     notice: Option<String>,
 }
 
@@ -42,6 +51,8 @@ impl RoomView {
             outputs: Vec::new(),
             microphone: None,
             output: None,
+            recording: RecordingState::Idle,
+            recorders: Vec::new(),
             notice: None,
         }
     }
@@ -66,6 +77,12 @@ pub struct App {
     /// Ссылка, по которой вошли: её копирует «Пригласить» во встрече.
     link: String,
     screen: Screen,
+    /// Открыт вопрос о выходе во время записи.
+    confirm_exit: bool,
+    /// Выход подтверждён, но встречу ещё не отпустило: закроемся не позже этого момента.
+    exit_by: Option<Instant>,
+    /// Окно закрывается: записи больше нет, файлы закрыты.
+    closing: bool,
 }
 
 impl App {
@@ -102,6 +119,20 @@ impl App {
             draft,
             link: String::new(),
             screen: Screen::Start(StartForm::new(&name)),
+            confirm_exit: false,
+            exit_by: None,
+            closing: false,
+        }
+    }
+
+    /// Идёт ли запись прямо сейчас: её нельзя оборвать закрытием окна без вопроса.
+    fn recording_active(&self) -> bool {
+        matches!(&self.screen, Screen::InRoom(view) if matches!(view.recording, RecordingState::Active(_)))
+    }
+
+    fn send_command(&mut self, command: SessionCommand) {
+        if let Some(commands) = &self.commands {
+            let _ = commands.send(command);
         }
     }
 
@@ -144,12 +175,26 @@ impl App {
                     view.output = output;
                 }
             }
+            UiEvent::Recording(state) => {
+                if let Screen::InRoom(view) = &mut self.screen {
+                    view.recording = state;
+                }
+            }
+            UiEvent::Recorders(names) => {
+                if let Screen::InRoom(view) = &mut self.screen {
+                    view.recorders = names;
+                }
+            }
             UiEvent::Notice(text) => {
                 if let Screen::InRoom(view) = &mut self.screen {
                     view.notice = Some(text);
                 }
             }
-            UiEvent::Left { notice } => self.back_to_start(notice, false),
+            // Встречу отпустила, запись закрыта: после подтверждённого выхода окно закрывается.
+            UiEvent::Left { notice } => {
+                self.back_to_start(notice, false);
+                self.closing |= self.exit_by.take().is_some();
+            }
             UiEvent::Failed { text, retryable } => self.back_to_start(text, retryable),
         }
     }
@@ -310,12 +355,30 @@ impl App {
         }
     }
 
-    fn apply_room(&mut self, ctx: &egui::Context, action: RoomAction) {
+    /// Реакция на ответ в вопросе о выходе во время записи.
+    fn apply_exit(&mut self, action: ExitAction) {
+        self.confirm_exit = false;
+        if action == ExitAction::Leave {
+            self.exit_by = Some(Instant::now() + EXIT_GRACE);
+            // Сессия закроет запись до выхода из комнаты; окно дождётся события `Left`.
+            self.send_command(SessionCommand::Leave);
+        }
+    }
+
+    fn apply_room(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, action: RoomAction) {
         let command = match action {
             RoomAction::CopyLink => {
-                ctx.copy_text(self.link.clone());
+                ui.ctx().copy_text(self.link.clone());
                 return;
             }
+            RoomAction::StartRecording => {
+                // Диалог системный и модальный: окно ждёт выбора, встреча в это время идёт.
+                if let Some(parent) = pick_recording_folder(frame) {
+                    self.send_command(SessionCommand::StartRecording { parent });
+                }
+                return;
+            }
+            RoomAction::StopRecording => SessionCommand::StopRecording,
             RoomAction::ToggleMicrophone => {
                 let on = match &self.screen {
                     Screen::InRoom(view) => !view.participants.iter().any(|row| row.is_self && row.microphone_on),
@@ -333,10 +396,24 @@ impl App {
                 return;
             }
         };
-        if let Some(commands) = &self.commands {
-            let _ = commands.send(command);
-        }
+        self.send_command(command);
     }
+}
+
+/// Системный выбор папки для записи: записи кладутся в её подпапку. По умолчанию — `Документы\Kiotalk`.
+fn pick_recording_folder(frame: &eframe::Frame) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("Куда сохранить запись");
+    // Папки по умолчанию может ещё не быть: создаём, чтобы диалог открылся сразу в ней.
+    let dialog = match default_recording_folder().filter(|folder| std::fs::create_dir_all(folder).is_ok()) {
+        Some(folder) => dialog.set_directory(folder),
+        None => dialog,
+    };
+    dialog.set_parent(frame).pick_folder()
+}
+
+/// `Документы\Kiotalk`.
+fn default_recording_folder() -> Option<PathBuf> {
+    dirs::document_dir().map(|documents| documents.join(kiotalk_core::RECORDINGS_DIR))
 }
 
 /// `%APPDATA%\kiotalk\config.toml`; на других системах — каталог настроек пользователя.
@@ -355,10 +432,22 @@ fn settings_path() -> PathBuf {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events();
+        // Встреча не отпустила за отведённое время: закрываемся, запись к этому моменту цела.
+        if self.exit_by.is_some_and(|by| Instant::now() >= by) {
+            self.exit_by = None;
+            self.closing = true;
+        }
+        if self.closing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if ctx.input(|i| i.viewport().close_requested()) && self.recording_active() {
+            // Идёт запись: закрытие отменяется, и окно спрашивает пользователя.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_exit = true;
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let mut start_actions = Vec::new();
         let mut room_actions = Vec::new();
         match &mut self.screen {
@@ -377,6 +466,8 @@ impl eframe::App for App {
                         outputs: &view.outputs,
                         microphone: view.microphone.as_deref(),
                         output: view.output.as_deref(),
+                        recording: &view.recording,
+                        recorders: &view.recorders,
                         notice: view.notice.as_deref(),
                     },
                 );
@@ -386,7 +477,12 @@ impl eframe::App for App {
             self.apply_start(action);
         }
         for action in room_actions {
-            self.apply_room(ui.ctx(), action);
+            self.apply_room(ui, frame, action);
+        }
+        if self.confirm_exit {
+            for action in room_screen::show_exit_confirmation(ui.ctx()) {
+                self.apply_exit(action);
+            }
         }
         if self.settings_open {
             let actions = start_screen::show_settings(
@@ -399,6 +495,52 @@ impl eframe::App for App {
             for action in actions {
                 self.apply_settings(action);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// Идёт ли запись: её нельзя оборвать закрытием окна без вопроса.
+    #[test]
+    fn only_active_recording_blocks_closing() {
+        let room = |recording| Screen::InRoom(RoomView { recording, ..RoomView::new("room1".to_string()) });
+        for (screen, active) in [
+            (room(RecordingState::Active(PathBuf::from("C:/Записи"))), true),
+            (room(RecordingState::Finished(PathBuf::from("C:/Записи"))), false),
+            (room(RecordingState::Idle), false),
+            (Screen::Connecting, false),
+        ] {
+            assert_eq!(app_with_screen(screen).recording_active(), active);
+        }
+    }
+
+    /// Приложение с заданным экраном, без чтения настроек пользователя.
+    fn app_with_screen(screen: Screen) -> App {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (create_tx, create_rx) = mpsc::unbounded_channel();
+        App {
+            rt: tokio::runtime::Builder::new_current_thread().build().unwrap(),
+            tx,
+            rx,
+            create_tx,
+            create_rx,
+            commands: None,
+            settings: Settings::default(),
+            settings_path: PathBuf::new(),
+            settings_open: false,
+            settings_hint: None,
+            settings_error: None,
+            draft: Settings::default(),
+            link: String::new(),
+            screen,
+            confirm_exit: false,
+            exit_by: None,
+            closing: false,
         }
     }
 }
