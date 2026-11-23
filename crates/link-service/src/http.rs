@@ -140,9 +140,16 @@ fn authorize(cfg: &Config, headers: &HeaderMap) -> Result<(), ApiError> {
     let value = headers.get("authorization").and_then(|value| value.to_str().ok());
     let secret = value.and_then(|value| value.strip_prefix("Bearer "));
     match secret {
-        Some(secret) if secret == cfg.organizer_secret => Ok(()),
+        Some(secret) if secret_matches(&cfg.organizer_secret, secret) => Ok(()),
         _ => Err(ApiError::Unauthorized),
     }
+}
+
+/// Сравнивает секреты за постоянное время: по длительности ответа нельзя подобрать секрет.
+fn secret_matches(expected: &str, actual: &str) -> bool {
+    let (expected, actual) = (expected.as_bytes(), actual.as_bytes());
+    expected.len() == actual.len()
+        && expected.iter().zip(actual).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
 }
 
 async fn create_room(
@@ -358,5 +365,13 @@ mod tests {
         let (status, json) = call(&app, "POST", "/api/token", Some(body), None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json["error"], "bad_request");
+    }
+
+    #[test]
+    fn secret_matches_only_identical_secrets() {
+        assert!(secret_matches("organizer", "organizer"));
+        assert!(!secret_matches("organizer", "organize"));
+        assert!(!secret_matches("organizer", "organizers"));
+        assert!(!secret_matches("organizer", "organizeS"));
     }
 }

@@ -48,6 +48,13 @@ fn sign(room: &str, expires_at: u64, link_secret: &[u8]) -> [u8; 32] {
     sig
 }
 
+/// Проверяет подпись за постоянное время: по длительности проверки нельзя восстановить подпись.
+fn signature_is_valid(room: &str, expires_at: u64, sig: &[u8; 32], link_secret: &[u8]) -> bool {
+    let mut mac = HmacSha256::new_from_slice(link_secret).expect("HMAC принимает ключ любой длины");
+    mac.update(&signing_input(room, expires_at));
+    mac.verify_slice(sig).is_ok()
+}
+
 fn decode32(value: &str) -> Option<[u8; 32]> {
     let bytes = B64.decode(value).ok()?;
     let mut out = [0u8; 32];
@@ -74,7 +81,7 @@ impl Invite {
     }
 
     pub fn verify(&self, link_secret: &[u8], now: u64) -> Result<(), InviteError> {
-        if sign(&self.room, self.expires_at, link_secret) != self.sig {
+        if !signature_is_valid(&self.room, self.expires_at, &self.sig, link_secret) {
             return Err(InviteError::InvalidSignature);
         }
         if now >= self.expires_at {
