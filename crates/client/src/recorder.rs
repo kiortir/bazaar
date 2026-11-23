@@ -1,0 +1,358 @@
+//! Запись встречи на диск: писатель в отдельном потоке, чтение дорожек и итог для сессии.
+
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, RecvTimeoutError, Sender},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+use futures_util::StreamExt;
+use kiotalk_core::recording::{InterruptReason, Recording, RecordingError, SAMPLE_RATE, Status};
+use livekit::prelude::*;
+use livekit::webrtc::{
+    audio_frame::AudioFrame,
+    audio_stream::native::NativeAudioStream,
+    audio_track::RtcAudioTrack,
+};
+use tokio::{
+    sync::{mpsc::UnboundedSender, oneshot},
+    task::JoinHandle as Task,
+};
+
+use crate::session::ParticipantRow;
+
+/// Так часто писатель сверяет дорожки со временем.
+const TICK: Duration = Duration::from_millis(100);
+/// Столько сессия ждёт от писателя подтверждения, что файлы закрыты.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Команда писателю. Не блокирует отправителя.
+enum Message {
+    Joined { identity: String, name: String },
+    Left { identity: String },
+    /// Кадр дорожки: 48 кГц, моно.
+    Audio { identity: String, samples: Vec<i16> },
+    /// Заканчивает запись и отвечает, когда файлы закрыты.
+    Stop { reply: oneshot::Sender<Result<(), RecordingError>> },
+}
+
+/// Запись прервана ошибкой. К этому моменту файлы закрыты, в манифесте стоит `interrupted`.
+#[derive(Debug)]
+pub struct Interrupted {
+    pub reason: InterruptReason,
+    pub folder: PathBuf,
+}
+
+/// Идущая запись.
+pub struct Recorder {
+    tx: Sender<Message>,
+    /// Задачи, читающие дорожки; ключ — идентификатор участника.
+    captures: HashMap<String, Task<()>>,
+    folder: PathBuf,
+}
+
+impl Recorder {
+    /// Начинает запись: создаёт папку и файлы, запускает писателя. Свой микрофон — первая
+    /// дорожка, дальше те, кто уже в комнате: в порядке `remotes`, кого в нём нет — по алфавиту.
+    /// Ошибку писатель пришлёт в `interrupted`, и тогда запись нужно считать закончившейся.
+    pub fn start(
+        room: &Room,
+        remotes: &[ParticipantRow],
+        parent: &Path,
+        interrupted: UnboundedSender<Interrupted>,
+    ) -> Result<Self, RecordingError> {
+        let started = Instant::now();
+        let local = room.local_participant();
+        let recording = Recording::start(parent, &room.name(), SystemTime::now())?;
+        let folder = recording.folder().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let writer = thread::Builder::new()
+            .name("recording".to_string())
+            .spawn(move || write_loop(recording, rx, started, interrupted));
+        if let Err(error) = writer {
+            return Err(RecordingError::Folder(folder, error));
+        }
+        let mut recorder = Self { tx, captures: HashMap::new(), folder };
+
+        let identity = local.identity().to_string();
+        recorder.joined(&identity, &local.name());
+        if let Some(track) = local_microphone(&local) {
+            recorder.capture(&identity, track.rtc_track());
+        }
+        // Кто в записи, решает комната, а `remotes` задаёт порядок: участник, о котором
+        // сессия ещё не успела узнать, тоже должен попасть в файлы.
+        let participants = room.remote_participants();
+        let present: Vec<String> =
+            participants.values().map(|participant| participant.identity().to_string()).collect();
+        for identity in recording_order(remotes, &present) {
+            let participant = participants.get(&ParticipantIdentity::from(identity.as_str())).expect("взято из карты");
+            recorder.joined(&identity, &participant.name());
+            if let Some(track) = remote_microphone(participant) {
+                recorder.capture(&identity, track.rtc_track());
+            }
+        }
+        Ok(recorder)
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// Участник появился в записи: для него заводится файл.
+    pub fn joined(&mut self, identity: &str, name: &str) {
+        let _ = self.tx.send(Message::Joined { identity: identity.to_string(), name: name.to_string() });
+    }
+
+    /// Участник вышел: его файл заканчивается.
+    pub fn left(&mut self, identity: &str) {
+        self.detach(identity);
+        let _ = self.tx.send(Message::Left { identity: identity.to_string() });
+    }
+
+    /// Подключает чтение дорожки — своего или удалённого микрофона.
+    pub fn capture(&mut self, identity: &str, track: RtcAudioTrack) {
+        self.detach(identity);
+        let mut stream = NativeAudioStream::new(track, SAMPLE_RATE as i32, 1);
+        let tx = self.tx.clone();
+        let identity = identity.to_string();
+        self.captures.insert(identity.clone(), tokio::spawn(async move {
+            while let Some(frame) = stream.next().await {
+                let audio = Message::Audio { identity: identity.clone(), samples: mono(&frame) };
+                if tx.send(audio).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Снимает чтение дорожки: микрофон выключили или подписка снялась.
+    pub fn detach(&mut self, identity: &str) {
+        if let Some(task) = self.captures.remove(identity) {
+            task.abort();
+        }
+    }
+
+    /// Заканчивает запись и ждёт, пока файлы закрыты и манифест дописан.
+    pub async fn stop(self) -> Result<(), RecordingError> {
+        let folder = self.folder.clone();
+        let (reply, done) = oneshot::channel();
+        if self.tx.send(Message::Stop { reply }).is_err() {
+            return Err(writer_gone(&folder));
+        }
+        drop(self);
+        match tokio::time::timeout(STOP_TIMEOUT, done).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(writer_gone(&folder)),
+            Err(_) => Err(RecordingError::File(
+                folder.join("manifest.json"),
+                io::Error::new(io::ErrorKind::TimedOut, "писатель не закрыл файлы за пять секунд"),
+            )),
+        }
+    }
+}
+
+impl Drop for Recorder {
+    /// Без `stop`: чтение дорожек снимается, и писатель закрывает запись, когда канал опустеет.
+    fn drop(&mut self) {
+        for (_, task) in self.captures.drain() {
+            task.abort();
+        }
+    }
+}
+
+fn writer_gone(folder: &Path) -> RecordingError {
+    let stopped = io::Error::other("писатель записи уже остановился");
+    RecordingError::File(folder.join("manifest.json"), stopped)
+}
+
+/// Идентификаторы участников записи: кто есть в списке сессии — в его порядке (порядок
+/// появления), кто в комнате есть, а в списке ещё нет — после них по алфавиту.
+fn recording_order(listed: &[ParticipantRow], present: &[String]) -> Vec<String> {
+    let known = |identity: &str| listed.iter().any(|row| row.identity == identity);
+    let mut order: Vec<String> = listed
+        .iter()
+        .filter(|row| present.contains(&row.identity))
+        .map(|row| row.identity.clone())
+        .collect();
+    let mut unlisted: Vec<String> = present.iter().filter(|identity| !known(identity)).cloned().collect();
+    unlisted.sort();
+    order.extend(unlisted);
+    order
+}
+
+/// Опубликованный микрофон этого участника.
+fn local_microphone(local: &LocalParticipant) -> Option<LocalAudioTrack> {
+    let publication = local
+        .track_publications()
+        .into_values()
+        .find(|publication| publication.source() == TrackSource::Microphone)?;
+    match publication.track()? {
+        LocalTrack::Audio(track) => Some(track),
+        LocalTrack::Video(_) => None,
+    }
+}
+
+/// Микрофон удалённого участника, если он опубликован и включён.
+fn remote_microphone(participant: &RemoteParticipant) -> Option<RemoteAudioTrack> {
+    let publication = participant
+        .track_publications()
+        .into_values()
+        .find(|publication| publication.source() == TrackSource::Microphone && !publication.is_muted())?;
+    match publication.track()? {
+        RemoteTrack::Audio(track) => Some(track),
+        RemoteTrack::Video(_) => None,
+    }
+}
+
+/// Отсчёты кадра одной дорожкой: каналы усредняются. Поток запрошен в формате 48 кГц моно,
+/// поэтому на практике кадр уже моно.
+fn mono(frame: &AudioFrame<'_>) -> Vec<i16> {
+    let channels = frame.num_channels as usize;
+    if channels <= 1 {
+        return frame.data.to_vec();
+    }
+    (0..frame.samples_per_channel as usize)
+        .map(|index| {
+            let sum: i32 = (0..channels).map(|channel| i32::from(frame.data[index * channels + channel])).sum();
+            (sum / channels as i32) as i16
+        })
+        .collect()
+}
+
+/// Работа писателя: пишет кадры и раз в `TICK` сверяет дорожки со временем, пока канал не закрыт.
+fn write_loop(
+    recording: Recording,
+    rx: mpsc::Receiver<Message>,
+    started: Instant,
+    interrupted: UnboundedSender<Interrupted>,
+) {
+    let mut recording = recording;
+    let mut next_tick = TICK;
+    loop {
+        let wait = next_tick.saturating_sub(started.elapsed());
+        let outcome = match rx.recv_timeout(wait) {
+            Ok(Message::Joined { identity, name }) => recording.participant_joined(&identity, &name, started.elapsed()),
+            Ok(Message::Left { identity }) => recording.participant_left(&identity, started.elapsed()),
+            Ok(Message::Audio { identity, samples }) => recording.write(&identity, &samples, started.elapsed()),
+            Ok(Message::Stop { reply }) => {
+                let _ = reply.send(recording.finish(started.elapsed(), Status::Complete, None));
+                return;
+            }
+            // Канал закрыли без команды — запись всё равно закрываем как завершённую.
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = recording.finish(started.elapsed(), Status::Complete, None);
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(()),
+        };
+        if let Err(error) = outcome {
+            abort(recording, started.elapsed(), error, interrupted);
+            return;
+        }
+        if started.elapsed() >= next_tick {
+            next_tick += TICK;
+            if let Err(error) = recording.tick(started.elapsed()) {
+                abort(recording, started.elapsed(), error, interrupted);
+                return;
+            }
+        }
+    }
+}
+
+/// Запись прервана ошибкой: закрывает файлы со статусом `interrupted` и сообщает сессии.
+fn abort(
+    recording: Recording,
+    now: Duration,
+    error: RecordingError,
+    interrupted: UnboundedSender<Interrupted>,
+) {
+    let reason = match &error {
+        RecordingError::File(_, cause) => InterruptReason::of(cause),
+        RecordingError::NotEnoughSpace(_) | RecordingError::Folder(..) => InterruptReason::WriteError,
+    };
+    log::error!("запись прервана: {error}");
+    let folder = recording.folder().to_path_buf();
+    if let Err(close_error) = recording.interrupt(now, reason) {
+        log::error!("запись закрыта с ошибкой: {close_error}");
+    }
+    let _ = interrupted.send(Interrupted { reason, folder });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
+
+    use super::*;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_parent() -> PathBuf {
+        let unique = format!("kiotalk-recorder-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let path = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn row(identity: &str, name: &str) -> ParticipantRow {
+        ParticipantRow {
+            identity: identity.to_string(),
+            name: name.to_string(),
+            is_self: false,
+            speaking: false,
+            microphone_on: false,
+        }
+    }
+
+    fn frame(data: Vec<i16>, channels: u32, samples_per_channel: u32) -> AudioFrame<'static> {
+        AudioFrame { data: data.into(), sample_rate: SAMPLE_RATE, num_channels: channels, samples_per_channel }
+    }
+
+    #[test]
+    fn mono_frame_is_taken_as_is() {
+        assert_eq!(mono(&frame(vec![1, -2, 3], 1, 3)), vec![1, -2, 3]);
+    }
+
+    #[test]
+    fn stereo_frame_is_averaged() {
+        // Два кадра по два канала: (левый, правый), (левый, правый).
+        assert_eq!(mono(&frame(vec![10, 20, -30, -40], 2, 2)), vec![15, -35]);
+    }
+
+    #[test]
+    fn recording_order_follows_session_list_and_adds_unlisted_participants() {
+        let listed = [row("b", "Борис"), row("a", "Анна"), row("gone", "Вышедший")];
+        let present = ["c".to_string(), "a".to_string(), "b".to_string()];
+        assert_eq!(recording_order(&listed, &present), ["b", "a", "c"]);
+        assert_eq!(recording_order(&listed, &["a".to_string()]), ["a"]);
+        assert!(recording_order(&[], &[] as &[String]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn writer_closes_files_on_stop() {
+        let parent = temp_parent();
+        let recording = Recording::start(&parent, "room1", SystemTime::now()).unwrap();
+        let folder = recording.folder().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = thread::spawn(move || write_loop(recording, rx, Instant::now(), interrupted_tx));
+        tx.send(Message::Joined { identity: "me".to_string(), name: "Я".to_string() }).unwrap();
+        tx.send(Message::Audio { identity: "me".to_string(), samples: vec![7; 480] }).unwrap();
+        let (reply, done) = oneshot::channel();
+        tx.send(Message::Stop { reply }).unwrap();
+        tokio::time::timeout(STOP_TIMEOUT, done).await.unwrap().unwrap().unwrap();
+        writer.join().unwrap();
+
+        let file = fs::read(folder.join("01_Я.wav")).unwrap();
+        assert!(file.len() >= 44 + 960, "кадр 10 мс записан: {}", file.len());
+        let data_bytes = u32::from_le_bytes(file[40..44].try_into().unwrap()) as usize;
+        assert_eq!(file.len(), 44 + data_bytes, "заголовок сходится с файлом");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(folder.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["status"], "complete");
+        assert!(manifest["participants"][0]["file"] == "01_Я.wav");
+        fs::remove_dir_all(parent).unwrap();
+    }
+}

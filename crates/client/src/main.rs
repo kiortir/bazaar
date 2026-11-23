@@ -1,5 +1,7 @@
 mod api;
 mod app;
+mod recording_indicator;
+mod recorder;
 mod room_screen;
 mod session;
 mod start_screen;
