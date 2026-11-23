@@ -291,6 +291,10 @@ impl App {
                     Ok(()) => {
                         self.settings = settings;
                         self.close_settings();
+                        // Ошибка на стартовом экране могла быть из-за настроек: снимаем её.
+                        if let Screen::Start(form) = &mut self.screen {
+                            form.error = None;
+                        }
                     }
                     Err(error) => self.settings_error = Some(error.to_string()),
                 }
