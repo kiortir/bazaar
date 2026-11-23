@@ -9,3 +9,11 @@ path = "src/main.rs"
 
 [dependencies]
 kiotalk-core.workspace = true
+anyhow.workspace = true
+env_logger.workspace = true
+futures-util.workspace = true
+livekit = { version = "0.12", features = ["rustls-tls-webpki-roots"] }
+log.workspace = true
+eframe = "0.37"
+egui = "0.37"
+tokio.workspace = true
