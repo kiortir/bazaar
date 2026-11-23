@@ -129,17 +129,35 @@ impl std::error::Error for RecordingError {
     }
 }
 
+/// Куда пишется дорожка: обычный файл или, в тестах, писатель, который отказывает.
+trait Sink: Write + Seek {
+    /// Оставляет только первые `len` байт.
+    fn truncate_to(&mut self, len: u64) -> io::Result<()>;
+}
+
+impl Sink for File {
+    fn truncate_to(&mut self, len: u64) -> io::Result<()> {
+        self.set_len(len)
+    }
+}
+
 /// Открытый файл дорожки: заголовок уже записан, данные добавляются в конец.
 #[derive(Debug)]
-struct WavFile {
-    file: BufWriter<File>,
+struct WavFile<S: Sink = File> {
+    file: BufWriter<S>,
     /// Сколько отсчётов записано, не считая заголовка.
     samples: u64,
 }
 
-impl WavFile {
+impl WavFile<File> {
     fn create(path: &Path) -> io::Result<Self> {
-        let mut file = BufWriter::new(File::create(path)?);
+        Self::open(File::create(path)?)
+    }
+}
+
+impl<S: Sink> WavFile<S> {
+    fn open(sink: S) -> io::Result<Self> {
+        let mut file = BufWriter::new(sink);
         file.write_all(&wav_header(SAMPLE_RATE, 0))?;
         // Заголовок сразу уходит на диск: файл остаётся читаемым, даже если запись оборвётся тут же.
         file.flush()?;
@@ -173,14 +191,27 @@ impl WavFile {
             return Ok(());
         }
         self.file.flush()?;
-        self.file.get_mut().set_len(WAV_HEADER_BYTES + samples * 2)?;
+        self.file.get_mut().truncate_to(WAV_HEADER_BYTES + samples * 2)?;
         self.samples = samples;
         Ok(())
     }
 
     /// Записывает в заголовок размеры, соответствующие записанным данным.
     fn update_header(&mut self) -> io::Result<()> {
-        self.file.flush()?;
+        match self.file.flush() {
+            Ok(()) => self.patch_header(),
+            // Данные не удалось дописать — например, диск полон. В заголовке должно остаться
+            // то, что действительно на диске: иначе файл читается только до прошлой правки.
+            Err(error) => {
+                let written = self.file.get_mut().stream_position()?;
+                self.samples = written.saturating_sub(WAV_HEADER_BYTES) / 2;
+                self.patch_header()?;
+                Err(error)
+            }
+        }
+    }
+
+    fn patch_header(&mut self) -> io::Result<()> {
         // Поле размера 32-битное. Дорожка занимает 346 МБ за час, запаса хватает на 12 часов.
         let data_bytes = u32::try_from(self.samples * 2).unwrap_or(u32::MAX);
         let file = self.file.get_mut();
@@ -632,6 +663,72 @@ mod tests {
             b'd', b'a', b't', b'a', 0, 0, 0, 0,
         ];
         assert_eq!(wav_header(SAMPLE_RATE, 0), expected);
+    }
+
+    /// Диск, на который помещается `capacity` байт; дальше — «нет места».
+    #[derive(Debug)]
+    struct SmallDisk {
+        bytes: std::io::Cursor<Vec<u8>>,
+        capacity: usize,
+    }
+
+    impl SmallDisk {
+        fn new(capacity: usize) -> Self {
+            Self { bytes: std::io::Cursor::new(Vec::new()), capacity }
+        }
+
+        fn contents(&self) -> Vec<u8> {
+            self.bytes.get_ref().clone()
+        }
+    }
+
+    impl Write for SmallDisk {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let accepted = buf.len().min(self.capacity.saturating_sub(self.bytes.position() as usize));
+            if accepted == 0 {
+                // Windows: ERROR_DISK_FULL; Unix: ENOSPC.
+                #[cfg(windows)]
+                return Err(io::Error::from_raw_os_error(112));
+                #[cfg(not(windows))]
+                return Err(io::Error::from_raw_os_error(28));
+            }
+            self.bytes.write(&buf[..accepted])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for SmallDisk {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.bytes.seek(position)
+        }
+    }
+
+    impl Sink for SmallDisk {
+        fn truncate_to(&mut self, len: u64) -> io::Result<()> {
+            self.bytes.get_mut().truncate(len as usize);
+            if self.bytes.position() > len {
+                self.bytes.set_position(len);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn full_disk_leaves_header_matching_what_reached_the_disk() {
+        // Заголовок и 1000 байт под данные; порции звука по 960 байт в буфере писателя.
+        let mut wav = WavFile::open(SmallDisk::new(WAV_HEADER_BYTES as usize + 1_000)).unwrap();
+        for _ in 0..3 {
+            let _ = wav.append(&[7; 480]);
+        }
+        let error = wav.update_header().unwrap_err();
+        assert_eq!(InterruptReason::of(&error), InterruptReason::DiskFull, "ошибка записи не проглочена");
+        assert_eq!(wav.samples, 500);
+        let bytes = wav.file.get_ref().contents();
+        assert_eq!(bytes.len(), WAV_HEADER_BYTES as usize + 1_000);
+        assert_eq!(&bytes[40..44], &1_000u32.to_le_bytes(), "в заголовке то, что есть на диске");
     }
 
     #[test]
