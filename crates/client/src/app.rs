@@ -212,6 +212,9 @@ impl App {
         self.settings.name = name.clone();
         self.save_settings();
         self.link = link.clone();
+        // Окно настроек закрывается: после входа его черновик устарел бы, и «Сохранить»
+        // записал бы старые значения поверх новых.
+        self.close_settings();
         let (commands, receiver) = mpsc::unbounded_channel();
         self.commands = Some(commands);
         session::spawn_by_link(link, name, self.tx.clone(), receiver, self.rt.handle());
@@ -261,13 +264,15 @@ impl App {
         }
     }
 
+    fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.settings_hint = None;
+        self.settings_error = None;
+    }
+
     fn apply_settings(&mut self, action: SettingsAction) {
         match action {
-            SettingsAction::Close => {
-                self.settings_open = false;
-                self.settings_hint = None;
-                self.settings_error = None;
-            }
+            SettingsAction::Close => self.close_settings(),
             SettingsAction::Save => {
                 let mut settings = self.draft.clone();
                 settings.server_url = settings.server_url.trim().to_string();
@@ -285,9 +290,7 @@ impl App {
                 match settings.save(&self.settings_path) {
                     Ok(()) => {
                         self.settings = settings;
-                        self.settings_open = false;
-                        self.settings_hint = None;
-                        self.settings_error = None;
+                        self.close_settings();
                     }
                     Err(error) => self.settings_error = Some(error.to_string()),
                 }
