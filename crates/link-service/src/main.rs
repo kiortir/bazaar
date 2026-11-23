@@ -1,3 +1,28 @@
-fn main() {
-    println!("kiotalk: сервис ссылок пока пуст");
+use std::sync::Arc;
+
+use kiotalk_link_service::{
+    config::Config,
+    http::{AppState, LiveKitGate, RoomGate, router},
+};
+use livekit_api::services::LiveKitApi;
+
+#[tokio::main]
+async fn main() {
+    env_logger::init();
+    let cfg = Config::from_env().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(2);
+    });
+
+    let gate: Arc<dyn RoomGate> = Arc::new(LiveKitGate {
+        api: Arc::new(LiveKitApi::with_api_key(&cfg.livekit_api, &cfg.livekit_key, &cfg.livekit_secret)),
+    });
+    let listen = cfg.listen.clone();
+    let app = router(AppState { cfg: Arc::new(cfg), gate });
+
+    let listener = tokio::net::TcpListener::bind(&listen)
+        .await
+        .unwrap_or_else(|error| panic!("не удалось занять {listen}: {error}"));
+    log::info!("сервис ссылок слушает http://{listen}");
+    axum::serve(listener, app).await.expect("сервер остановился с ошибкой");
 }

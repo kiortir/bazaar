@@ -17,5 +17,6 @@ base64.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 http = "1"
 http-body-util = "0.1"
