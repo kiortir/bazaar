@@ -1,12 +1,10 @@
-use std::env;
-
 use kiotalk_core::APP_NAME;
 use tokio::sync::mpsc;
 
-use crate::session::{self, JoinParams, UiEvent};
+use crate::session::{self, UiEvent};
 
 enum Screen {
-    Start { error: String },
+    Start { name: String, link: String, error: String },
     Connecting,
     InRoom { room: String, connection: String, participants: Vec<ParticipantRow> },
 }
@@ -20,7 +18,7 @@ struct ParticipantRow {
 
 #[derive(Clone, Copy)]
 enum Action {
-    JoinFromEnv,
+    JoinByLink,
 }
 
 pub struct App {
@@ -37,18 +35,38 @@ impl App {
             .build()
             .expect("не удалось запустить tokio");
         let (tx, rx) = mpsc::unbounded_channel();
-        Self { rt, tx, rx, screen: Screen::Start { error: String::new() } }
+        Self {
+            rt,
+            tx,
+            rx,
+            screen: Screen::Start { name: String::new(), link: String::new(), error: String::new() },
+        }
     }
 
     fn apply(&mut self, action: Action) {
         match action {
-            Action::JoinFromEnv => match join_params_from_env() {
-                Ok(params) => {
-                    self.screen = Screen::Connecting;
-                    session::spawn(params, self.tx.clone(), self.rt.handle());
+            Action::JoinByLink => {
+                let Screen::Start { name, link, .. } = &self.screen else {
+                    return;
+                };
+                let (name, link) = (name.trim().to_string(), link.trim().to_string());
+                let error = if name.is_empty() {
+                    Some("Введите имя")
+                } else if link.is_empty() {
+                    Some("Вставьте ссылку на встречу")
+                } else {
+                    None
+                };
+                match error {
+                    Some(error) => {
+                        self.screen = Screen::Start { name, link, error: error.to_string() };
+                    }
+                    None => {
+                        self.screen = Screen::Connecting;
+                        session::spawn_by_link(link, name, self.tx.clone(), self.rt.handle());
+                    }
                 }
-                Err(error) => self.screen = Screen::Start { error },
-            },
+            }
         }
     }
 
@@ -80,19 +98,11 @@ impl App {
                     }
                 }
             }
-            UiEvent::Failed(error) => self.screen = Screen::Start { error },
+            UiEvent::Failed(error) => {
+                self.screen = Screen::Start { name: String::new(), link: String::new(), error };
+            }
         }
     }
-}
-
-fn join_params_from_env() -> Result<JoinParams, String> {
-    let read =
-        |name: &str| env::var(name).map_err(|_| format!("Не задана переменная окружения {name}"));
-    Ok(JoinParams {
-        url: read("KIOTALK_URL")?,
-        token: read("KIOTALK_TOKEN")?,
-        key: read("KIOTALK_KEY")?.into_bytes(),
-    })
 }
 
 impl eframe::App for App {
@@ -107,15 +117,22 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut action = None;
         egui::CentralPanel::default().show(ui, |ui| match &mut self.screen {
-            Screen::Start { error } => {
+            Screen::Start { name, link, error } => {
                 ui.heading(APP_NAME);
+                ui.horizontal(|ui| {
+                    ui.label("Имя");
+                    ui.text_edit_singleline(name);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Ссылка");
+                    ui.text_edit_singleline(link);
+                });
                 if !error.is_empty() {
                     ui.colored_label(egui::Color32::RED, error.as_str());
                 }
-                if ui.button("Войти по переменным окружения").clicked() {
-                    action = Some(Action::JoinFromEnv);
+                if ui.button("Войти").clicked() {
+                    action = Some(Action::JoinByLink);
                 }
-                ui.label("Нужны KIOTALK_URL, KIOTALK_TOKEN, KIOTALK_KEY");
             }
             Screen::Connecting => {
                 ui.label("Подключение…");

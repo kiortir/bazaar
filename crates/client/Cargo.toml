@@ -16,4 +16,7 @@ livekit = { version = "0.12", features = ["rustls-tls-webpki-roots"] }
 log.workspace = true
 eframe = "0.37"
 egui = "0.37"
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "2", features = ["json"] }
 tokio.workspace = true

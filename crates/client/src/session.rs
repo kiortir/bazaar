@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::Context;
 use futures_util::StreamExt;
+use kiotalk_core::invite::{parse, service_base};
 use livekit::prelude::*;
 use livekit::e2ee::{
     E2eeOptions, EncryptionType,
@@ -35,21 +36,52 @@ pub enum UiEvent {
 
 type Counters = Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>;
 
-/// Подключается к комнате в tokio-задаче и пересылает события в `tx`.
-pub fn spawn(
-    params: JoinParams,
+/// Разбирает ссылку, получает токен у сервиса и подключается. Всё в одной tokio-задаче.
+pub fn spawn_by_link(
+    link: String,
+    name: String,
     tx: mpsc::UnboundedSender<UiEvent>,
     rt: &tokio::runtime::Handle,
 ) -> tokio::task::JoinHandle<()> {
-    let tx_failure = tx.clone();
     rt.spawn(async move {
-        if let Err(error) = run(params, tx).await {
-            let _ = tx_failure.send(UiEvent::Failed(format!("{error:#}")));
+        let failed = |tx: &mpsc::UnboundedSender<UiEvent>, text: String| {
+            let _ = tx.send(UiEvent::Failed(text));
+        };
+
+        let invite = match parse(&link) {
+            Ok(invite) => invite,
+            Err(error) => return failed(&tx, format!("Некорректная ссылка: {error}")),
+        };
+        let Some(service_base) = service_base(link.trim()) else {
+            return failed(&tx, "Некорректная ссылка: это не адрес сервиса".to_string());
+        };
+        let key = match invite.key() {
+            Ok(key) => key,
+            Err(error) => return failed(&tx, format!("Некорректная ссылка: {error}")),
+        };
+
+        let name_for_request = name;
+        let invite_for_request = invite.clone();
+        let base = service_base.clone();
+        let fetched = tokio::task::spawn_blocking(move || {
+            crate::api::fetch_token(&base, &invite_for_request, &name_for_request)
+        })
+        .await;
+
+        let fetched = match fetched {
+            Ok(Ok(fetched)) => fetched,
+            Ok(Err(error)) => return failed(&tx, error),
+            Err(error) => return failed(&tx, format!("не удалось обратиться к сервису ссылок: {error}")),
+        };
+
+        let params = JoinParams { url: fetched.url, token: fetched.token, key: key.to_vec() };
+        if let Err(error) = run(params, tx.clone()).await {
+            failed(&tx, format!("{error:#}"));
         }
     })
 }
 
-async fn run(params: JoinParams, tx: mpsc::UnboundedSender<UiEvent>) -> anyhow::Result<()> {
+pub(crate) async fn run(params: JoinParams, tx: mpsc::UnboundedSender<UiEvent>) -> anyhow::Result<()> {
     let key_provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), params.key);
     let mut options = RoomOptions::default();
     options.encryption = Some(E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider });
