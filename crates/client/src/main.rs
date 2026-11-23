@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod room_screen;
 mod session;
 
 fn main() -> eframe::Result<()> {
