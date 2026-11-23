@@ -1,5 +1,7 @@
 pub const APP_NAME: &str = "kiotalk";
 
+pub mod invite;
+
 #[cfg(test)]
 mod tests {
     #[test]
