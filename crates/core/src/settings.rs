@@ -5,6 +5,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::files;
+
 /// Настройки приложения. Хранятся в `%APPDATA%\kiotalk\config.toml`.
 /// Отсутствующие ключи читаются как пустые строки, поэтому файл можно дописывать руками.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +63,7 @@ impl Settings {
         let text = self.to_toml()?;
         let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(dir).map_err(|error| SettingsError::Write(dir.to_path_buf(), error))?;
-        fs::write(path, text).map_err(|error| SettingsError::Write(path.to_path_buf(), error))
+        files::replace_file(path, text.as_bytes()).map_err(|error| SettingsError::Write(path.to_path_buf(), error))
     }
 }
 
@@ -129,6 +131,8 @@ mod tests {
         settings.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("organizer_secret = \"dev-organizer-secret\""), "{text}");
+        // Файл заменяется временным: временного после сохранения не остаётся.
+        assert!(!path.with_file_name(".config.toml.tmp").exists());
         assert_eq!(Settings::load(&path).unwrap(), settings);
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
     }

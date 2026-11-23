@@ -1,5 +1,6 @@
 pub const APP_NAME: &str = "kiotalk";
 
+pub mod files;
 pub mod invite;
 pub mod settings;
 
