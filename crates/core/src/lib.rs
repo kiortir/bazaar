@@ -1,7 +1,10 @@
 pub const APP_NAME: &str = "kiotalk";
+/// Папка в «Документах», куда по умолчанию складываются записи.
+pub const RECORDINGS_DIR: &str = "Kiotalk";
 
 pub mod files;
 pub mod invite;
+pub mod recording;
 pub mod settings;
 
 #[cfg(test)]
