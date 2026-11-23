@@ -70,7 +70,7 @@ pub fn spawn_by_link(
 
         let fetched = match fetched {
             Ok(Ok(fetched)) => fetched,
-            Ok(Err(error)) => return failed(&tx, error),
+            Ok(Err(error)) => return failed(&tx, error.text()),
             Err(error) => return failed(&tx, format!("не удалось обратиться к сервису ссылок: {error}")),
         };
 
