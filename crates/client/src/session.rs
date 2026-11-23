@@ -141,11 +141,14 @@ async fn run(
 
     // PlatformAudio держим до конца сессии: при уничтожении отключается аудиоподсистема.
     // Без неё встреча продолжается, но без микрофона.
+    // Сообщения о старте копятся и уходят окну после `Connected`: пока встреча не открылась,
+    // окно их не показывает.
+    let mut notices: Vec<String> = Vec::new();
     let audio = match PlatformAudio::new() {
         Ok(audio) => Some(audio),
         Err(error) => {
             log::warn!("аудиоустройства недоступны: {error}");
-            let _ = tx.send(UiEvent::Notice(MICROPHONE_UNAVAILABLE.to_string()));
+            notices.push(MICROPHONE_UNAVAILABLE.to_string());
             None
         }
     };
@@ -155,11 +158,14 @@ async fn run(
     if audio.is_some() {
         if let Err(error) = set_microphone(&room, audio.as_ref(), &mut published, true).await {
             log::warn!("микрофон: {error}");
-            let _ = tx.send(UiEvent::Notice(format!("Не удалось включить микрофон: {error}")));
+            notices.push(format!("Не удалось включить микрофон: {error}"));
         }
     }
 
     let _ = tx.send(UiEvent::Connected { room: room.name() });
+    for notice in notices {
+        let _ = tx.send(UiEvent::Notice(notice));
+    }
 
     let local = room.local_participant();
     let local_identity = local.identity().to_string();
