@@ -2,6 +2,7 @@ mod api;
 mod app;
 mod room_screen;
 mod session;
+mod start_screen;
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
