@@ -1,10 +1,5 @@
-struct Skeleton;
-
-impl eframe::App for Skeleton {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| ui.label("kiotalk: скелет"));
-    }
-}
+mod app;
+mod session;
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
@@ -15,6 +10,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         kiotalk_core::APP_NAME,
         options,
-        Box::new(|_cc| Ok(Box::new(Skeleton))),
+        Box::new(|_cc| Ok(Box::new(app::App::new()))),
     )
 }
