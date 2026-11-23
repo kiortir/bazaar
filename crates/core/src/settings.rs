@@ -1,0 +1,135 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+/// Настройки приложения. Хранятся в `%APPDATA%\kiotalk\config.toml`.
+/// Отсутствующие ключи читаются как пустые строки, поэтому файл можно дописывать руками.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Имя участника.
+    pub name: String,
+    /// Адрес сервиса ссылок, например `http://127.0.0.1:8080`.
+    pub server_url: String,
+    /// Секрет организатора. Лежит открытым текстом: он только разрешает создавать встречи.
+    pub organizer_secret: String,
+}
+
+#[derive(Debug)]
+pub enum SettingsError {
+    Read(PathBuf, std::io::Error),
+    Parse(String),
+    Serialize(String),
+    Write(PathBuf, std::io::Error),
+}
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(path, error) => write!(f, "не удалось прочитать {}: {error}", path.display()),
+            Self::Parse(error) => f.write_str(error),
+            Self::Serialize(error) => f.write_str(error),
+            Self::Write(path, error) => write!(f, "не удалось сохранить {}: {error}", path.display()),
+        }
+    }
+}
+
+impl Settings {
+    pub fn parse(text: &str) -> Result<Self, SettingsError> {
+        toml::from_str(text)
+            .map_err(|error| SettingsError::Parse(format!("файл настроек испорчен: {error}")))
+    }
+
+    pub fn to_toml(&self) -> Result<String, SettingsError> {
+        toml::to_string(self).map_err(|error| SettingsError::Serialize(error.to_string()))
+    }
+
+    /// Нет файла — пустые настройки, а не ошибка: так выглядит первый запуск.
+    pub fn load(path: &Path) -> Result<Self, SettingsError> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(SettingsError::Read(path.to_path_buf(), error)),
+        }
+    }
+
+    /// Создаёт недостающие каталоги и перезаписывает файл целиком.
+    pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
+        let text = self.to_toml()?;
+        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::create_dir_all(dir).map_err(|error| SettingsError::Write(dir.to_path_buf(), error))?;
+        fs::write(path, text).map_err(|error| SettingsError::Write(path.to_path_buf(), error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// Свой каталог на тест: тесты идут параллельно.
+    fn temp_path() -> PathBuf {
+        let unique = format!("kiotalk-settings-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        std::env::temp_dir().join(unique).join("kiotalk").join("config.toml")
+    }
+
+    #[test]
+    fn round_trip_keeps_all_fields() {
+        let settings = Settings {
+            name: "Анна".into(),
+            server_url: "http://127.0.0.1:8080".into(),
+            organizer_secret: "s3cret".into(),
+        };
+        assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
+    }
+
+    #[test]
+    fn missing_keys_are_empty() {
+        let parsed = Settings::parse("name = \"Борис\"\n").unwrap();
+        assert_eq!(parsed, Settings { name: "Борис".into(), ..Default::default() });
+    }
+
+    #[test]
+    fn unknown_key_is_ignored() {
+        assert_eq!(Settings::parse("future_option = true\n").unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn quotes_and_backslashes_survive_round_trip() {
+        let settings = Settings { name: "C:\\Users\\\"Анна\"".into(), ..Default::default() };
+        assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
+    }
+
+    #[test]
+    fn broken_file_is_reported() {
+        let error = Settings::parse("name = ").unwrap_err();
+        assert!(matches!(error, SettingsError::Parse(_)), "{error}");
+        assert!(error.to_string().contains("файл настроек испорчен"), "{error}");
+    }
+
+    #[test]
+    fn load_of_missing_file_gives_defaults() {
+        assert_eq!(Settings::load(&temp_path()).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn save_creates_directories_and_load_reads_back() {
+        let path = temp_path();
+        let settings = Settings { organizer_secret: "dev-organizer-secret".into(), ..Default::default() };
+        settings.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("organizer_secret = \"dev-organizer-secret\""), "{text}");
+        assert_eq!(Settings::load(&path).unwrap(), settings);
+        fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+    }
+}
