@@ -2492,6 +2492,7 @@ dependencies = [
  "kiotalk-core",
  "livekit",
  "log",
+ "pkg-config",
  "rfd",
  "serde",
  "serde_json",

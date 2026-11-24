@@ -3,6 +3,7 @@ mod app;
 mod recording_indicator;
 mod recorder;
 mod room_screen;
+mod screen_capture;
 mod session;
 mod start_screen;
 

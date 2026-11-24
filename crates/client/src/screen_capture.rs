@@ -1,0 +1,461 @@
+//! Показ своего экрана: захват монитора или окна в отдельном потоке, кадры не больше 1920
+//! по длинной стороне и публикация трека с источником «экран».
+
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use kiotalk_core::screen::{self, FRAMES_PER_SEC, MAX_BITRATE};
+use livekit::{
+    Room,
+    options::{TrackPublishOptions, VideoCodec, VideoEncoding},
+    prelude::*,
+    webrtc::{
+        desktop_capturer::{
+            CaptureError, DesktopCapturer, DesktopCapturerOptions, DesktopCaptureSourceType,
+            DesktopFrame,
+        },
+        native::yuv_helper,
+        video_frame::{I420Buffer, VideoFrame, VideoRotation},
+        video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource},
+    },
+};
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
+
+const UNAVAILABLE: &str = "захват экрана недоступен на этой системе";
+const NO_FRAME: &str = "захват не отдал ни одного кадра";
+const SOURCE_GONE: &str = "показанный монитор или окно больше не существуют";
+/// Переменная окружения, которой задаётся кодек показа: `vp8`, `vp9` или `av1`.
+const ENV_CODEC: &str = "KIOTALK_SCREEN_CODEC";
+/// Столько захват ждёт первый кадр.
+const FIRST_FRAME: Duration = Duration::from_secs(5);
+/// Столько ошибок захвата подряд означают, что источник исчез: три секунды при пяти кадрах в секунду.
+const GONE_AFTER: u32 = 3 * FRAMES_PER_SEC;
+/// С таким шагом поток захвата спит: так он быстро замечает остановку.
+const SLEEP_STEP: Duration = Duration::from_millis(10);
+
+/// Что показывают: монитор или окно.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureKind {
+    Screen,
+    Window,
+}
+
+/// Монитор или окно, которое можно показать.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureTarget {
+    pub kind: CaptureKind,
+    /// Идентификатор источника в захватчике SDK.
+    pub id: u64,
+    /// Строка списка: «Монитор 1» или заголовок окна.
+    pub label: String,
+}
+
+/// Первое, что сообщает поток захвата.
+enum First {
+    Frame { width: u32, height: u32 },
+    Failed(String),
+}
+
+/// Поток захвата остановился сам.
+#[derive(Debug)]
+pub struct CaptureFailed {
+    /// Совпадает с `Capture::id` показа, которому принадлежит поток.
+    pub id: u64,
+    pub reason: String,
+}
+
+/// Перечисляет мониторы и окна. Мониторы идут первыми, по порядку; окна — с непустыми
+/// заголовками. Ошибка — когда SDK не смог создать захватчик.
+pub fn list_sources() -> Result<Vec<CaptureTarget>, String> {
+    let mut sources = Vec::new();
+    for kind in [CaptureKind::Screen, CaptureKind::Window] {
+        let capturer = capturer(kind).ok_or_else(|| UNAVAILABLE.to_string())?;
+        let mut ordinal = 0;
+        for source in capturer.get_source_list() {
+            let title = source.title();
+            // Окно без заголовка в списке не узнать: это служебные и свёрнутые окна.
+            if kind == CaptureKind::Window && title.trim().is_empty() {
+                continue;
+            }
+            ordinal += 1;
+            let label = match kind {
+                CaptureKind::Screen => format!("Монитор {ordinal}"),
+                CaptureKind::Window => title,
+            };
+            sources.push(CaptureTarget { kind, id: source.id(), label });
+        }
+    }
+    Ok(sources)
+}
+
+/// Показ своего экрана: захват и опубликованный трек.
+pub struct ScreenShare {
+    /// Поля перечислены в порядке удаления: первым останавливается захват, затем трек.
+    capture: Capture,
+    /// Номер захвата: им сессия узнаёт сообщение потока захвата этого показа.
+    id: u64,
+    /// Живёт, пока опубликован трек.
+    track: LocalVideoTrack,
+    /// Идентификатор публикации; сервер выдаёт новый при полном переподключении.
+    pub sid: TrackSid,
+    /// Что показывают: «Монитор 1» или заголовок окна.
+    pub label: String,
+}
+
+impl ScreenShare {
+    /// Начинает показ `target`: запускает захват, дожидается первого кадра — он задаёт
+    /// размер трека — и публикует трек. Если источник исчезнет позже, поток захвата
+    /// сообщит об этом в `failed`.
+    pub async fn start(
+        room: &Room,
+        target: CaptureTarget,
+        failed: UnboundedSender<CaptureFailed>,
+    ) -> Result<Self, String> {
+        let codec = codec();
+        let slot = Arc::new(OnceLock::new());
+        let (capture, first) = Capture::start(target.clone(), slot.clone(), failed)?;
+        // Windows Graphics Capture отдаёт кадр из своего потока: первого кадра ждём, а не берём на месте.
+        let size = match tokio::time::timeout(FIRST_FRAME + Duration::from_secs(1), first).await {
+            Ok(Ok(First::Frame { width, height })) => (width, height),
+            Ok(Ok(First::Failed(text))) => return Err(text),
+            Ok(Err(_)) | Err(_) => return Err(NO_FRAME.to_string()),
+        };
+        let (width, height) = screen::frame_size(size.0, size.1);
+        log::info!("показ экрана: {}, {}×{} → {width}×{height}, кодек {}", target.label, size.0, size.1, codec.as_str());
+
+        let source = NativeVideoSource::new(VideoResolution { width, height }, true);
+        let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source.clone()));
+        let publication = room
+            .local_participant()
+            .publish_track(LocalTrack::Video(track.clone()), publish_options(codec))
+            .await
+            .map_err(|error| format!("{error}"))?;
+        // Трек опубликован: с этого момента кадры захвата уходят в него.
+        let _ = slot.set(source);
+        let id = capture.id;
+        Ok(Self { capture, id, track, sid: publication.sid(), label: target.label })
+    }
+
+    /// Номер захвата: им сессия узнаёт сообщение потока захвата этого показа.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Заканчивает показ: останавливает захват и снимает публикацию.
+    pub async fn stop(self, room: &Room) -> Result<(), String> {
+        let sid = self.sid.clone();
+        drop(self.capture);
+        drop(self.track);
+        room.local_participant().unpublish_track(&sid).await.map(|_| ()).map_err(|error| error.to_string())
+    }
+}
+
+/// Параметры публикации экрана: источник «экран», без симулкаста, 5 кадров в секунду
+/// и потолок 2 Мбит/с. При нехватке канала SDK держит разрешение, а не частоту кадров.
+fn publish_options(codec: VideoCodec) -> TrackPublishOptions {
+    TrackPublishOptions {
+        source: TrackSource::Screenshare,
+        video_codec: codec,
+        simulcast: false,
+        video_encoding: Some(VideoEncoding { max_bitrate: MAX_BITRATE, max_framerate: FRAMES_PER_SEC as f64 }),
+        ..Default::default()
+    }
+}
+
+/// Кодек показа — VP8. Для сравнения кодеков его задаёт переменная окружения `KIOTALK_SCREEN_CODEC`
+/// (`vp8`, `vp9` или `av1`, без учёта регистра); незнакомое значение означает VP8.
+fn codec() -> VideoCodec {
+    codec_from(std::env::var(ENV_CODEC).ok().as_deref())
+}
+
+fn codec_from(value: Option<&str>) -> VideoCodec {
+    let value = value.unwrap_or_default().trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "vp8" => VideoCodec::VP8,
+        "vp9" => VideoCodec::VP9,
+        "av1" => VideoCodec::AV1,
+        other => {
+            log::warn!("{ENV_CODEC}: неизвестный кодек «{other}», показ идёт кодеком VP8");
+            VideoCodec::VP8
+        }
+    }
+}
+
+/// Захват в отдельном потоке. Останавливается удалением.
+struct Capture {
+    id: u64,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Capture {
+    /// Запускает поток; размер первого кадра или ошибку он пришлёт в `first`.
+    fn start(
+        target: CaptureTarget,
+        slot: Arc<OnceLock<NativeVideoSource>>,
+        failed: UnboundedSender<CaptureFailed>,
+    ) -> Result<(Self, oneshot::Receiver<First>), String> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+        let (first_tx, first_rx) = oneshot::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let thread = thread::Builder::new()
+            .name("screen-capture".to_string())
+            .spawn({
+                let stop = stop.clone();
+                move || capture_loop(target, id, slot, stop, first_tx, failed)
+            })
+            .map_err(|error| format!("не удалось запустить захват: {error}"))?;
+        Ok((Self { id, stop, thread: Some(thread) }, first_rx))
+    }
+}
+
+impl Drop for Capture {
+    /// Останавливает поток и ждёт его: к возвращению кадры больше не уходят в трек.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Что захватчик уже отдал. Обновляется из потока захвата SDK.
+#[derive(Default)]
+struct Seen {
+    width: AtomicU32,
+    height: AtomicU32,
+    /// Ошибки захвата подряд.
+    errors: AtomicU32,
+}
+
+fn capturer(kind: CaptureKind) -> Option<DesktopCapturer> {
+    let source_type = match kind {
+        CaptureKind::Screen => DesktopCaptureSourceType::Screen,
+        CaptureKind::Window => DesktopCaptureSourceType::Window,
+    };
+    // Курсор включается в кадр: показывающий указывает им место в документе.
+    let mut options = DesktopCapturerOptions::new(source_type);
+    options.set_include_cursor(true);
+    DesktopCapturer::new(options)
+}
+
+fn capture_loop(
+    target: CaptureTarget,
+    id: u64,
+    slot: Arc<OnceLock<NativeVideoSource>>,
+    stop: Arc<AtomicBool>,
+    first: oneshot::Sender<First>,
+    failed: UnboundedSender<CaptureFailed>,
+) {
+    let Some(mut capturer) = capturer(target.kind) else {
+        let _ = first.send(First::Failed(UNAVAILABLE.to_string()));
+        return;
+    };
+    // Список, из которого выбирал пользователь, мог устареть: источник ищется заново.
+    let source = capturer.get_source_list().into_iter().find(|source| source.id() == target.id);
+    let Some(source) = source else {
+        let _ = first.send(First::Failed(SOURCE_GONE.to_string()));
+        return;
+    };
+    let seen = Arc::new(Seen::default());
+    capturer.start_capture(Some(source), {
+        let seen = seen.clone();
+        move |result| on_frame(result, &seen, &slot)
+    });
+
+    // Первый кадр решает размер трека.
+    let deadline = Instant::now() + FIRST_FRAME;
+    let (width, height) = loop {
+        capturer.capture_frame();
+        let (width, height) = (seen.width.load(Ordering::Relaxed), seen.height.load(Ordering::Relaxed));
+        if width != 0 && height != 0 {
+            break (width, height);
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = first.send(First::Failed(NO_FRAME.to_string()));
+            return;
+        }
+        thread::sleep(SLEEP_STEP);
+    };
+    let _ = first.send(First::Frame { width, height });
+
+    // Дальше — ровно `FRAMES_PER_SEC` кадров в секунду, пока показ не остановят.
+    let period = Duration::from_secs(1) / FRAMES_PER_SEC;
+    let mut next = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        // Источник исчез — окно закрыли, монитор отключили: показа больше нет.
+        if seen.errors.load(Ordering::Relaxed) >= GONE_AFTER {
+            log::warn!("показ экрана остановлен: {SOURCE_GONE}");
+            let _ = failed.send(CaptureFailed { id, reason: SOURCE_GONE.to_string() });
+            return;
+        }
+        capturer.capture_frame();
+        next += period;
+        if !sleep_until(&stop, next) {
+            return;
+        }
+    }
+}
+
+/// Спит до `until`, возвращая `false`, если по пути попросили остановиться.
+fn sleep_until(stop: &AtomicBool, until: Instant) -> bool {
+    while Instant::now() < until {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        thread::sleep(until.saturating_duration_since(Instant::now()).min(SLEEP_STEP));
+    }
+    !stop.load(Ordering::Relaxed)
+}
+
+/// Обработчик кадра захватчика. Вызывается из потока захвата SDK, пока кадр не освобождён:
+/// перевод в I420 делается здесь же.
+fn on_frame(result: Result<DesktopFrame, CaptureError>, seen: &Seen, slot: &OnceLock<NativeVideoSource>) {
+    let frame = match result {
+        Ok(frame) => frame,
+        Err(CaptureError::Permanent) => {
+            seen.errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Временные ошибки бывают у самого захватчика, например пока стартует Windows Graphics Capture.
+        Err(CaptureError::Temporary) => return,
+    };
+    seen.errors.store(0, Ordering::Relaxed);
+    let (width, height) = (frame.width().max(0) as u32, frame.height().max(0) as u32);
+    if width == 0 || height == 0 {
+        return;
+    }
+    seen.width.store(width, Ordering::Relaxed);
+    seen.height.store(height, Ordering::Relaxed);
+    let Some(source) = slot.get() else {
+        return;
+    };
+    // Паника не должна уходить через стек захвата SDK: кадр просто пропускается.
+    let converted = catch_unwind(AssertUnwindSafe(|| to_i420(frame.data(), frame.stride(), width, height)));
+    let buffer = match converted {
+        Ok(Some(buffer)) => buffer,
+        Ok(None) => return,
+        Err(_) => {
+            log::warn!("кадр экрана {width}×{height} не переведён в I420 и пропущен");
+            return;
+        }
+    };
+    source.capture_frame(&VideoFrame {
+        rotation: VideoRotation::VideoRotation0,
+        timestamp_us: 0,
+        frame_metadata: None,
+        buffer,
+    });
+}
+
+/// Переводит кадр захвата — 32 бита на пиксель, строки шагом `stride` — в I420 не больше
+/// `MAX_EDGE` по длинной стороне. `None`, если кадр не помещается в данные.
+fn to_i420(data: &[u8], stride: u32, width: u32, height: u32) -> Option<I420Buffer> {
+    if stride < width * 4 || data.len() < stride as usize * height as usize {
+        return None;
+    }
+    // Перевод и масштабирование делает libyuv: это быстро и в отладочной сборке.
+    let mut full = I420Buffer::new(width, height);
+    {
+        let (y, u, v) = full.data_mut();
+        let chroma = (width + 1) / 2;
+        yuv_helper::argb_to_i420(
+            data,
+            stride,
+            y,
+            width,
+            u,
+            chroma,
+            v,
+            chroma,
+            width as i32,
+            height as i32,
+        );
+    }
+    let (target_width, target_height) = screen::frame_size(width, height);
+    Some(if (target_width, target_height) == (width, height) {
+        full
+    } else {
+        full.scale(target_width as i32, target_height as i32)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use livekit::{options::VideoCodec, webrtc::video_frame::VideoBuffer as _};
+
+    use super::*;
+
+    /// Кадр 2×2 из пикселей одного цвета: 32 бита на пиксель, синий, зелёный, красный, непрозрачный.
+    fn bgra_frame(blue: u8, green: u8, red: u8) -> Vec<u8> {
+        [blue, green, red, 255].repeat(4)
+    }
+
+    #[test]
+    fn capture_pixel_is_blue_green_red_alpha() {
+        // Яркость по BT.601: у красного около 82, у синего около 41.
+        let red = to_i420(&bgra_frame(0, 0, 255), 8, 2, 2).expect("кадр переведён");
+        let (y, u, v) = red.data();
+        assert!(y.iter().all(|&y| (75..=90).contains(&y)), "красный ярче: y={y:?} u={u:?} v={v:?}");
+        let blue = to_i420(&bgra_frame(255, 0, 0), 8, 2, 2).expect("кадр переведён");
+        let (y, u, v) = blue.data();
+        assert!(y.iter().all(|&y| (35..=50).contains(&y)), "синий темнее: y={y:?} u={u:?} v={v:?}");
+    }
+
+    #[test]
+    fn wide_frame_is_scaled_down_to_the_cap() {
+        let (width, height) = (2000, 100);
+        let frame = to_i420(&vec![255; (width * 4 * height) as usize], width * 4, width, height).expect("кадр переведён");
+        assert_eq!((frame.width(), frame.height()), (1920, 96));
+        let (y, _, _) = frame.data();
+        assert!(y.iter().all(|&v| v >= 230), "белый кадр остаётся белым: {}", y[0]);
+    }
+
+    #[test]
+    fn small_frame_is_kept_as_is() {
+        let frame = to_i420(&bgra_frame(0, 0, 0), 8, 2, 2).expect("кадр переведён");
+        assert_eq!((frame.width(), frame.height()), (2, 2));
+    }
+
+    #[test]
+    fn frame_that_does_not_fit_its_data_is_rejected() {
+        assert!(to_i420(&bgra_frame(0, 0, 0), 4, 2, 2).is_none(), "шаг меньше строки пикселей");
+        assert!(to_i420(&bgra_frame(0, 0, 0)[..12], 8, 2, 2).is_none(), "данных меньше `stride × height`");
+    }
+
+    #[test]
+    fn publish_options_match_the_specification() {
+        let options = publish_options(VideoCodec::VP8);
+        assert_eq!(options.source, TrackSource::Screenshare);
+        assert_eq!(options.video_codec, VideoCodec::VP8);
+        assert!(!options.simulcast);
+        let encoding = options.video_encoding.expect("поток задан явно");
+        assert_eq!(encoding.max_bitrate, 2_000_000);
+        assert_eq!(encoding.max_framerate, 5.0);
+    }
+
+    #[test]
+    fn codec_comes_from_the_environment_and_defaults_to_vp8() {
+        assert_eq!(codec_from(None), VideoCodec::VP8);
+        assert_eq!(codec_from(Some("  ")), VideoCodec::VP8);
+        assert_eq!(codec_from(Some(" VP9 ")), VideoCodec::VP9);
+        assert_eq!(codec_from(Some("AV1")), VideoCodec::AV1);
+        assert_eq!(codec_from(Some("av1")), VideoCodec::AV1);
+        assert_eq!(codec_from(Some("h265")), VideoCodec::VP8);
+    }
+}
