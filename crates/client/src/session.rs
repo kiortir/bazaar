@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
@@ -39,6 +39,11 @@ const CHOICE_GRACE: Duration = Duration::from_secs(3);
 const WATCH_STALL: Duration = Duration::from_secs(10);
 /// Отступ между развёртками подписки: при мёртвом потоке сторож не молотит по кругу.
 const RESUBSCRIBE_COOLDOWN: Duration = Duration::from_secs(15);
+/// Подписочные сообщения SDK шлёт из отдельных задач, поэтому два встречных запроса подряд
+/// доходят до сервера в произвольном порядке и побеждает последний (шаг 5: так терялся выбор;
+/// 2026-11-24: так сторож сам рвал подписку true/false в одном тике). Развороты разводим по
+/// тикам: не чаще одного сигнала за этот интервал.
+const SUBSCRIPTION_SPACING: Duration = Duration::from_secs(1);
 
 /// Так SDK 0.12 показывает отказ сервера на рукопожатии. Сервер LiveKit отвечает 500, когда комната
 /// заполнена, и причину не передаёт (`ErrMaxParticipantsExceeded`, `pkg/rtc/errors.go` сервера).
@@ -289,6 +294,8 @@ async fn run(
     // Сторож застоя кадров: развёртка подписки идёт по кругу через тик — false, затем true.
     let mut resubscribe_next_tick = false;
     let mut resubscribed_at: Option<tokio::time::Instant> = None;
+    // Момент последнего сигнала о подписке: встречные развороты разводятся по тикам.
+    let mut last_sub_signal: Option<Instant> = None;
     // Поток захвата сообщает сюда, когда показываемый монитор или окно исчезли.
     let (capture_failed_tx, mut capture_failed_rx) = mpsc::unbounded_channel();
     // Передатчик живёт, пока работает сессия: приёмник не закрывается, когда записи нет.
@@ -321,7 +328,7 @@ async fn run(
     // могло прийти раньше выбора, и тогда второго события не будет.
     macro_rules! sync_screens {
         () => {
-            if let Some(track) = sync_subscriptions(&room, &watch) {
+            if let Some(track) = sync_subscriptions(&room, &watch, &mut last_sub_signal) {
                 if viewer.is_none() {
                     viewer = Some(Viewer::start(track, frame.clone(), repaint.clone()));
                 }
@@ -805,16 +812,18 @@ async fn run(
                     devices_now = lists;
                     let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
                 }
-                // Экраны выравниваются с выбором: чужие отписываются, потерянный запрос
-                // о выбранном повторяется, приём стартует, когда трек получен.
-                sync_screens!();
+                // Сторож застоя идёт ПЕРВЫМ: его false не должен встретиться с true сверки
+                // в одном тике — встречные подписочные сообщения приходят к серверу в
+                // произвольном порядке, побеждает последнее (оно и закрывало даунстрим).
                 if resubscribe_next_tick {
                     resubscribe_next_tick = false;
                     if let Some(publication) = watched_publication(&room, watch.identity()) {
                         log::warn!("кадры экрана не шли более {} с: подписка разворачивается заново", WATCH_STALL.as_secs());
                         publication.set_subscribed(true);
+                        last_sub_signal = Some(Instant::now());
                     }
                     resubscribed_at = Some(tokio::time::Instant::now());
+                    // Сверка безвредна: подписка только что включена, SDK больше не пошлёт.
                     sync_screens!();
                 } else {
                     let idle = frame.idle();
@@ -823,8 +832,14 @@ async fn run(
                         if let Some(publication) = watched_publication(&room, watch.identity()) {
                             log::warn!("кадры экрана не идут более {} с: снимаю подписку, чтобы развернуть её заново", WATCH_STALL.as_secs());
                             publication.set_subscribed(false);
+                            last_sub_signal = Some(Instant::now());
                             resubscribe_next_tick = true;
+                            // Сверку в этом тике не зовём: true сверки не должен погнаться за false.
                         }
+                    } else {
+                        // Экраны выравниваются с выбором: чужие отписываются, потерянный
+                        // запрос о выбранном повторяется, приём стартует, когда трек получен.
+                        sync_screens!();
                     }
                 }
             }
@@ -1073,7 +1088,12 @@ fn subscription(wanted: bool, desired: bool, attached: bool) -> Subscription {
 /// не идут.
 ///
 /// Возвращает трек выбранного экрана, если он получен.
-fn sync_subscriptions(room: &Room, watch: &Watch) -> Option<RemoteVideoTrack> {
+/// Можно ли слать разворот подписки: с прошлого сигнала прошло не меньше `spacing`.
+fn subscription_signal_allowed(last_signal: Option<Duration>, spacing: Duration) -> bool {
+    last_signal.is_none_or(|since| since >= spacing)
+}
+
+fn sync_subscriptions(room: &Room, watch: &Watch, last_signal: &mut Option<Instant>) -> Option<RemoteVideoTrack> {
     let mut watched_track = None;
     for participant in room.remote_participants().values() {
         let wanted = watch.identity() == Some(participant.identity().as_str());
@@ -1086,12 +1106,18 @@ fn sync_subscriptions(room: &Room, watch: &Watch) -> Option<RemoteVideoTrack> {
             match subscription(wanted, desired, attached) {
                 Subscription::Keep => {}
                 Subscription::Subscribe | Subscription::Unsubscribe => {
-                    log::debug!(
-                        "сверка: экран {} → {}",
-                        participant.identity(),
-                        if wanted { "запрашиваю подписку" } else { "отписываюсь" }
-                    );
-                    publication.set_subscribed(wanted);
+                    // Встречный разворот сразу после сигнала откладывается до тика: порядок
+                    // сообщений к серверу не гарантирован, побеждает пришедший последним.
+                    let since = last_signal.map(|at| at.elapsed());
+                    if subscription_signal_allowed(since, SUBSCRIPTION_SPACING) {
+                        log::debug!(
+                            "сверка: экран {} → {}",
+                            participant.identity(),
+                            if wanted { "запрашиваю подписку" } else { "отписываюсь" }
+                        );
+                        publication.set_subscribed(wanted);
+                        *last_signal = Some(Instant::now());
+                    }
                 }
                 Subscription::Watch => {
                     if let Some(RemoteTrack::Video(track)) = publication.track() {
@@ -1355,6 +1381,14 @@ mod tests {
         assert_eq!(codec_name("video/VP8"), "VP8");
         assert_eq!(codec_name("video/rtx"), "rtx");
         assert_eq!(codec_name("VP8"), "VP8");
+    }
+
+    #[test]
+    fn subscription_signal_is_sent_at_most_once_per_spacing() {
+        let spacing = Duration::from_secs(1);
+        assert!(subscription_signal_allowed(None, spacing), "первый сигнал всегда можно");
+        assert!(!subscription_signal_allowed(Some(Duration::from_millis(200)), spacing), "сигнал ушёл мгновение назад: встречный запрос откладывается до тика");
+        assert!(subscription_signal_allowed(Some(Duration::from_millis(1200)), spacing), "с прошлого сигнала достаточно времени");
     }
 
     #[test]
