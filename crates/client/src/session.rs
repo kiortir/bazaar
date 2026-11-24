@@ -33,12 +33,9 @@ const ANNOUNCE_FLUSH: Duration = Duration::from_secs(1);
 /// Столько после переподключения ждут возвращения показывающего, прежде чем сбросить выбор
 /// в «Смотрю»: участники приходят не сразу и не в одном порядке с событием о связи.
 const CHOICE_GRACE: Duration = Duration::from_secs(3);
-/// Столько зритель живого показа ждёт кадры, прежде чем развернуть подписку заново:
-/// подписка может числиться установленной (`is_desired` и `track()` при этом врут),
-/// а приёма не быть — после обрыва ICE сам по себе он не восстанавливается.
+/// Столько зритель живого показа ждёт кадры, прежде чем журнал предупредит: подписка
+/// держится, поэтому пауза — это сеть или сервер, приём восстанавливается сам.
 const WATCH_STALL: Duration = Duration::from_secs(10);
-/// Отступ между развёртками подписки: при мёртвом потоке сторож не молотит по кругу.
-const RESUBSCRIBE_COOLDOWN: Duration = Duration::from_secs(15);
 /// Подписочные сообщения SDK шлёт из отдельных задач, поэтому два встречных запроса подряд
 /// доходят до сервера в произвольном порядке и побеждает последний (шаг 5: так терялся выбор;
 /// 2026-11-24: так сторож сам рвал подписку true/false в одном тике). Развороты разводим по
@@ -291,10 +288,9 @@ async fn run(
     let mut watch = Watch::default();
     // Момент, когда выбор в «Смотрю» сбросится, если показывающий не вернётся после переподключения.
     let mut choice_check_at: Option<tokio::time::Instant> = None;
-    // Сторож застоя кадров: развёртка подписки идёт по кругу через тик — false, затем true.
-    let mut resubscribe_next_tick = false;
-    let mut resubscribed_at: Option<tokio::time::Instant> = None;
-    // Момент последнего сигнала о подписке: встречные развороты разводятся по тикам.
+    // Сторож застоя кадров: предупреждение — раз за эпизод застоя.
+    let mut stall_logged = false;
+    // Момент последнего сигнала о подписке: развороты разводятся по тикам.
     let mut last_sub_signal: Option<Instant> = None;
     // Поток захвата сообщает сюда, когда показываемый монитор или окно исчезли.
     let (capture_failed_tx, mut capture_failed_rx) = mpsc::unbounded_channel();
@@ -812,35 +808,18 @@ async fn run(
                     devices_now = lists;
                     let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
                 }
-                // Сторож застоя идёт ПЕРВЫМ: его false не должен встретиться с true сверки
-                // в одном тике — встречные подписочные сообщения приходят к серверу в
-                // произвольном порядке, побеждает последнее (оно и закрывало даунстрим).
-                if resubscribe_next_tick {
-                    resubscribe_next_tick = false;
-                    if let Some(publication) = watched_publication(&room, watch.identity()) {
-                        log::warn!("кадры экрана не шли более {} с: подписка разворачивается заново", WATCH_STALL.as_secs());
-                        publication.set_subscribed(true);
-                        last_sub_signal = Some(Instant::now());
-                    }
-                    resubscribed_at = Some(tokio::time::Instant::now());
-                    // Сверка безвредна: подписка только что включена, SDK больше не пошлёт.
-                    sync_screens!();
-                } else {
-                    let idle = frame.idle();
-                    let since = resubscribed_at.map(|at| at.elapsed());
-                    if watch_is_stalled(idle, watch.is_watching_live(&remote_rows), since, WATCH_STALL, RESUBSCRIBE_COOLDOWN) {
-                        if let Some(publication) = watched_publication(&room, watch.identity()) {
-                            log::warn!("кадры экрана не идут более {} с: снимаю подписку, чтобы развернуть её заново", WATCH_STALL.as_secs());
-                            publication.set_subscribed(false);
-                            last_sub_signal = Some(Instant::now());
-                            resubscribe_next_tick = true;
-                            // Сверку в этом тике не зовём: true сверки не должен погнаться за false.
-                        }
-                    } else {
-                        // Экраны выравниваются с выбором: чужие отписываются, потерянный
-                        // запрос о выбранном повторяется, приём стартует, когда трек получен.
-                        sync_screens!();
-                    }
+                // Экраны выравниваются: потерянная подписка на показ запрашивается вновь.
+                sync_screens!();
+                // Сторож застоя кадров: подписка держится, поэтому пауза — это сеть или
+                // сервер; приём восстанавливается ICE и повтором ключевого кадра, развороты
+                // подписки сами по себе приём не возвращают. Предупреждение — раз за эпизод.
+                let idle = frame.idle();
+                let stalled = frames_stalled(idle, watch.is_watching_live(&remote_rows), WATCH_STALL);
+                if stalled && !stall_logged {
+                    log::warn!("кадры экрана не идут более {} с: приём должен восстановиться сам", WATCH_STALL.as_secs());
+                    stall_logged = true;
+                } else if !stalled {
+                    stall_logged = false;
                 }
             }
             // Показывающий не вернулся за отведённое время после переподключения.
@@ -1045,84 +1024,34 @@ fn note_screen(rows: &mut [ParticipantRow], identity: &str, publication: &Remote
     }
 }
 
-/// Что сверке подписок делать с экраном участника.
-#[derive(Debug, PartialEq, Eq)]
-enum Subscription {
-    /// Подписка уже совпадает с выбором.
-    Keep,
-    /// Просить подписку: экран выбран, а клиент его ещё не просил.
-    Subscribe,
-    /// Снимать подписку: экран не выбран, а клиент ещё просил его или держит его трек.
-    Unsubscribe,
-    /// Экран выбран, подписка запрошена и трек получен: его можно показывать.
-    Watch,
-}
-
-/// Решение сверки для одной публикации: `wanted` — выбран ли этот участник в «Смотрю»,
-/// `desired` — просит ли клиент подписку сейчас, `attached` — пришёл ли уже трек.
-fn subscription(wanted: bool, desired: bool, attached: bool) -> Subscription {
-    match (wanted, desired, attached) {
-        (true, true, true) => Subscription::Watch,
-        (true, true, false) => Subscription::Subscribe,
-        (true, false, _) => Subscription::Subscribe,
-        (false, true, _) => Subscription::Unsubscribe,
-        // Отписка могла не дойти до сервера, а трек остался прикреплённым: запрос повторяется.
-        (false, false, true) => Subscription::Unsubscribe,
-        (false, false, false) => Subscription::Keep,
-    }
-}
-
-/// Подводит экраны под выбор в «Смотрю»: у клиента подписан ровно выбранный экран.
-///
-/// Комната подписывается на всё сама. Единственное место, где клиент меняет подписки на экраны:
-/// сразу после выбора зрителя и затем с каждым тактом — так чужие экраны отписываются не позже
-/// двух секунд, а потерянный запрос о выбранном экране повторяется, пока у него нет трека.
-///
-/// Каждый вызов `set_subscribed` SDK отправляет своим сообщением, и два вызова подряд доходят
-/// до сервера в произвольном порядке. Поэтому запросы отправляются только те, что меняют
-/// состояние клиента: отписка — когда клиент ещё просил подписку или держит чужой трек,
-/// подписка — когда не просил.
-///
-/// Трек считается полученным, только если подписку клиент просил: трек может прийти позже
-/// просьбы отписаться и остаться подключённым без действующей подписки — по такому кадры
-/// не идут.
-///
-/// Возвращает трек выбранного экрана, если он получен.
 /// Можно ли слать разворот подписки: с прошлого сигнала прошло не меньше `spacing`.
 fn subscription_signal_allowed(last_signal: Option<Duration>, spacing: Duration) -> bool {
     last_signal.is_none_or(|since| since >= spacing)
 }
 
+/// Подписка держится на весь показ: «Смотрю» управляет только приёмом, чужие экраны не
+/// отписываются. Повторная подписка после отписки не восстанавливает приём (2026-11-24:
+/// offer и answer здоровы, трек в клиент не приходит; лечат только переподключение или
+/// републикация), поэтому надёжность показа дороже экономии канала.
 fn sync_subscriptions(room: &Room, watch: &Watch, last_signal: &mut Option<Instant>) -> Option<RemoteVideoTrack> {
     let mut watched_track = None;
     for participant in room.remote_participants().values() {
-        let wanted = watch.identity() == Some(participant.identity().as_str());
+        let watched = watch.identity() == Some(participant.identity().as_str());
         for publication in participant.track_publications().into_values() {
             if publication.source() != TrackSource::Screenshare {
                 continue;
             }
-            let desired = publication.is_desired();
-            let attached = publication.track().is_some();
-            match subscription(wanted, desired, attached) {
-                Subscription::Keep => {}
-                Subscription::Subscribe | Subscription::Unsubscribe => {
-                    // Встречный разворот сразу после сигнала откладывается до тика: порядок
-                    // сообщений к серверу не гарантирован, побеждает пришедший последним.
-                    let since = last_signal.map(|at| at.elapsed());
-                    if subscription_signal_allowed(since, SUBSCRIPTION_SPACING) {
-                        log::debug!(
-                            "сверка: экран {} → {}",
-                            participant.identity(),
-                            if wanted { "запрашиваю подписку" } else { "отписываюсь" }
-                        );
-                        publication.set_subscribed(wanted);
-                        *last_signal = Some(Instant::now());
-                    }
+            if !publication.is_desired() || publication.track().is_none() {
+                let since = last_signal.map(|at| at.elapsed());
+                if subscription_signal_allowed(since, SUBSCRIPTION_SPACING) {
+                    log::debug!("сверка: экран {} → запрашиваю подписку", participant.identity());
+                    publication.set_subscribed(true);
+                    *last_signal = Some(Instant::now());
                 }
-                Subscription::Watch => {
-                    if let Some(RemoteTrack::Video(track)) = publication.track() {
-                        watched_track = Some(track);
-                    }
+            }
+            if watched {
+                if let Some(RemoteTrack::Video(track)) = publication.track() {
+                    watched_track = Some(track);
                 }
             }
         }
@@ -1134,27 +1063,9 @@ fn sync_subscriptions(room: &Room, watch: &Watch, last_signal: &mut Option<Insta
 /// не приходят дольше `stall`, а предыдущая развёртка (если была) отстояла дольше `cooldown`.
 /// Пауза с начала ожидания первого кадра (`None`) — не застой: повтор запроса и повторение
 /// ключевого кадра сами доводят приём.
-fn watch_is_stalled(
-    idle: Option<Duration>,
-    watching_live: bool,
-    since_resubscribe: Option<Duration>,
-    stall: Duration,
-    cooldown: Duration,
-) -> bool {
-    watching_live
-        && idle.is_some_and(|idle| idle >= stall)
-        && since_resubscribe.is_none_or(|since| since >= cooldown)
-}
-
-/// Публикация экрана участника, чьё имя передано; `None`, если такого участника нет.
-fn watched_publication(room: &Room, identity: Option<&str>) -> Option<RemoteTrackPublication> {
-    let identity = identity?;
-    room.remote_participants()
-        .values()
-        .find(|participant| participant.identity().as_str() == identity)?
-        .track_publications()
-        .into_values()
-        .find(|publication| publication.source() == TrackSource::Screenshare)
+/// Застой кадров приёма: зритель смотрит живой показ, а кадры не приходят дольше `stall`.
+fn frames_stalled(idle: Option<Duration>, watching_live: bool, stall: Duration) -> bool {
+    watching_live && idle.is_some_and(|idle| idle >= stall)
 }
 
 /// Записывает, показывает ли участник экран и каким кодеком. Публикации не экрана не считаются.
@@ -1392,30 +1303,12 @@ mod tests {
     }
 
     #[test]
-    fn watch_stall_watchdog_fires_only_without_fresh_frames_and_not_before_cooldown() {
+    fn screen_frames_stall_is_detected_only_while_watching_live() {
         let stall = Duration::from_secs(10);
-        let cooldown = Duration::from_secs(15);
-        assert!(!watch_is_stalled(None, true, None, stall, cooldown), "кадров не было вовсе: это обычное ожидание первого кадра");
-        assert!(!watch_is_stalled(Some(Duration::from_secs(3)), true, None, stall, cooldown), "кадры идут недавно");
-        assert!(watch_is_stalled(Some(Duration::from_secs(11)), true, None, stall, cooldown), "кадры встали: пора разворачивать подписку");
-        assert!(!watch_is_stalled(Some(Duration::from_secs(11)), false, None, stall, cooldown), "живой показ не смотрят: сторож молчит");
-        assert!(!watch_is_stalled(Some(Duration::from_secs(11)), true, Some(Duration::from_secs(5)), stall, cooldown), "развернулись недавно: ждём кулдаун");
-        assert!(watch_is_stalled(Some(Duration::from_secs(11)), true, Some(Duration::from_secs(20)), stall, cooldown), "кулдаун вышел: можно разворачивать снова");
-    }
-
-    #[test]
-    fn subscription_decision_covers_every_state() {
-        use Subscription::{Keep, Subscribe, Unsubscribe, Watch};
-        // Экран выбран:
-        assert_eq!(subscription(true, true, true), Watch, "трек получен: его показывают");
-        assert_eq!(subscription(true, true, false), Subscribe, "просил, а трека нет: запрос повторяется");
-        assert_eq!(subscription(true, false, true), Subscribe, "не просил: подписка запрашивается");
-        assert_eq!(subscription(true, false, false), Subscribe);
-        // Экран не выбран:
-        assert_eq!(subscription(false, true, true), Unsubscribe, "просил чужой экран: подписка снимается");
-        assert_eq!(subscription(false, true, false), Unsubscribe);
-        assert_eq!(subscription(false, false, true), Unsubscribe, "отписка не дошла, трек остался: запрос повторяется");
-        assert_eq!(subscription(false, false, false), Keep, "чужой экран не смотрят и не просили");
+        assert!(!frames_stalled(None, true, stall), "кадров не было вовсе: это обычное ожидание первого кадра");
+        assert!(!frames_stalled(Some(Duration::from_secs(3)), true, stall), "кадры идут недавно");
+        assert!(frames_stalled(Some(Duration::from_secs(11)), true, stall), "кадры встали: журнал предупреждает");
+        assert!(!frames_stalled(Some(Duration::from_secs(11)), false, stall), "живой показ не смотрят: сторож молчит");
     }
 
     #[test]
