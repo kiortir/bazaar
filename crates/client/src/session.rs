@@ -160,6 +160,7 @@ pub enum UiEvent {
 pub fn spawn_by_link(
     link: String,
     name: String,
+    microphone_on: bool,
     sink: SessionSink,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
     rt: &tokio::runtime::Handle,
@@ -193,7 +194,7 @@ pub fn spawn_by_link(
 
         let params = JoinParams { url: fetched.url, token: fetched.token, key: key.to_vec() };
         let sink = SessionSink { events, repaint, frame };
-        if let Err(error) = run(params, sink, commands).await {
+        if let Err(error) = run(params, microphone_on, sink, commands).await {
             let (text, retryable) = join_failure(&format!("{error:#}"));
             failed(text, retryable);
         }
@@ -203,6 +204,7 @@ pub fn spawn_by_link(
 /// Подключается к комнате и обслуживает встречу, пока не случится `End`.
 async fn run(
     params: JoinParams,
+    microphone_on: bool,
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
 ) -> anyhow::Result<()> {
@@ -240,8 +242,10 @@ async fn run(
     };
 
     // Идентификатор публикации трека микрофона: нет публикации — микрофон выключен.
+    // Публикуется только включённый микрофон: иначе вход делал две лишние переговорки —
+    // публикацию с немедленным снятием, на которых ломался ранний показ экрана.
     let mut published: Option<TrackSid> = None;
-    if audio.is_some() {
+    if publishes_microphone_at_join(audio.is_some(), microphone_on) {
         if let Err(error) = set_microphone(&room, audio.as_ref(), &mut published, true).await {
             log::warn!("микрофон: {error}");
             notices.push(format!("Не удалось включить микрофон: {error}"));
@@ -1073,6 +1077,11 @@ fn set_microphone_state(rows: &mut [ParticipantRow], identity: &str, source: Tra
 
 /// Ставит или снимает публикацию микрофона. Выключенный микрофон не публикуется вовсе,
 /// поэтому звук с него не покидает компьютер.
+/// Микрофон публикуется при входе, только когда он включён и есть аудиоустройства.
+fn publishes_microphone_at_join(audio_available: bool, microphone_on: bool) -> bool {
+    audio_available && microphone_on
+}
+
 async fn set_microphone(
     room: &Room,
     audio: Option<&PlatformAudio>,
@@ -1222,6 +1231,17 @@ mod tests {
         assert!(rows[0].microphone_on);
         set_microphone_state(&mut rows, "a", TrackSource::Microphone, false);
         assert!(!rows[0].microphone_on);
+    }
+
+    #[test]
+    fn microphone_at_join_publishes_only_when_enabled() {
+        assert!(publishes_microphone_at_join(true, true));
+        assert!(
+            !publishes_microphone_at_join(true, false),
+            "вход с выключенным микрофоном не публикует трек: публикация с немедленным снятием — две лишние переговорки"
+        );
+        assert!(!publishes_microphone_at_join(false, true), "без аудиоустройств публиковать нечего");
+        assert!(!publishes_microphone_at_join(false, false));
     }
 
     #[test]

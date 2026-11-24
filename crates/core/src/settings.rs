@@ -9,7 +9,7 @@ use crate::files;
 
 /// Настройки приложения. Хранятся в `%APPDATA%\kiotalk\config.toml`.
 /// Отсутствующие ключи читаются как пустые строки, поэтому файл можно дописывать руками.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Имя участника.
@@ -18,6 +18,17 @@ pub struct Settings {
     pub server_url: String,
     /// Секрет организатора. Лежит открытым текстом: он только разрешает создавать встречи.
     pub organizer_secret: String,
+    /// Включён ли микрофон при входе. Запоминается при переключении во время встречи:
+    /// вход сразу публикует или не публикует трек, без публикации с немедленным снятием.
+    pub microphone_on: bool,
+}
+
+impl Default for Settings {
+    /// Микрофон при входе включён: так ведёт себя и первая встреча без файла настроек,
+    /// и старый файл без этого ключа.
+    fn default() -> Self {
+        Self { name: String::new(), server_url: String::new(), organizer_secret: String::new(), microphone_on: true }
+    }
 }
 
 #[derive(Debug)]
@@ -91,6 +102,7 @@ mod tests {
             name: "Анна".into(),
             server_url: "http://127.0.0.1:8080".into(),
             organizer_secret: "s3cret".into(),
+            microphone_on: false,
         };
         assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
     }
@@ -110,6 +122,18 @@ mod tests {
     fn quotes_and_backslashes_survive_round_trip() {
         let settings = Settings { name: "C:\\Users\\\"Анна\"".into(), ..Default::default() };
         assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
+    }
+
+    #[test]
+    fn microphone_is_on_by_default_and_survives_round_trip() {
+        assert!(Settings::default().microphone_on, "по умолчанию микрофон при входе включён");
+        let settings = Settings { microphone_on: false, ..Default::default() };
+        assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
+    }
+
+    #[test]
+    fn microphone_in_old_file_without_the_key_is_on() {
+        assert!(Settings::parse("name = \"Борис\"\n").unwrap().microphone_on);
     }
 
     #[test]

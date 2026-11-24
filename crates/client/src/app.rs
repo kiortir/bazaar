@@ -315,7 +315,9 @@ impl App {
         let frames = Arc::new(LatestFrame::default());
         self.frames = frames.clone();
         let sink = SessionSink { events: self.tx.clone(), repaint: self.ctx.clone(), frame: frames };
-        session::spawn_by_link(link, name, sink, receiver, self.rt.handle());
+        // Микрофон входит в сохранённом состоянии: выключенный не публикуется вовсе,
+        // вместо публикации с немедленным снятием.
+        session::spawn_by_link(link, name, self.settings.microphone_on, sink, receiver, self.rt.handle());
         self.screen = Screen::Connecting;
     }
 
@@ -456,13 +458,16 @@ impl App {
             }
             RoomAction::StopScreenShare => SessionCommand::StopScreenShare,
             RoomAction::Watch(identity) => SessionCommand::Watch(identity),
-            RoomAction::ToggleMicrophone => {
-                let on = match &self.screen {
-                    Screen::InRoom(view) => !view.participants.iter().any(|row| row.is_self && row.microphone_on),
-                    _ => false,
-                };
-                SessionCommand::SetMicrophone(on)
-            }
+                RoomAction::ToggleMicrophone => {
+                    let on = match &self.screen {
+                        Screen::InRoom(view) => !view.participants.iter().any(|row| row.is_self && row.microphone_on),
+                        _ => false,
+                    };
+                    // Состояние запоминается: следующий вход сразу публикует микрофон в нём.
+                    self.settings.microphone_on = on;
+                    self.save_settings();
+                    SessionCommand::SetMicrophone(on)
+                }
             RoomAction::SelectMicrophone(id) => SessionCommand::SelectMicrophone(id),
             RoomAction::SelectOutput(id) => SessionCommand::SelectOutput(id),
             RoomAction::Leave => SessionCommand::Leave,
