@@ -20,7 +20,7 @@ use crate::{
     recording_indicator::{self, Recorders, Signal},
     recorder::Recorder,
     screen_capture::{self, CaptureTarget, NOT_CONNECTED, ScreenShare},
-    screen_view::{LatestFrame, Viewer, Watch, showing},
+    screen_view::{LatestFrame, Viewer, Watch},
 };
 
 /// Так часто обновляется список устройств: так подхватываются наушники, подключённые во встрече.
@@ -326,6 +326,22 @@ async fn run(
             let _ = tx.send(UiEvent::Watching(watch.identity().map(str::to_string)));
         };
     }
+    // Приём чужого экрана сбрасывается, но выбор и последний кадр остаются: показ того же
+    // показывающего может вернуться, а до смены выбора кадр стоит в области по спецификации.
+    macro_rules! detach_viewing {
+        () => {
+            drop(viewer.take());
+        };
+    }
+    // Смена выбора: кадр прежнего экрана не должен остаться на месте нового.
+    macro_rules! switch_watching {
+        () => {
+            drop(viewer.take());
+            frame.clear();
+            sync_screens!();
+            let _ = tx.send(UiEvent::Watching(watch.identity().map(str::to_string)));
+        };
+    }
     macro_rules! end_share {
         () => {
             share = None;
@@ -365,6 +381,15 @@ async fn run(
                                 note_screen(&mut remote_rows, &identity, &publication);
                             }
                         }
+                        // Зритель вошёл, когда показ уже идёт: включаемся на него сразу,
+                        // как на новую демонстрацию.
+                        if !watch.is_watching_live(&remote_rows) {
+                            if let Some(row) = remote_rows.iter().find(|row| row.screen_on) {
+                                if watch.choose(Some(row.identity.clone()), &remote_rows) {
+                                    switch_watching!();
+                                }
+                            }
+                        }
                         send_participants!();
                     }
                     RoomEvent::ParticipantConnected(participant) => {
@@ -377,9 +402,9 @@ async fn run(
                     }
                     RoomEvent::ParticipantDisconnected(participant) => {
                         let identity = participant.identity().to_string();
-                        // Показывающий вышел: его экран больше не смотрят.
-                        if showing(&remote_rows, &identity) && watch.screen_gone(&identity, reconnecting) {
-                            stop_viewing!();
+                        // Показывающий вышел: приём сбрасывается, выбор и последний кадр остаются.
+                        if watch.identity() == Some(identity.as_str()) {
+                            detach_viewing!();
                         }
                         remote_rows.retain(|row| row.identity != identity);
                         speaking.remove(&identity);
@@ -403,11 +428,18 @@ async fn run(
                         upsert_row(&mut remote_rows, &identity, &participant.name());
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
                         note_screen(&mut remote_rows, &identity, &publication);
-                        if publication.source() == TrackSource::Screenshare
-                            && watch.identity() == Some(identity.as_str())
-                        {
-                            // Зритель смотрел этот экран до переподключения: подписка возобновляется сразу.
-                            publication.set_subscribed(true);
+                        if publication.source() == TrackSource::Screenshare {
+                            if watch.identity() == Some(identity.as_str()) {
+                                // Зритель смотрел этот экран до переподключения или рестарта
+                                // показа: подписка возобновляется сразу.
+                                publication.set_subscribed(true);
+                            } else if !watch.is_watching_live(&remote_rows)
+                                && watch.choose(Some(identity.clone()), &remote_rows)
+                            {
+                                // Автопереключение: пока зритель не смотрит живой показ,
+                                // новая демонстрация включается сама.
+                                switch_watching!();
+                            }
                         }
                         send_participants!();
                     }
@@ -415,10 +447,11 @@ async fn run(
                         let identity = participant.identity().to_string();
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), false);
                         if publication.source() == TrackSource::Screenshare {
-                            // Показывающий закончил показ: его экран больше не смотрят.
+                            // Показывающий закончил показ: приём сбрасывается, выбор и последний
+                            // кадр остаются — рестарт показа возобновит приём по тому же выбору.
                             set_screen_state(&mut remote_rows, &identity, None);
-                            if watch.screen_gone(&identity, reconnecting) {
-                                stop_viewing!();
+                            if watch.identity() == Some(identity.as_str()) {
+                                detach_viewing!();
                             }
                         }
                         if publication.source() == TrackSource::Microphone {
@@ -514,20 +547,19 @@ async fn run(
                         } else if publication.source() == TrackSource::Screenshare
                             && watch.identity() == Some(identity.as_str())
                         {
-                            drop(viewer.take());
-                            frame.clear();
+                            detach_viewing!();
                         }
                     }
                     RoomEvent::TrackSubscriptionFailed { participant, track_sid, error } => {
                         // Оформляется только экран, который выбрали: подписку на остальные клиент не заказывает.
                         let screen = participant.get_track_publication(&track_sid);
                         let is_screen = screen.is_some_and(|screen| screen.source() == TrackSource::Screenshare);
-                        if is_screen && watch.screen_gone(&participant.identity().to_string(), false) {
+                        if is_screen && watch.identity() == Some(participant.identity().as_str()) {
                             let _ = tx.send(UiEvent::Notice(format!(
                                 "Не удалось показать экран {}: {error}",
                                 participant.name()
                             )));
-                            stop_viewing!();
+                            detach_viewing!();
                         }
                     }
                     // После полного переподключения экран может не опубликоваться снова:
@@ -690,11 +722,7 @@ async fn run(
                     }
                     SessionCommand::Watch(choice) => {
                         if watch.choose(choice, &remote_rows) {
-                            // Кадр прежнего экрана не должен остаться на месте нового.
-                            drop(viewer.take());
-                            frame.clear();
-                            sync_screens!();
-                            let _ = tx.send(UiEvent::Watching(watch.identity().map(str::to_string)));
+                            switch_watching!();
                         }
                     }
                 }

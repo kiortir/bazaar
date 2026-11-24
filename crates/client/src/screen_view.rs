@@ -160,15 +160,11 @@ impl Watch {
         true
     }
 
-    /// Экран участника исчез: показывающий закончил показ или вышел. Выбор сбрасывается
-    /// на «Ничего», кроме переподключения самого зрителя: тогда сервер показывает выход всех
-    /// участников, а экран вернётся. Возвращает `true`, если выбор изменился.
-    pub fn screen_gone(&mut self, identity: &str, reconnecting: bool) -> bool {
-        if reconnecting || self.identity() != Some(identity) {
-            return false;
-        }
-        self.0 = None;
-        true
+    /// Смотрит ли зритель прямо сейчас живой показ: выбран участник, который показывает экран.
+    /// Выбор переживает конец показа и выход показывающего (в области остаётся последний
+    /// кадр), поэтому «не живой» — это и «Ничего», и протухший выбор без идущего показа.
+    pub fn is_watching_live(&self, participants: &[ParticipantRow]) -> bool {
+        self.identity().is_some_and(|identity| showing(participants, identity))
     }
 
     /// Проверка после переподключения. Выбор держится, только если показывающий вернулся с экраном.
@@ -315,15 +311,21 @@ mod tests {
     }
 
     #[test]
-    fn choice_resets_when_the_watched_screen_disappears() {
+    fn watching_is_live_only_while_the_chosen_screen_shows() {
         let participants = [row("a", true), row("b", true)];
         let mut watch = Watch::default();
+        assert!(!watch.is_watching_live(&participants), "«Ничего» — живого показа нет");
         watch.choose(Some("a".to_string()), &participants);
-        assert!(!watch.screen_gone("b", false), "чужой экран не сбрасывает выбор");
+        assert!(watch.is_watching_live(&participants));
+        // Показывающий закончил показ: выбор остаётся, но живым он больше не считается —
+        // новая демонстрация может включиться автоматически.
+        let stopped = [row("a", false), row("b", true)];
+        assert!(!watch.is_watching_live(&stopped), "показ кончился");
+        assert_eq!(watch.identity(), Some("a"), "выбор переживает конец показа");
+        // Показывающий вышел из комнаты: строка исчезла, выбор всё ещё держится.
+        let gone = [row("b", true)];
+        assert!(!watch.is_watching_live(&gone));
         assert_eq!(watch.identity(), Some("a"));
-        assert!(watch.screen_gone("a", false));
-        assert_eq!(watch.identity(), None);
-        assert!(!watch.screen_gone("a", false), "выбора уже нет");
     }
 
     #[test]
@@ -331,13 +333,8 @@ mod tests {
         let participants = [row("a", true), row("b", true)];
         let mut watch = Watch::default();
         watch.choose(Some("a".to_string()), &participants);
-        // Пока зритель переподключается, сервер показывает выход всех участников.
-        assert!(!watch.screen_gone("a", true), "выбор переживает переподключение");
-        assert_eq!(watch.identity(), Some("a"));
         assert!(!watch.reconnected(&participants), "показывающий вернулся с экраном");
         assert_eq!(watch.identity(), Some("a"));
-
-        assert!(!watch.screen_gone("a", true));
         assert!(watch.reconnected(&[row("a", false), row("b", true)]), "экран не вернулся: сброс");
         assert_eq!(watch.identity(), None);
         assert!(!watch.reconnected(&[]), "выбора уже нет");

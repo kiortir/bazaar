@@ -186,11 +186,17 @@ pub fn show(
             Some(row) if screen.size().is_some() => {
                 let height = screen.size().expect("только что проверено").1;
                 let codec = (!row.screen_codec.is_empty()).then(|| format!(" · {}", row.screen_codec)).unwrap_or_default();
-                ui.label(format!("Экран: {}, {height}p{codec}", row.name));
+                // Выбор переживает конец показа: пока показывающий не показывает, в области стоит последний кадр.
+                let ended = (!row.screen_on).then_some(" (последний кадр)").unwrap_or_default();
+                ui.label(format!("Экран: {}, {height}p{codec}{ended}", row.name));
                 screen.show(ui, ui.available_rect_before_wrap());
             }
             // Выбран, но первый кадр ещё не пришёл.
             Some(row) => placeholder(ui, format!("Ждём экран: {}", row.name)),
+            // Показывающий вышел: последний кадр остаётся до смены выбора, имени уже нет.
+            None if state.watching.is_some() && screen.size().is_some() => {
+                screen.show(ui, ui.available_rect_before_wrap());
+            }
             // Выбран, но показывающего нет в списке: зритель переподключается и ждёт его возвращения.
             None if state.watching.is_some() => placeholder(ui, "Ждём экран…".to_string()),
             None => placeholder(ui, state.room.to_string()),
