@@ -1,5 +1,5 @@
-//! Показ своего экрана: захват монитора или окна в отдельном потоке, кадры не больше 1920
-//! по длинной стороне и публикация трека с источником «экран».
+//! Показ своего экрана: захват монитора или окна в отдельном потоке, кадры не больше 2560
+//! по длинной стороне (натив до потолка идёт как есть) и публикация трека с источником «экран».
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -205,7 +205,7 @@ impl ScreenShare {
 }
 
 /// Параметры публикации экрана: источник «экран», без симулкаста, 10 кадров в секунду
-/// и потолок 6 Мбит/с. При нехватке канала SDK держит разрешение, а не частоту кадров.
+/// и потолок 10 Мбит/с. При нехватке канала SDK держит разрешение, а не частоту кадров.
 fn publish_options(codec: VideoCodec) -> TrackPublishOptions {
     TrackPublishOptions {
         source: TrackSource::Screenshare,
@@ -569,10 +569,19 @@ mod tests {
     }
 
     #[test]
-    fn wide_frame_is_scaled_down_to_the_cap() {
+    fn wide_frame_within_the_cap_is_kept_as_is() {
         let (width, height) = (2000, 100);
         let frame = to_i420(&vec![255; (width * 4 * height) as usize], width * 4, width, height).expect("кадр переведён");
-        assert_eq!((frame.width(), frame.height()), (1920, 96));
+        assert_eq!((frame.width(), frame.height()), (2000, 100), "натив до потолка идёт без ресемплинга");
+        let (y, _, _) = frame.data();
+        assert!(y.iter().all(|&v| v >= 230), "белый кадр остаётся белым: {}", y[0]);
+    }
+
+    #[test]
+    fn wide_frame_is_scaled_down_to_the_cap() {
+        let (width, height) = (3200, 100);
+        let frame = to_i420(&vec![255; (width * 4 * height) as usize], width * 4, width, height).expect("кадр переведён");
+        assert_eq!((frame.width(), frame.height()), (2560, 80));
         let (y, _, _) = frame.data();
         assert!(y.iter().all(|&v| v >= 230), "белый кадр остаётся белым: {}", y[0]);
     }
@@ -651,7 +660,7 @@ mod tests {
         assert_eq!(options.video_codec, VideoCodec::VP9);
         assert!(!options.simulcast);
         let encoding = options.video_encoding.expect("поток задан явно");
-        assert_eq!(encoding.max_bitrate, 6_000_000);
+        assert_eq!(encoding.max_bitrate, 10_000_000);
         assert_eq!(encoding.max_framerate, 10.0);
     }
 

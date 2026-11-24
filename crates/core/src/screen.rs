@@ -1,11 +1,13 @@
 //! Показ экрана: ограничения кадра и вписывание кадра в область окна.
 
-/// Потолок длинной стороны кадра, который уходит в показ.
-pub const MAX_EDGE: u32 = 1920;
+/// Потолок длинной стороны кадра, который уходит в показ. Нативное разрешение до потолка
+/// идёт в показ как есть — без ресемплинга: текст у зрителя остаётся попиксельно резким.
+pub const MAX_EDGE: u32 = 2560;
 /// Сколько кадров в секунду уходит в показ.
 pub const FRAMES_PER_SEC: u32 = 10;
-/// Потолок скорости потока показа, бит в секунду.
-pub const MAX_BITRATE: u64 = 6_000_000;
+/// Потолок скорости потока показа, бит в секунду. Статичный текст кодеку хватает с
+/// избытком; потолок работает при движении (скролл, видео) на 1440p.
+pub const MAX_BITRATE: u64 = 10_000_000;
 
 /// Прямоугольник в окне, в логических пикселях.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,15 +54,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn long_side_is_capped_at_1920() {
-        assert_eq!(frame_size(3840, 2160), (1920, 1080));
-        assert_eq!(frame_size(2560, 1440), (1920, 1080));
-        assert_eq!(frame_size(2560, 1600), (1920, 1200));
-        assert_eq!(frame_size(2160, 3840), (1080, 1920), "портретный монитор");
+    fn long_side_is_capped_at_2560() {
+        assert_eq!(frame_size(3840, 2160), (2560, 1440), "4K сжимается до 1440p");
+        assert_eq!(frame_size(4096, 2160), (2560, 1350));
+        assert_eq!(frame_size(2160, 3840), (1440, 2560), "портретный монитор");
     }
 
     #[test]
     fn small_frames_keep_their_size() {
+        assert_eq!(frame_size(2560, 1440), (2560, 1440), "натив 1440p уходит без ресемплинга");
+        assert_eq!(frame_size(2560, 1600), (2560, 1600));
         assert_eq!(frame_size(1920, 1080), (1920, 1080));
         assert_eq!(frame_size(1036, 818), (1036, 818));
         assert_eq!(frame_size(800, 600), (800, 600));
@@ -69,7 +72,7 @@ mod tests {
     #[test]
     fn sides_are_always_even() {
         assert_eq!(frame_size(1037, 819), (1036, 818));
-        assert_eq!(frame_size(3440, 1440), (1920, 802), "3440: 1440 × 1920 / 3440 = 803");
+        assert_eq!(frame_size(3440, 1440), (2560, 1070), "3440: 1440 × 2560 / 3440 = 1071");
         assert_eq!(frame_size(1921, 1081), (1920, 1080));
         assert_eq!(frame_size(1, 1), (2, 2));
         assert_eq!(frame_size(0, 0), (2, 2));
@@ -78,12 +81,12 @@ mod tests {
     #[test]
     fn thin_frames_keep_at_least_two_pixels() {
         // Нулевая сторона кадра роняет процесс внутри кодировщика.
-        assert_eq!(frame_size(1921, 2), (1920, 2));
-        assert_eq!(frame_size(2, 1921), (2, 1920));
-        assert_eq!(frame_size(4000, 1), (1920, 2));
+        assert_eq!(frame_size(3001, 2), (2560, 2));
+        assert_eq!(frame_size(2, 3001), (2, 2560));
+        assert_eq!(frame_size(4000, 1), (2560, 2));
         // Произведение стороны на потолок не помещается в 32 бита.
-        assert_eq!(frame_size(u32::MAX, 1), (1920, 2));
-        assert_eq!(frame_size(u32::MAX, u32::MAX / 2 + 1), (1920, 960));
+        assert_eq!(frame_size(u32::MAX, 1), (2560, 2));
+        assert_eq!(frame_size(u32::MAX, u32::MAX / 2 + 1), (2560, 1280));
     }
 
     #[test]
