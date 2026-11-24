@@ -209,6 +209,16 @@ async fn run(
     let SessionSink { events: tx, repaint, frame } = sink;
     let key_provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), params.key);
     let mut options = RoomOptions::default();
+    // Режим одного peer connection (дефолт SDK 0.12) портит переговоры: SDK подмешивает
+    // stereo=1 в fmtp opus своих офферов, а сервер на новые аудио-строки отвечает своими
+    // параметрами (с usedtx=1 у микрофона, без stereo). На payload type 111 в группе BUNDLE
+    // оказываются два разных набора параметров — libwebrtc фиксирует коллизию кодеков
+    // (RFC 8843) на каждой ре-неготиации: публикация микрофона, подписка на чужой микрофон.
+    // Пока проверка не фатальна (field trial WebRTC-SdpBundlePayloadTypeCollisionCheck
+    // выключен), переговоры завершаются, но журнал засоряется ошибками INVALID_PARAMETER,
+    // а при включении проверки связь рвалась бы. Старый путь с двумя peer connections
+    // (дефолт браузерных клиентов LiveKit) этих коллизий не создаёт.
+    options.single_peer_connection = false;
     options.encryption = Some(E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider });
     let (room, mut events) = Room::connect(&params.url, &params.token, options)
         .await
