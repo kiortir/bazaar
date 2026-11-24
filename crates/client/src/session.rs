@@ -458,7 +458,9 @@ async fn run(
                             }
                         } else if publication.source() == TrackSource::Screenshare {
                             if watch.identity() == Some(identity.as_str()) {
-                                if let RemoteTrack::Video(track) = track {
+                                // Приём уже мог стартовать сверкой подписок: повторный запуск
+                                // перервал бы идущие кадры.
+                                if let (None, RemoteTrack::Video(track)) = (&viewer, track) {
                                     viewer = Some(Viewer::start(track, frame.clone(), repaint.clone()));
                                 }
                             }
@@ -596,7 +598,10 @@ async fn run(
                         });
                     }
                     SessionCommand::StartScreenShare { target } => {
-                        if share.is_none() {
+                        if let Some(active) = &share {
+                            // Показ уже идёт: окно получает ответ и не остаётся в «запускается».
+                            let _ = tx.send(UiEvent::Sharing(Sharing::Active(active.label.clone())));
+                        } else {
                             match ScreenShare::start(&room, target, capture_failed_tx.clone()).await {
                                 Ok(started) => {
                                     let _ = tx.send(UiEvent::Sharing(Sharing::Active(started.label.clone())));

@@ -191,6 +191,8 @@ pub fn show(
             }
             // Выбран, но первый кадр ещё не пришёл.
             Some(row) => placeholder(ui, format!("Ждём экран: {}", row.name)),
+            // Выбран, но показывающего нет в списке: зритель переподключается и ждёт его возвращения.
+            None if state.watching.is_some() => placeholder(ui, "Ждём экран…".to_string()),
             None => placeholder(ui, state.room.to_string()),
         }
     });
@@ -618,6 +620,21 @@ mod tests {
         let (_, texts, shapes) =
             show_offscreen(&ctx, state(&participants, &Sharing::Idle, Some("a")), &mut SourcePicker::Closed, &mut ScreenTexture::default());
         assert!(position(&texts, "Ждём экран: Анна").is_some());
+        assert!(position(&texts, "room1").is_none());
+        assert!(image_rect(&shapes).is_none());
+    }
+
+    #[test]
+    fn watched_screen_whose_participant_is_missing_is_still_waited_for() {
+        let ctx = egui::Context::default();
+        let participants = [row("me", "Я")];
+        let (_, texts, shapes) = show_offscreen(
+            &ctx,
+            state(&participants, &Sharing::Idle, Some("gone")),
+            &mut SourcePicker::Closed,
+            &ScreenTexture::default(),
+        );
+        assert!(position(&texts, "Ждём экран…").is_some(), "выбор держится, пока зритель переподключается");
         assert!(position(&texts, "room1").is_none());
         assert!(image_rect(&shapes).is_none());
     }
