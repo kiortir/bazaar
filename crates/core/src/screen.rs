@@ -1,0 +1,105 @@
+//! Показ экрана: ограничения кадра и вписывание кадра в область окна.
+
+/// Потолок длинной стороны кадра, который уходит в показ.
+pub const MAX_EDGE: u32 = 1920;
+/// Сколько кадров в секунду уходит в показ.
+pub const FRAMES_PER_SEC: u32 = 5;
+/// Потолок скорости потока показа, бит в секунду.
+pub const MAX_BITRATE: u64 = 2_000_000;
+
+/// Прямоугольник в окне, в логических пикселях.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FitRect {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Размер кадра, в который масштабируется кадр `width`×`height`: длинная сторона не больше
+/// `MAX_EDGE`, обе стороны чётные — кодировщику нужны чётные размеры. Кадр меньше потолка
+/// не увеличивается.
+pub fn frame_size(width: u32, height: u32) -> (u32, u32) {
+    let (width, height) = (width.max(2), height.max(2));
+    let long = width.max(height);
+    // Целочисленное умножение не уходит за разрядность: стороны кадра не больше 65536.
+    let (width, height) = if long > MAX_EDGE {
+        (width * MAX_EDGE / long, height * MAX_EDGE / long)
+    } else {
+        (width, height)
+    };
+    // Нечётная сторона уменьшается на пиксель.
+    (width & !1, height & !1)
+}
+
+/// Прямоугольник кадра `frame`, вписанный в область `area` и выровненный по её центру:
+/// кадр виден целиком, пропорции сохранены. Область без размера даёт пустой прямоугольник
+/// в её середине.
+pub fn fitted(frame: (u32, u32), area: (f32, f32)) -> FitRect {
+    let (frame_width, frame_height) = (frame.0.max(1) as f32, frame.1.max(1) as f32);
+    let (area_width, area_height) = (area.0.max(0.0), area.1.max(0.0));
+    let scale = (area_width / frame_width).min(area_height / frame_height);
+    let width = frame_width * scale;
+    let height = frame_height * scale;
+    FitRect {
+        left: (area_width - width) / 2.0,
+        top: (area_height - height) / 2.0,
+        width,
+        height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_side_is_capped_at_1920() {
+        assert_eq!(frame_size(3840, 2160), (1920, 1080));
+        assert_eq!(frame_size(2560, 1440), (1920, 1080));
+        assert_eq!(frame_size(2560, 1600), (1920, 1200));
+        assert_eq!(frame_size(2160, 3840), (1080, 1920), "портретный монитор");
+    }
+
+    #[test]
+    fn small_frames_keep_their_size() {
+        assert_eq!(frame_size(1920, 1080), (1920, 1080));
+        assert_eq!(frame_size(1036, 818), (1036, 818));
+        assert_eq!(frame_size(800, 600), (800, 600));
+    }
+
+    #[test]
+    fn sides_are_always_even() {
+        assert_eq!(frame_size(1037, 819), (1036, 818));
+        assert_eq!(frame_size(3440, 1440), (1920, 802), "3440: 1440 × 1920 / 3440 = 803");
+        assert_eq!(frame_size(1921, 1081), (1920, 1080));
+        assert_eq!(frame_size(1, 1), (2, 2));
+        assert_eq!(frame_size(0, 0), (2, 2));
+    }
+
+    #[test]
+    fn frame_fills_the_narrower_side_and_is_centred() {
+        assert_eq!(
+            fitted((1920, 1080), (800.0, 800.0)),
+            FitRect { left: 0.0, top: 175.0, width: 800.0, height: 450.0 }
+        );
+        assert_eq!(
+            fitted((1080, 1920), (800.0, 400.0)),
+            FitRect { left: 287.5, top: 0.0, width: 225.0, height: 400.0 }
+        );
+    }
+
+    #[test]
+    fn small_frame_is_enlarged_to_the_area() {
+        assert_eq!(
+            fitted((100, 50), (400.0, 200.0)),
+            FitRect { left: 0.0, top: 0.0, width: 400.0, height: 200.0 }
+        );
+    }
+
+    #[test]
+    fn area_without_size_gives_an_empty_rect() {
+        assert_eq!(fitted((1920, 1080), (0.0, 600.0)), FitRect { left: 0.0, top: 300.0, width: 0.0, height: 0.0 });
+        assert_eq!(fitted((1920, 1080), (800.0, -5.0)), FitRect { left: 400.0, top: 0.0, width: 0.0, height: 0.0 });
+    }
+}

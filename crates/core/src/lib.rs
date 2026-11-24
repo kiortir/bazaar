@@ -5,6 +5,7 @@ pub const RECORDINGS_DIR: &str = "Kiotalk";
 pub mod files;
 pub mod invite;
 pub mod recording;
+pub mod screen;
 pub mod settings;
 
 #[cfg(test)]
