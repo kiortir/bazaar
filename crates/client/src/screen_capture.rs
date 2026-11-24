@@ -66,7 +66,7 @@ enum First {
 /// Поток захвата остановился сам.
 #[derive(Debug)]
 pub struct CaptureFailed {
-    /// Совпадает с `Capture::id` показа, которому принадлежит поток.
+    /// Номер показа: совпадает с `ScreenShare::id`, пока показ идёт.
     pub id: u64,
     pub reason: String,
 }
@@ -231,8 +231,10 @@ impl Drop for Capture {
 /// Что захватчик уже отдал. Обновляется из потока захвата SDK.
 #[derive(Default)]
 struct Seen {
-    width: AtomicU32,
-    height: AtomicU32,
+    /// Размер последнего кадра: ширина в старших 32 битах, высота в младших; 0 — кадра ещё не было.
+    /// Размер хранится одним значением: два отдельных не прочитались бы «новая ширина со старой
+    /// высотой», если источник меняет разрешение.
+    size: AtomicU64,
     /// Ошибки захвата подряд.
     errors: AtomicU32,
 }
@@ -274,11 +276,11 @@ fn capture_loop(
 
     // Первый кадр решает размер трека.
     let deadline = Instant::now() + FIRST_FRAME;
-    let (width, height) = loop {
+    let size = loop {
         capturer.capture_frame();
-        let (width, height) = (seen.width.load(Ordering::Relaxed), seen.height.load(Ordering::Relaxed));
-        if width != 0 && height != 0 {
-            break (width, height);
+        let size = seen.size.load(Ordering::Relaxed);
+        if size != 0 {
+            break size;
         }
         if stop.load(Ordering::Relaxed) {
             return;
@@ -289,7 +291,7 @@ fn capture_loop(
         }
         thread::sleep(SLEEP_STEP);
     };
-    let _ = first.send(First::Frame { width, height });
+    let _ = first.send(First::Frame { width: (size >> 32) as u32, height: size as u32 });
 
     // Дальше — ровно `FRAMES_PER_SEC` кадров в секунду, пока показ не остановят.
     let period = Duration::from_secs(1) / FRAMES_PER_SEC;
@@ -340,8 +342,7 @@ fn on_frame(result: Result<DesktopFrame, CaptureError>, seen: &Seen, slot: &Once
     if width == 0 || height == 0 {
         return;
     }
-    seen.width.store(width, Ordering::Relaxed);
-    seen.height.store(height, Ordering::Relaxed);
+    seen.size.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
     let Some(source) = slot.get() else {
         return;
     };
@@ -366,7 +367,9 @@ fn on_frame(result: Result<DesktopFrame, CaptureError>, seen: &Seen, slot: &Once
 /// Переводит кадр захвата — 32 бита на пиксель, строки шагом `stride` — в I420 не больше
 /// `MAX_EDGE` по длинной стороне. `None`, если кадр не помещается в данные.
 fn to_i420(data: &[u8], stride: u32, width: u32, height: u32) -> Option<I420Buffer> {
-    if stride < width * 4 || data.len() < stride as usize * height as usize {
+    // Считается в 64 битах: произведение сторон не обязано помещаться в 32.
+    let bytes = u64::from(stride) * u64::from(height);
+    if u64::from(stride) < u64::from(width) * 4 || (data.len() as u64) < bytes {
         return None;
     }
     // Перевод и масштабирование делает libyuv: это быстро и в отладочной сборке.
@@ -430,6 +433,28 @@ mod tests {
     fn small_frame_is_kept_as_is() {
         let frame = to_i420(&bgra_frame(0, 0, 0), 8, 2, 2).expect("кадр переведён");
         assert_eq!((frame.width(), frame.height()), (2, 2));
+    }
+
+    #[test]
+    fn frame_with_padded_rows_keeps_the_picture() {
+        // Захватчик выравнивает строки: шаг больше строки пикселей. Слева красная полоса, справа синяя.
+        let (width, height, stride) = (4u32, 2u32, 20u32);
+        let mut data = vec![200u8; (stride * height) as usize];
+        for row in 0..height as usize {
+            for column in 0..width as usize {
+                let pixel = if column < 2 { [0, 0, 255, 255] } else { [255, 0, 0, 255] };
+                let at = row * stride as usize + column * 4;
+                data[at..at + 4].copy_from_slice(&pixel);
+            }
+        }
+        let frame = to_i420(&data, stride, width, height).expect("кадр переведён");
+        let (y, _, _) = frame.data();
+        for row in 0..height as usize {
+            let line = &y[row * width as usize..row * width as usize + width as usize];
+            // Яркость по BT.601: у красного около 82, у синего около 41.
+            assert!(line[..2].iter().all(|&y| (75..=90).contains(&y)), "слева красное: {line:?}");
+            assert!(line[2..].iter().all(|&y| (35..=50).contains(&y)), "справа синее: {line:?}");
+        }
     }
 
     #[test]
