@@ -31,10 +31,20 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 const UNAVAILABLE: &str = "захват экрана недоступен на этой системе";
 const NO_FRAME: &str = "захват не отдал ни одного кадра";
 const SOURCE_GONE: &str = "показанный монитор или окно больше не существуют";
+/// Захватчик сразу и стабильно отказывается: этот источник ему взять не по силам.
+const CAPTURE_REFUSED: &str = "захватчик не смог начать захват этого монитора или окна — попробуйте другой";
+/// Показ нельзя начать, пока клиент переподключается: трек ушёл бы в мёртвую комнату.
+pub const NOT_CONNECTED: &str = "нет связи с комнатой";
 /// Переменная окружения, которой задаётся кодек показа: `vp8`, `vp9` или `av1`.
 const ENV_CODEC: &str = "KIOTALK_SCREEN_CODEC";
 /// Столько захват ждёт первый кадр.
 const FIRST_FRAME: Duration = Duration::from_secs(5);
+/// Столько постоянных ошибок подряд означают отказ захватчика: так незахватываемое окно
+/// распознаётся за долю секунды, а не после ожидания первого кадра.
+const REFUSED_AFTER: u32 = 5;
+/// Столько публикация трека ждёт подтверждения сервера.
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
+const PUBLISH_TIMED_OUT: &str = "сервер не подтвердил публикацию экрана за 10 секунд";
 /// Столько ошибок захвата подряд означают, что источник исчез: три секунды при пяти кадрах в секунду.
 const GONE_AFTER: u32 = 3 * FRAMES_PER_SEC;
 /// С таким шагом поток захвата спит: так он быстро замечает остановку.
@@ -74,6 +84,15 @@ pub struct CaptureFailed {
 /// Перечисляет мониторы и окна. Мониторы идут первыми, по порядку; окна — с непустыми
 /// заголовками. Ошибка — когда SDK не смог создать захватчик.
 pub fn list_sources() -> Result<Vec<CaptureTarget>, String> {
+    // На Windows перечислению нужен COM, и инициализация его не должна оставаться на
+    // потоке, который вызвал `list_sources`: перечисление идёт в собственном потоке,
+    // который вместе с квартирой COM закончится.
+    thread::scope(|scope| scope.spawn(enumerate_sources).join().unwrap())
+}
+
+/// Само перечисление; идёт в отдельном потоке.
+fn enumerate_sources() -> Result<Vec<CaptureTarget>, String> {
+    prepare_thread();
     let mut sources = Vec::new();
     for kind in [CaptureKind::Screen, CaptureKind::Window] {
         let capturer = capturer(kind).ok_or_else(|| UNAVAILABLE.to_string())?;
@@ -95,6 +114,22 @@ pub fn list_sources() -> Result<Vec<CaptureTarget>, String> {
     Ok(sources)
 }
 
+/// Готовит поток к работе захватчика. SDK инициализирует COM только в своих потоках,
+/// а на Windows Windows Graphics Capture работает лишь там, где COM инициализирован.
+#[cfg(windows)]
+fn prepare_thread() {
+    unsafe {
+        windows_sys::Win32::System::Com::CoInitializeEx(
+            std::ptr::null(),
+            windows_sys::Win32::System::Com::COINIT_MULTITHREADED as u32,
+        );
+    }
+}
+
+/// На других системах захватчику ничего не нужно.
+#[cfg(not(windows))]
+fn prepare_thread() {}
+
 /// Показ своего экрана: захват и опубликованный трек.
 pub struct ScreenShare {
     /// Поля перечислены в порядке удаления: первым останавливается захват, затем трек.
@@ -114,7 +149,7 @@ impl ScreenShare {
     /// размер трека — и публикует трек. Если источник исчезнет позже, поток захвата
     /// сообщит об этом в `failed`.
     pub async fn start(
-        room: &Room,
+        local: &LocalParticipant,
         target: CaptureTarget,
         failed: UnboundedSender<CaptureFailed>,
     ) -> Result<Self, String> {
@@ -128,15 +163,19 @@ impl ScreenShare {
             Ok(Err(_)) | Err(_) => return Err(NO_FRAME.to_string()),
         };
         let (width, height) = screen::frame_size(size.0, size.1);
-        log::info!("показ экрана: {}, {}×{} → {width}×{height}, кодек {}", target.label, size.0, size.1, codec.as_str());
+        log::info!("показ экрана: {}, {}×{} → {width}×{height}, запрошен кодек {}", target.label, size.0, size.1, codec.as_str());
 
         let source = NativeVideoSource::new(VideoResolution { width, height }, true);
         let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source.clone()));
-        let publication = room
-            .local_participant()
-            .publish_track(LocalTrack::Video(track.clone()), publish_options(codec))
-            .await
-            .map_err(|error| format!("{error}"))?;
+        // Публикация может зависнуть на прервавшейся связи: без потолка запуск показа не
+        // вернулся бы никогда.
+        let publication = tokio::time::timeout(
+            PUBLISH_TIMEOUT,
+            local.publish_track(LocalTrack::Video(track.clone()), publish_options(codec)),
+        )
+        .await
+        .map_err(|_| PUBLISH_TIMED_OUT.to_string())?
+        .map_err(|error| error.to_string())?;
         // Трек опубликован: с этого момента кадры захвата уходят в него.
         let _ = slot.set(source);
         let id = capture.id;
@@ -258,6 +297,7 @@ fn capture_loop(
     first: oneshot::Sender<First>,
     failed: UnboundedSender<CaptureFailed>,
 ) {
+    prepare_thread();
     let Some(mut capturer) = capturer(target.kind) else {
         let _ = first.send(First::Failed(UNAVAILABLE.to_string()));
         return;
@@ -281,6 +321,12 @@ fn capture_loop(
         let size = seen.size.load(Ordering::Relaxed);
         if size != 0 {
             break size;
+        }
+        // Захватчик стабильно отказывается, не отдав ни кадра: например, это окно,
+        // которое Windows Graphics Capture взять не может.
+        if seen.errors.load(Ordering::Relaxed) >= REFUSED_AFTER {
+            let _ = first.send(First::Failed(CAPTURE_REFUSED.to_string()));
+            return;
         }
         if stop.load(Ordering::Relaxed) {
             return;
@@ -307,7 +353,8 @@ fn capture_loop(
             return;
         }
         capturer.capture_frame();
-        next += period;
+        // Отставший цикл не наверстывает упущенное: следующий кадр идёт через полный период.
+        next = next.max(Instant::now()) + period;
         if !sleep_until(&stop, next) {
             return;
         }

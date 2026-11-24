@@ -33,32 +33,58 @@ pub struct ScreenFrame {
 
 /// Последний кадр показываемого экрана. Задача приёма кладёт сюда кадры, окно забирает
 /// новейший: пока окно занято — например, системным диалогом, — кадры не копятся.
+///
+/// Кадры помечены поколением. Отмена приёма не останавливает задачу посреди перевода кадра:
+/// без метки она успела бы положить кадр уже после очистки очереди, и чужой кадр встал бы
+/// под подписью нового экрана.
 #[derive(Debug, Default)]
 pub struct LatestFrame {
-    frame: Mutex<Option<ScreenFrame>>,
+    state: Mutex<FrameState>,
+}
+
+#[derive(Debug, Default)]
+struct FrameState {
+    /// Растёт с каждой очисткой: приём старшего поколения больше не может класть кадры.
+    generation: u64,
+    frame: Option<ScreenFrame>,
 }
 
 impl LatestFrame {
-    /// Кладёт новейший кадр.
-    pub fn replace(&self, image: ColorImage) {
+    /// Номер текущего поколения; его берёт задача приёма при старте.
+    pub fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// Кладёт новейший кадр приёма поколения `generation`; чужое поколение молча отбрасывается.
+    pub fn replace(&self, generation: u64, image: ColorImage) {
         static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
 
+        let mut state = self.lock();
+        if state.generation != generation {
+            return;
+        }
         let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
-        *self.lock() = Some(ScreenFrame { serial, image: Arc::new(image) });
+        state.frame = Some(ScreenFrame { serial, image: Arc::new(image) });
     }
 
     /// Новейший кадр, если он не `shown` — тот, что уже в текстуре окна.
     pub fn newer(&self, shown: Option<u64>) -> Option<ScreenFrame> {
-        self.lock().as_ref().filter(|frame| Some(frame.serial) != shown).cloned()
+        self.lock().frame.as_ref().filter(|frame| Some(frame.serial) != shown).cloned()
     }
 
-    /// Кадров больше нет: показанного экрана в окне быть не должно.
+    /// Очередь пуста: показанного экрана в окне быть не должно.
+    pub fn is_empty(&self) -> bool {
+        self.lock().frame.is_none()
+    }
+
+    /// Кадров больше нет, а приёмы, запущенные до этой очистки, больше не могут их класть.
     pub fn clear(&self) {
-        *self.lock() = None;
+        let mut state = self.lock();
+        *state = FrameState { generation: state.generation.wrapping_add(1), frame: None };
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<ScreenFrame>> {
-        self.frame.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, FrameState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -70,6 +96,8 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn start(track: RemoteVideoTrack, frames: Arc<LatestFrame>, repaint: egui::Context) -> Self {
+        // Поколение фиксируется при старте: очистка очереди после него отменяет плоды этой задачи.
+        let generation = frames.generation();
         let task = tokio::spawn(async move {
             // Очередь SDK держит один кадр: отставшая задача получит новейший, а не очередь.
             let mut stream = NativeVideoStream::new(track.rtc_track());
@@ -77,7 +105,7 @@ impl Viewer {
                 let image = catch_unwind(AssertUnwindSafe(|| to_image(&frame)));
                 match image {
                     Ok(Some(image)) => {
-                        frames.replace(image);
+                        frames.replace(generation, image);
                         repaint.request_repaint();
                     }
                     Ok(None) => {}
@@ -161,7 +189,7 @@ pub fn showing(participants: &[ParticipantRow], identity: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
+    use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
 
     use super::*;
 
@@ -186,6 +214,23 @@ mod tests {
         }
     }
 
+    /// Кадр одного цвета в I420: 601-ограниченный диапазон, как у кодировщика.
+    fn plain_frame(width: u32, height: u32, luma: u8, chroma_blue: u8, chroma_red: u8) -> BoxVideoFrame {
+        let mut buffer = I420Buffer::new(width, height);
+        {
+            let (y, u, v) = buffer.data_mut();
+            y.fill(luma);
+            u.fill(chroma_blue);
+            v.fill(chroma_red);
+        }
+        VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us: 0,
+            frame_metadata: None,
+            buffer: Box::new(buffer),
+        }
+    }
+
     #[test]
     fn frame_becomes_an_opaque_image_of_the_same_size() {
         let image = to_image(&frame(64, 32)).expect("кадр переведён");
@@ -205,21 +250,7 @@ mod tests {
 
     #[test]
     fn grey_frame_stays_grey() {
-        let mut buffer = I420Buffer::new(64, 32);
-        {
-            let (y, u, v) = buffer.data_mut();
-            y.fill(126);
-            u.fill(128);
-            v.fill(128);
-        }
-        let buffer: Box<dyn VideoBuffer> = Box::new(buffer);
-        let source = VideoFrame {
-            rotation: VideoRotation::VideoRotation0,
-            timestamp_us: 0,
-            frame_metadata: None,
-            buffer,
-        };
-        let image = to_image(&source).expect("кадр переведён");
+        let image = to_image(&plain_frame(64, 32, 126, 128, 128)).expect("кадр переведён");
         for pixel in &image.pixels {
             let [r, g, b, a] = pixel.to_array();
             assert_eq!([r, g, b, a], [128, 128, 128, 255], "серый остаётся серым и непрозрачным");
@@ -227,16 +258,44 @@ mod tests {
     }
 
     #[test]
+    fn red_frame_stays_red() {
+        // Красный в I420: яркость 82, синяя составляющая 90, красная 240. Так проверяется
+        // порядок каналов: серый и чёрный его не различают.
+        let image = to_image(&plain_frame(64, 32, 82, 90, 240)).expect("кадр переведён");
+        for pixel in &image.pixels {
+            let [r, g, b, a] = pixel.to_array();
+            assert!(r > 200 && g < 60 && b < 60 && a == 255, "красный остаётся красным: [{r}, {g}, {b}, {a}]");
+        }
+    }
+
+    #[test]
     fn window_keeps_only_the_newest_frame() {
         let frames = LatestFrame::default();
         assert!(frames.newer(None).is_none(), "кадров ещё нет");
-        frames.replace(ColorImage::filled([2, 1], egui::Color32::WHITE));
-        frames.replace(ColorImage::filled([2, 1], egui::Color32::BLACK));
+        let generation = frames.generation();
+        frames.replace(generation, ColorImage::filled([2, 1], egui::Color32::WHITE));
+        frames.replace(generation, ColorImage::filled([2, 1], egui::Color32::BLACK));
         let newest = frames.newer(None).expect("есть кадр");
         assert_eq!(*newest.image, ColorImage::filled([2, 1], egui::Color32::BLACK));
         assert!(frames.newer(Some(newest.serial)).is_none(), "этот кадр уже показан");
         frames.clear();
         assert!(frames.newer(None).is_none());
+    }
+
+    #[test]
+    fn late_frame_of_a_cancelled_reception_is_dropped() {
+        let frames = LatestFrame::default();
+        let cancelled = frames.generation();
+        frames.replace(cancelled, ColorImage::filled([2, 1], egui::Color32::WHITE));
+        frames.clear();
+        assert!(frames.is_empty());
+        // Отменённая задача заканчивает перевод кадра уже после очистки.
+        frames.replace(cancelled, ColorImage::filled([2, 1], egui::Color32::BLACK));
+        assert!(frames.is_empty(), "кадр отменённого приёма не попадает в очищенную очередь");
+        let current = frames.generation();
+        assert_ne!(current, cancelled);
+        frames.replace(current, ColorImage::filled([2, 1], egui::Color32::BLACK));
+        assert!(!frames.is_empty(), "новый приём кладёт кадры");
     }
 
     #[test]

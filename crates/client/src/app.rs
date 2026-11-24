@@ -655,7 +655,7 @@ mod tests {
             panic!("встреча открыта");
         };
         view.watching = Some("a".to_string());
-        app.frames.replace(egui::ColorImage::filled([8, 8], egui::Color32::WHITE));
+        app.frames.replace(app.frames.generation(), egui::ColorImage::filled([8, 8], egui::Color32::WHITE));
         let ctx = app.ctx.clone();
         app.refresh_screen(&ctx);
         let Screen::InRoom(view) = &app.screen else {

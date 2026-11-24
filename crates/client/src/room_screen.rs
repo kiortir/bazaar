@@ -302,6 +302,12 @@ pub struct ScreenTexture {
 impl ScreenTexture {
     /// Загружает новейший кадр, если он ещё не загружен.
     pub fn refresh(&mut self, ctx: &egui::Context, frames: &LatestFrame) {
+        // Очередь пуста — показанного экрана в окне быть не должно: прежний кадр не остаётся
+        // в текстуре, пока выбор не вернулся.
+        if frames.is_empty() {
+            self.clear();
+            return;
+        }
         let Some(frame) = frames.newer(self.loaded) else {
             return;
         };
@@ -497,7 +503,7 @@ mod tests {
     /// Текстура с загруженным белым кадром 64×36.
     fn loaded_screen(ctx: &egui::Context) -> ScreenTexture {
         let frames = LatestFrame::default();
-        frames.replace(egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+        frames.replace(frames.generation(), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
         let mut screen = ScreenTexture::default();
         screen.refresh(ctx, &frames);
         screen
@@ -699,11 +705,11 @@ mod tests {
         screen.refresh(&ctx, &frames);
         assert_eq!(screen.size(), None, "кадра ещё не было");
 
-        frames.replace(egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+        frames.replace(frames.generation(), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
         screen.refresh(&ctx, &frames);
         assert_eq!(screen.size(), Some((64, 36)));
 
-        frames.replace(egui::ColorImage::filled([32, 32], egui::Color32::BLACK));
+        frames.replace(frames.generation(), egui::ColorImage::filled([32, 32], egui::Color32::BLACK));
         screen.refresh(&ctx, &frames);
         assert_eq!(screen.size(), Some((32, 32)), "новый кадр заменяет прежний");
 
@@ -714,8 +720,23 @@ mod tests {
         screen.refresh(&ctx, &frames);
         assert_eq!(screen.size(), None);
 
-        frames.replace(egui::ColorImage::filled([8, 8], egui::Color32::BLACK));
+        frames.replace(frames.generation(), egui::ColorImage::filled([8, 8], egui::Color32::BLACK));
         screen.refresh(&ctx, &frames);
         assert_eq!(screen.size(), Some((8, 8)), "новый кадр загружается в новую текстуру");
+    }
+
+    #[test]
+    fn screen_texture_is_dropped_with_the_frame_queue() {
+        let ctx = egui::Context::default();
+        let frames = LatestFrame::default();
+        let mut screen = ScreenTexture::default();
+        frames.replace(frames.generation(), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+        screen.refresh(&ctx, &frames);
+        assert_eq!(screen.size(), Some((64, 36)));
+
+        // Очередь очистилась без текстуры: при отрисовке пустой кадр не остаётся в окне.
+        frames.clear();
+        screen.refresh(&ctx, &frames);
+        assert_eq!(screen.size(), None, "пустая очередь сбрасывает текстуру");
     }
 }

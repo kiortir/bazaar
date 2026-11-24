@@ -19,7 +19,7 @@ use crate::{
     api,
     recording_indicator::{self, Recorders, Signal},
     recorder::Recorder,
-    screen_capture::{self, CaptureTarget, ScreenShare},
+    screen_capture::{self, CaptureTarget, NOT_CONNECTED, ScreenShare},
     screen_view::{LatestFrame, Viewer, Watch, showing},
 };
 
@@ -256,6 +256,12 @@ async fn run(
     let mut reconnecting = false;
     let mut recorders = Recorders::default();
     let mut share: Option<ScreenShare> = None;
+    // Запуск показа идёт в стороне от цикла сессии: захватчик ждёт первый кадр, публикация —
+    // подтверждение сервера. Здесь ждёт его результат.
+    let (share_started_tx, mut share_started_rx) = mpsc::unbounded_channel();
+    let mut share_starting: Option<tokio::task::JoinHandle<()>> = None;
+    // «Прекратить», нажатое во время запуска: свежий показ останавливается, как только запустится.
+    let mut stop_share_when_started = false;
     let mut viewer: Option<Viewer> = None;
     let mut watch = Watch::default();
     // Момент, когда выбор в «Смотрю» сбросится, если показывающий не вернётся после переподключения.
@@ -426,6 +432,17 @@ async fn run(
                         if let Some(share) = &mut share {
                             share.sid = publication.sid();
                         }
+                        // Трек без показа — осиротевший запуск, прервавшийся сразу после публикации:
+                        // задача запуска отменена, и снять трек некому.
+                        if share.is_none() && share_starting.is_none() {
+                            let local = local.clone();
+                            let sid = publication.sid();
+                            tokio::spawn(async move {
+                                if let Err(error) = local.unpublish_track(&sid).await {
+                                    log::warn!("осиротевший трек экрана не снят: {error}");
+                                }
+                            });
+                        }
                     }
                     RoomEvent::LocalTrackPublished { publication, track, .. }
                     | RoomEvent::LocalTrackRepublished { publication, track, .. }
@@ -526,7 +543,11 @@ async fn run(
                 match command {
                     SessionCommand::Leave => break End::Left,
                     SessionCommand::SetMicrophone(on) => {
-                        if let Err(error) = set_microphone(&room, audio.as_ref(), &mut published, on).await {
+                        // Включение во время переподключения публикует трек в мёртвую комнату:
+                        // после восстановления связи микрофон остаётся выключенным.
+                        if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
+                            let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
+                        } else if let Err(error) = set_microphone(&room, audio.as_ref(), &mut published, on).await {
                             log::warn!("микрофон: {error}");
                             let verb = if on { "включить" } else { "выключить" };
                             let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
@@ -604,23 +625,32 @@ async fn run(
                         if let Some(active) = &share {
                             // Показ уже идёт: окно получает ответ и не остаётся в «запускается».
                             let _ = tx.send(UiEvent::Sharing(Sharing::Active(active.label.clone())));
+                        } else if share_starting.is_some() {
+                            // Запуск уже идёт: новое нажатие его не отменяет и второй не начинает.
+                            stop_share_when_started = false;
+                            let _ = tx.send(UiEvent::Sharing(Sharing::Starting));
+                        } else if room.connection_state() != ConnectionState::Connected {
+                            // Показ нельзя начать во время переподключения: трек ушёл бы в мёртвую комнату.
+                            let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+                            let _ = tx.send(UiEvent::Notice(format!("Не удалось начать показ экрана: {NOT_CONNECTED}")));
                         } else {
-                            match ScreenShare::start(&room, target, capture_failed_tx.clone()).await {
-                                Ok(started) => {
-                                    let _ = tx.send(UiEvent::Sharing(Sharing::Active(started.label.clone())));
-                                    share = Some(started);
-                                }
-                                Err(text) => {
-                                    log::warn!("показ экрана не начался: {text}");
-                                    let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
-                                    let _ = tx.send(UiEvent::Notice(format!("Не удалось начать показ экрана: {text}")));
-                                }
-                            }
+                            stop_share_when_started = false;
+                            let local = local.clone();
+                            let failed = capture_failed_tx.clone();
+                            let started_tx = share_started_tx.clone();
+                            share_starting = Some(tokio::spawn(async move {
+                                let _ = started_tx.send(ScreenShare::start(&local, target, failed).await);
+                            }));
+                            let _ = tx.send(UiEvent::Sharing(Sharing::Starting));
                         }
                     }
                     SessionCommand::StopScreenShare => {
                         if let Some(started) = share.take() {
                             stop_share(&room, started, &tx).await;
+                        } else if share_starting.is_some() {
+                            // Запуск ещё идёт: когда он закончится, свежий показ сразу остановится.
+                            stop_share_when_started = true;
+                            let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
                         }
                     }
                     SessionCommand::Watch(choice) => {
@@ -643,6 +673,27 @@ async fn run(
                         stop_share(&room, started, &tx).await;
                         let _ = tx.send(UiEvent::Notice(format!("Показ экрана остановлен: {}", failed.reason)));
                     }
+                }
+            }
+            // Запуск показа закончился в стороне: трек опубликован или захватчик отказал.
+            started = share_started_rx.recv() => {
+                share_starting = None;
+                match started {
+                    // «Прекратить» успело до запуска: свежий показ сразу останавливается.
+                    Some(Ok(started)) if stop_share_when_started => {
+                        stop_share_when_started = false;
+                        stop_share(&room, started, &tx).await;
+                    }
+                    Some(Ok(started)) => {
+                        let _ = tx.send(UiEvent::Sharing(Sharing::Active(started.label.clone())));
+                        share = Some(started);
+                    }
+                    Some(Err(text)) => {
+                        log::warn!("показ экрана не начался: {text}");
+                        let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+                        let _ = tx.send(UiEvent::Notice(format!("Не удалось начать показ экрана: {text}")));
+                    }
+                    None => {}
                 }
             }
             // Писатель сам закончил запись: прервал из-за ошибки или упал. Файлы уже закрыты.
@@ -719,6 +770,11 @@ async fn run(
         if let Err(error) = share.stop(&room).await {
             log::debug!("показ экрана не снят при выходе: {error}");
         }
+    }
+    // Идущий запуск показа останавливается; осиротевший после публикации трек снимается
+    // обработчиком события о публикации.
+    if let Some(starting) = share_starting.take() {
+        starting.abort();
     }
     drop(viewer.take());
     frame.clear();
@@ -881,6 +937,33 @@ fn note_screen(rows: &mut [ParticipantRow], identity: &str, publication: &Remote
     }
 }
 
+/// Что сверке подписок делать с экраном участника.
+#[derive(Debug, PartialEq, Eq)]
+enum Subscription {
+    /// Подписка уже совпадает с выбором.
+    Keep,
+    /// Просить подписку: экран выбран, а клиент его ещё не просил.
+    Subscribe,
+    /// Снимать подписку: экран не выбран, а клиент ещё просил его или держит его трек.
+    Unsubscribe,
+    /// Экран выбран, подписка запрошена и трек получен: его можно показывать.
+    Watch,
+}
+
+/// Решение сверки для одной публикации: `wanted` — выбран ли этот участник в «Смотрю»,
+/// `desired` — просит ли клиент подписку сейчас, `attached` — пришёл ли уже трек.
+fn subscription(wanted: bool, desired: bool, attached: bool) -> Subscription {
+    match (wanted, desired, attached) {
+        (true, true, true) => Subscription::Watch,
+        (true, true, false) => Subscription::Subscribe,
+        (true, false, _) => Subscription::Subscribe,
+        (false, true, _) => Subscription::Unsubscribe,
+        // Отписка могла не дойти до сервера, а трек остался прикреплённым: запрос повторяется.
+        (false, false, true) => Subscription::Unsubscribe,
+        (false, false, false) => Subscription::Keep,
+    }
+}
+
 /// Подводит экраны под выбор в «Смотрю»: у клиента подписан ровно выбранный экран.
 ///
 /// Комната подписывается на всё сама. Единственное место, где клиент меняет подписки на экраны:
@@ -889,7 +972,8 @@ fn note_screen(rows: &mut [ParticipantRow], identity: &str, publication: &Remote
 ///
 /// Каждый вызов `set_subscribed` SDK отправляет своим сообщением, и два вызова подряд доходят
 /// до сервера в произвольном порядке. Поэтому запросы отправляются только те, что меняют
-/// состояние клиента: отписка — когда клиент ещё просил подписку, подписка — когда не просил.
+/// состояние клиента: отписка — когда клиент ещё просил подписку или держит чужой трек,
+/// подписка — когда не просил.
 ///
 /// Трек считается полученным, только если подписку клиент просил: трек может прийти позже
 /// просьбы отписаться и остаться подключённым без действующей подписки — по такому кадры
@@ -905,14 +989,15 @@ fn sync_subscriptions(room: &Room, watch: &Watch) -> Option<RemoteVideoTrack> {
                 continue;
             }
             let desired = publication.is_desired();
-            if wanted != desired {
-                // Клиент просил не то, что выбрано: подписка ставится или снимается.
-                publication.set_subscribed(wanted);
-            } else if let Some(RemoteTrack::Video(track)) = publication.track().filter(|_| wanted) {
-                watched_track = Some(track);
-            } else if wanted {
-                // Подписка запрошена, а трека ещё нет: запрос повторяется.
-                publication.set_subscribed(true);
+            let attached = publication.track().is_some();
+            match subscription(wanted, desired, attached) {
+                Subscription::Keep => {}
+                Subscription::Subscribe | Subscription::Unsubscribe => publication.set_subscribed(wanted),
+                Subscription::Watch => {
+                    if let Some(RemoteTrack::Video(track)) = publication.track() {
+                        watched_track = Some(track);
+                    }
+                }
             }
         }
     }
@@ -1127,6 +1212,21 @@ mod tests {
         assert_eq!(codec_name("video/VP8"), "VP8");
         assert_eq!(codec_name("video/rtx"), "rtx");
         assert_eq!(codec_name("VP8"), "VP8");
+    }
+
+    #[test]
+    fn subscription_decision_covers_every_state() {
+        use Subscription::{Keep, Subscribe, Unsubscribe, Watch};
+        // Экран выбран:
+        assert_eq!(subscription(true, true, true), Watch, "трек получен: его показывают");
+        assert_eq!(subscription(true, true, false), Subscribe, "просил, а трека нет: запрос повторяется");
+        assert_eq!(subscription(true, false, true), Subscribe, "не просил: подписка запрашивается");
+        assert_eq!(subscription(true, false, false), Subscribe);
+        // Экран не выбран:
+        assert_eq!(subscription(false, true, true), Unsubscribe, "просил чужой экран: подписка снимается");
+        assert_eq!(subscription(false, true, false), Unsubscribe);
+        assert_eq!(subscription(false, false, true), Unsubscribe, "отписка не дошла, трек остался: запрос повторяется");
+        assert_eq!(subscription(false, false, false), Keep, "чужой экран не смотрят и не просили");
     }
 
     #[test]

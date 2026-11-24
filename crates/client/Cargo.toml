@@ -23,5 +23,9 @@ serde_json.workspace = true
 ureq = { version = "2", features = ["json"] }
 tokio.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Захватчику экрана нужен COM в потоке захвата: через него работает Windows Graphics Capture.
+windows-sys = { version = "0.61", features = ["Win32_System_Com"] }
+
 [build-dependencies]
 pkg-config = "0.3"
