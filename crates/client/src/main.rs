@@ -4,13 +4,16 @@ mod recording_indicator;
 mod recorder;
 mod room_screen;
 mod screen_capture;
+mod screen_view;
 mod session;
 mod start_screen;
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 600.0]),
+        // Окно просторнее, чем до показа экрана: основная площадь должна быть близка к кадру 1080p,
+        // иначе текст на чужом экране мелкий.
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -19,7 +22,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             // Стандартное Ctrl+Q закрывало бы окно в обход вопроса о записи.
             cc.egui_ctx.options_mut(|options| options.quit_shortcuts.clear());
-            Ok(Box::new(app::App::new()))
+            Ok(Box::new(app::App::new(cc.egui_ctx.clone())))
         }),
     )
 }

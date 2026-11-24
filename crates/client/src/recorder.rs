@@ -332,6 +332,8 @@ mod tests {
             is_self: false,
             speaking: false,
             microphone_on: false,
+            screen_on: false,
+            screen_codec: String::new(),
         }
     }
 

@@ -1,6 +1,10 @@
-//! Окно встречи: верхняя панель, список участников и основная область.
+//! Окно встречи: верхняя панель, «Смотрю», список участников и основная область с экраном.
 
-use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingState};
+use kiotalk_core::screen;
+
+use crate::screen_capture::{CaptureKind, CaptureTarget};
+use crate::screen_view::LatestFrame;
+use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingState, Sharing};
 
 /// Просьба окна встречи к приложению.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,6 +16,13 @@ pub enum RoomAction {
     /// Открывает выбор папки для новой записи.
     StartRecording,
     StopRecording,
+    /// Открывает выбор монитора или окна для показа.
+    PickScreenSource,
+    /// Показывает выбранный монитор или окно.
+    StartScreenShare(CaptureTarget),
+    StopScreenShare,
+    /// Смотреть экран участника; `None` — «Ничего».
+    Watch(Option<String>),
     /// Копирует ссылку на текущую встречу.
     CopyLink,
     Leave,
@@ -27,6 +38,18 @@ pub enum ExitAction {
     Cancel,
 }
 
+/// Выбор того, что показывать.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum SourcePicker {
+    #[default]
+    Closed,
+    /// Список мониторов и окон ещё собирается.
+    Loading,
+    Listed(Vec<CaptureTarget>),
+    /// Захват недоступен; в значении — причина.
+    Failed(String),
+}
+
 /// Данные, по которым рисуется окно встречи.
 #[derive(Clone, Copy)]
 pub struct RoomState<'a> {
@@ -40,6 +63,10 @@ pub struct RoomState<'a> {
     pub output: Option<&'a str>,
     /// Запись на этом компьютере.
     pub recording: &'a RecordingState,
+    /// Показ своего экрана.
+    pub sharing: &'a Sharing,
+    /// Чей экран смотрят; `None` — «Ничего».
+    pub watching: Option<&'a str>,
     /// Кто из остальных участников пишет встречу.
     pub recorders: &'a [String],
     pub notice: Option<&'a str>,
@@ -48,7 +75,12 @@ pub struct RoomState<'a> {
 const DEFAULT_DEVICE: &str = "По умолчанию";
 
 /// Рисует окно встречи и возвращает действия пользователя за этот кадр.
-pub fn show(ui: &mut egui::Ui, state: RoomState<'_>) -> Vec<RoomAction> {
+pub fn show(
+    ui: &mut egui::Ui,
+    state: RoomState<'_>,
+    picker: &mut SourcePicker,
+    screen: &ScreenTexture,
+) -> Vec<RoomAction> {
     let mut actions = Vec::new();
     let reconnecting = state.connection != CONNECTION_CONNECTED;
     let microphone_on = state.participants.iter().any(|row| row.is_self && row.microphone_on);
@@ -68,6 +100,23 @@ pub fn show(ui: &mut egui::Ui, state: RoomState<'_>) -> Vec<RoomAction> {
             }
         });
         ui.horizontal(|ui| {
+            match state.sharing {
+                Sharing::Idle => {
+                    if ui.button("Экран").clicked() {
+                        actions.push(RoomAction::PickScreenSource);
+                    }
+                }
+                Sharing::Starting => {
+                    ui.add_enabled(false, egui::Button::new("Экран")).on_disabled_hover_text("Показ вот-вот начнётся");
+                    ui.spinner();
+                }
+                Sharing::Active(title) => {
+                    if ui.button("Закончить показ").clicked() {
+                        actions.push(RoomAction::StopScreenShare);
+                    }
+                    ui.label(format!("Показ: {title}"));
+                }
+            }
             recording_controls(ui, state.recording, &mut actions);
             if ui.button("Пригласить").clicked() {
                 actions.push(RoomAction::CopyLink);
@@ -84,6 +133,18 @@ pub fn show(ui: &mut egui::Ui, state: RoomState<'_>) -> Vec<RoomAction> {
     });
 
     egui::Panel::right("room_participants").resizable(false).default_size(280.0).show(ui, |ui| {
+        // Смотрят не больше одного экрана; показывающие идут в порядке списка участников.
+        ui.label("Смотрю:");
+        if ui.radio(state.watching.is_none(), "Ничего").clicked() {
+            actions.push(RoomAction::Watch(None));
+        }
+        for row in state.participants.iter().filter(|row| row.screen_on && !row.is_self) {
+            let selected = state.watching == Some(row.identity.as_str());
+            if ui.radio(selected, &row.name).clicked() {
+                actions.push(RoomAction::Watch(Some(row.identity.clone())));
+            }
+        }
+        ui.separator();
         ui.heading("Участники");
         ui.separator();
         for row in state.participants {
@@ -117,11 +178,24 @@ pub fn show(ui: &mut egui::Ui, state: RoomState<'_>) -> Vec<RoomAction> {
             });
             ui.separator();
         }
-        // Пока это заглушка: экран показывающего появится на шаге 5.
-        ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-            ui.heading(state.room);
-        });
+        // Смотрим чей-то экран: он занимает основную область, вписанный по размеру.
+        let watched = state
+            .watching
+            .and_then(|identity| state.participants.iter().find(|row| row.identity == identity));
+        match watched {
+            Some(row) if screen.size().is_some() => {
+                let height = screen.size().expect("только что проверено").1;
+                let codec = (!row.screen_codec.is_empty()).then(|| format!(" · {}", row.screen_codec)).unwrap_or_default();
+                ui.label(format!("Экран: {}, {height}p{codec}", row.name));
+                screen.show(ui, ui.available_rect_before_wrap());
+            }
+            // Выбран, но первый кадр ещё не пришёл.
+            Some(row) => placeholder(ui, format!("Ждём экран: {}", row.name)),
+            None => placeholder(ui, state.room.to_string()),
+        }
     });
+
+    show_source_picker(ui.ctx(), picker, &mut actions);
 
     actions
 }
@@ -145,6 +219,132 @@ pub fn show_exit_confirmation(ctx: &egui::Context) -> Vec<ExitAction> {
             });
         });
     actions
+}
+
+/// Рисует выбор источника показа, если он открыт. Выбор источника закрывает окно.
+fn show_source_picker(ctx: &egui::Context, picker: &mut SourcePicker, actions: &mut Vec<RoomAction>) {
+    if *picker == SourcePicker::Closed {
+        return;
+    }
+    let (mut open, mut close) = (true, false);
+    egui::Window::new("Что показать")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            match picker {
+                SourcePicker::Closed => {}
+                SourcePicker::Loading => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Собираем список мониторов и окон…");
+                    });
+                }
+                SourcePicker::Failed(error) => {
+                    ui.colored_label(egui::Color32::RED, format!("Захват экрана недоступен: {error}"));
+                }
+                SourcePicker::Listed(sources) if sources.is_empty() => {
+                    ui.label("Не найдено ни одного монитора или окна");
+                }
+                SourcePicker::Listed(sources) => {
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        let mut kind = None;
+                        for source in sources {
+                            if kind != Some(source.kind) {
+                                kind = Some(source.kind);
+                                ui.strong(kind_heading(source.kind));
+                            }
+                            if ui.selectable_label(false, &source.label).clicked() {
+                                actions.push(RoomAction::StartScreenShare(source.clone()));
+                                close = true;
+                            }
+                        }
+                    });
+                }
+            }
+            if *picker != SourcePicker::Loading && ui.button("Отмена").clicked() {
+                close = true;
+            }
+        });
+    // Окно закрыли крестиком, выбрали источник или нажали «Отмена».
+    if !open || close {
+        *picker = SourcePicker::Closed;
+    }
+}
+
+fn kind_heading(kind: CaptureKind) -> &'static str {
+    match kind {
+        CaptureKind::Screen => "Мониторы",
+        CaptureKind::Window => "Окна",
+    }
+}
+
+/// Заглушка основной области: название встречи или состояние экрана.
+fn placeholder(ui: &mut egui::Ui, text: String) {
+    ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+        ui.heading(text);
+    });
+}
+
+/// Кадр показываемого экрана в текстуре окна.
+#[derive(Default)]
+pub struct ScreenTexture {
+    texture: Option<egui::TextureHandle>,
+    /// Номер кадра, который загружен.
+    loaded: Option<u64>,
+    /// Размер загруженного кадра, пикселей; `None` — кадра ещё нет.
+    size: Option<(usize, usize)>,
+}
+
+impl ScreenTexture {
+    /// Загружает новейший кадр, если он ещё не загружен.
+    pub fn refresh(&mut self, ctx: &egui::Context, frames: &LatestFrame) {
+        let Some(frame) = frames.newer(self.loaded) else {
+            return;
+        };
+        // При увеличении текст читается чётче без сглаживания, при уменьшении сглаживание скрывает мерцание.
+        let options = egui::TextureOptions {
+            magnification: egui::TextureFilter::Nearest,
+            minification: egui::TextureFilter::Linear,
+            ..Default::default()
+        };
+        match &mut self.texture {
+            Some(texture) => texture.set(frame.image, options),
+            None => self.texture = Some(ctx.load_texture("screen", frame.image, options)),
+        }
+        self.size = self.texture.as_ref().map(|texture| {
+            let [width, height] = texture.size();
+            (width, height)
+        });
+        self.loaded = Some(frame.serial);
+    }
+
+    /// Размер кадра в текстуре, пикселей; `None` — кадра ещё нет.
+    pub fn size(&self) -> Option<(usize, usize)> {
+        self.size
+    }
+
+    /// Показанного экрана в окне больше нет.
+    pub fn clear(&mut self) {
+        self.texture = None;
+        self.loaded = None;
+        self.size = None;
+    }
+
+    /// Рисует кадр, вписанный в `area` и выровненный по её центру.
+    fn show(&self, ui: &egui::Ui, area: egui::Rect) {
+        let Some(texture) = &self.texture else {
+            return;
+        };
+        let size = texture.size_vec2();
+        let fit = screen::fitted((size.x as u32, size.y as u32), (area.width(), area.height()));
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(area.left() + fit.left, area.top() + fit.top),
+            egui::vec2(fit.width, fit.height),
+        );
+        egui::Image::from_texture(egui::load::SizedTexture::new(texture, size)).paint_at(ui, rect);
+    }
 }
 
 /// Кнопка «Запись», а пока идёт запись — индикатор и кнопка «Остановить запись».
@@ -209,42 +409,96 @@ mod tests {
             is_self: false,
             speaking: false,
             microphone_on: false,
+            screen_on: false,
+            screen_codec: String::new(),
+        }
+    }
+
+    /// Состояние окна: запись не идёт, никто не пишет.
+    fn state<'a>(
+        participants: &'a [ParticipantRow],
+        sharing: &'a Sharing,
+        watching: Option<&'a str>,
+    ) -> RoomState<'a> {
+        static IDLE: RecordingState = RecordingState::Idle;
+        static NO_RECORDERS: [String; 0] = [];
+
+        RoomState {
+            room: "room1",
+            connection: CONNECTION_CONNECTED,
+            participants,
+            microphones: &[],
+            outputs: &[],
+            microphone: None,
+            output: None,
+            recording: &IDLE,
+            sharing,
+            watching,
+            recorders: &NO_RECORDERS,
+            notice: None,
         }
     }
 
     /// Нарисованные тексты кадра с их положением.
     type Texts = Vec<(String, egui::Pos2)>;
 
-    /// Рисует окно без экрана и возвращает действия пользователя и нарисованные тексты.
-    /// Подпись попадает в тексты, только если она не обрезана: так проверяется видимость.
-    fn show_offscreen(state: RoomState<'_>) -> (Vec<RoomAction>, Texts) {
-        let ctx = egui::Context::default();
+    /// Рисует окно без экрана и возвращает действия пользователя, нарисованные тексты
+    /// и фигуры кадра. Подпись попадает в тексты, только если она не обрезана:
+    /// так проверяется видимость.
+    fn show_offscreen(
+        ctx: &egui::Context,
+        state: RoomState<'_>,
+        picker: &mut SourcePicker,
+        screen: &ScreenTexture,
+    ) -> (Vec<RoomAction>, Texts, Vec<egui::epaint::ClippedShape>) {
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
             ..Default::default()
         };
         // Первым кадром верхняя панель узнаёт свою высоту и обрезает нижние ряды; смотрим второй.
         ctx.run_ui(input.clone(), |ui| {
-            show(ui, state);
+            show(ui, state, picker, screen);
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
-        let mut output = ctx.run_ui(input, |ui| actions = show(ui, state));
-        let texts = output
-            .shapes
-            .drain(..)
-            .filter_map(|clipped| match clipped.shape {
+        let mut output = ctx.run_ui(input, |ui| actions = show(ui, state, picker, screen));
+        let shapes: Vec<egui::epaint::ClippedShape> = output.shapes.drain(..).collect();
+        output.drop_without_applying_deltas();
+        let texts = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
                 egui::Shape::Text(text) => Some((text.galley.text().to_string(), text.pos)),
                 _ => None,
             })
             .collect();
-        output.drop_without_applying_deltas();
-        (actions, texts)
+        (actions, texts, shapes)
     }
 
     /// Положение текста, который начинается с `prefix`.
     fn position(texts: &Texts, prefix: &str) -> Option<egui::Pos2> {
         texts.iter().find(|(text, _)| text.starts_with(prefix)).map(|(_, pos)| *pos)
+    }
+
+    /// Число текстов, которые начинаются с `prefix`.
+    fn count(texts: &Texts, prefix: &str) -> usize {
+        texts.iter().filter(|(text, _)| text.starts_with(prefix)).count()
+    }
+
+    /// Прямоугольник кадра экрана среди фигур кадра.
+    fn image_rect(shapes: &[egui::epaint::ClippedShape]) -> Option<egui::Rect> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) if rect.fill_texture_id() != egui::TextureId::default() => Some(rect.rect),
+            _ => None,
+        })
+    }
+
+    /// Текстура с загруженным белым кадром 64×36.
+    fn loaded_screen(ctx: &egui::Context) -> ScreenTexture {
+        let frames = LatestFrame::default();
+        frames.replace(egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+        let mut screen = ScreenTexture::default();
+        screen.refresh(ctx, &frames);
+        screen
     }
 
     #[test]
@@ -256,52 +510,195 @@ mod tests {
 
     #[test]
     fn recorders_are_shown_at_the_bottom_of_the_side_panel() {
+        let ctx = egui::Context::default();
         let participants = [row("me", "Я"), row("a", "Анна")];
         let names = ["Анна".to_string()];
-        let (_, texts) = show_offscreen(RoomState {
-            room: "room1",
-            connection: CONNECTION_CONNECTED,
-            participants: &participants,
-            microphones: &[],
-            outputs: &[],
-            microphone: None,
-            output: None,
-            recording: &RecordingState::Idle,
-            recorders: &names,
-            notice: None,
-        });
+        let base = state(&participants, &Sharing::Idle, None);
+        let (_, texts, _) = show_offscreen(&ctx, RoomState { recorders: &names, ..base }, &mut SourcePicker::Closed, &mut ScreenTexture::default());
         let recorders = position(&texts, "Пишут: Анна").expect("строка «Пишут» нарисована");
         let heading = position(&texts, "Участники").expect("заголовок нарисован");
-        assert!(recorders.x > 600.0, "раздел в правой панели: {recorders:?}");
-        assert!(recorders.y > 540.0, "раздел прижат к низу окна: {recorders:?}");
-        assert!(heading.y < 60.0, "участники начинаются сверху: {heading:?}");
+        let watching = position(&texts, "Смотрю:").expect("раздел «Смотрю» нарисован");
+        assert!(recorders.x > 1000.0, "раздел в правой панели: {recorders:?}");
+        assert!(recorders.y > 700.0, "раздел прижат к низу окна: {recorders:?}");
+        assert!(watching.y < 60.0, "«Смотрю» в самом верху панели: {watching:?}");
+        assert!(heading.y > watching.y && heading.y < 120.0, "участники ниже «Смотрю»: {heading:?}");
     }
 
     #[test]
     fn idle_recording_offers_to_start_and_active_to_stop() {
+        let ctx = egui::Context::default();
         let participants = [row("me", "Я")];
-        let base = RoomState {
-            room: "room1",
-            connection: CONNECTION_CONNECTED,
-            participants: &participants,
-            microphones: &[],
-            outputs: &[],
-            microphone: None,
-            output: None,
-            recording: &RecordingState::Idle,
-            recorders: &[],
-            notice: None,
-        };
-        let (actions, texts) = show_offscreen(base);
+        let base = state(&participants, &Sharing::Idle, None);
+        let (actions, texts, _) = show_offscreen(&ctx, base, &mut SourcePicker::Closed, &mut ScreenTexture::default());
         assert!(actions.is_empty(), "без кликов действий нет");
         assert!(position(&texts, "Запись").is_some(), "есть кнопка «Запись»");
         assert!(position(&texts, "Пишется в").is_none());
 
         let active = RecordingState::Active(std::path::PathBuf::from("C:/Записи/встреча"));
-        let (_, texts) = show_offscreen(RoomState { recording: &active, ..base });
+        let (_, texts, _) = show_offscreen(
+            &ctx,
+            RoomState { recording: &active, ..base },
+            &mut SourcePicker::Closed,
+            &mut ScreenTexture::default(),
+        );
         assert!(position(&texts, "● Идёт запись").is_some());
         assert!(position(&texts, "Остановить запись").is_some());
         assert!(position(&texts, "Пишется в C:/Записи/встреча").is_some());
         assert!(position(&texts, "Запись").is_none(), "кнопки «Запись» больше нет");
+    }
+
+    #[test]
+    fn screen_button_offers_to_pick_or_to_stop_the_share() {
+        let ctx = egui::Context::default();
+        let participants = [row("me", "Я")];
+        let base = state(&participants, &Sharing::Idle, None);
+        let (actions, texts, _) = show_offscreen(&ctx, base, &mut SourcePicker::Closed, &mut ScreenTexture::default());
+        assert!(actions.is_empty());
+        assert!(position(&texts, "Экран").is_some(), "есть кнопка «Экран»");
+        assert!(position(&texts, "Закончить показ").is_none());
+
+        let sharing = Sharing::Active("Монитор 1".to_string());
+        let (_, texts, _) = show_offscreen(
+            &ctx,
+            RoomState { sharing: &sharing, ..base },
+            &mut SourcePicker::Closed,
+            &mut ScreenTexture::default(),
+        );
+        assert!(position(&texts, "Закончить показ").is_some());
+        assert!(position(&texts, "Показ: Монитор 1").is_some());
+        assert!(position(&texts, "Экран").is_none(), "кнопки «Экран» нет, пока идёт показ");
+    }
+
+    #[test]
+    fn watch_list_offers_only_others_who_show_a_screen() {
+        let ctx = egui::Context::default();
+        let mut participants = vec![row("me", "Я"), row("a", "Анна"), row("b", "Борис"), row("c", "Вера")];
+        participants[0].is_self = true;
+        // Свой экран в «Смотрю» не попадает: его не смотрят через сеть.
+        participants[0].screen_on = true;
+        participants[1].screen_on = true;
+        participants[3].screen_on = true;
+        let (_, texts, _) =
+            show_offscreen(&ctx, state(&participants, &Sharing::Idle, None), &mut SourcePicker::Closed, &mut ScreenTexture::default());
+        assert!(position(&texts, "Смотрю:").is_some());
+        assert!(position(&texts, "Ничего").is_some());
+        assert_eq!(count(&texts, "Анна"), 2, "в «Смотрю» и в списке участников");
+        assert_eq!(count(&texts, "Вера"), 2);
+        assert_eq!(count(&texts, "Борис"), 1, "только в списке участников");
+        assert_eq!(count(&texts, "Я (вы)"), 1);
+    }
+
+    #[test]
+    fn watched_screen_fills_the_main_area() {
+        let ctx = egui::Context::default();
+        let mut anna = row("a", "Анна");
+        anna.screen_on = true;
+        anna.screen_codec = "VP9".to_string();
+        let participants = [row("me", "Я"), anna];
+        let (actions, texts, shapes) =
+            show_offscreen(&ctx, state(&participants, &Sharing::Idle, Some("a")), &mut SourcePicker::Closed, &loaded_screen(&ctx));
+        assert!(actions.is_empty());
+        assert!(position(&texts, "Экран: Анна, 36p · VP9").is_some(), "подпись называет экран");
+        assert!(position(&texts, "room1").is_none(), "заглушки с названием встречи нет");
+        assert!(position(&texts, "Ждём экран").is_none());
+        // Кадр нарисован текстурой и вписан в основную область: 1280 по ширине окна без 280 на панель
+        // участников и полей панели, пропорции сохранены.
+        let image = image_rect(&shapes).expect("кадр экрана нарисован");
+        assert!((980.0..=1000.0).contains(&image.width()), "почти во всю ширину области: {image:?}");
+        assert!((image.height() - image.width() * 36.0 / 64.0).abs() < 2.0, "пропорции сохранены: {image:?}");
+        assert!(image.left() >= 0.0 && image.right() <= 1000.0, "не заезжает на правую панель: {image:?}");
+    }
+
+    #[test]
+    fn watched_screen_is_waited_for_until_the_first_frame() {
+        let ctx = egui::Context::default();
+        let mut anna = row("a", "Анна");
+        anna.screen_on = true;
+        let participants = [row("me", "Я"), anna];
+        let (_, texts, shapes) =
+            show_offscreen(&ctx, state(&participants, &Sharing::Idle, Some("a")), &mut SourcePicker::Closed, &mut ScreenTexture::default());
+        assert!(position(&texts, "Ждём экран: Анна").is_some());
+        assert!(position(&texts, "room1").is_none());
+        assert!(image_rect(&shapes).is_none());
+    }
+
+    #[test]
+    fn nothing_watched_shows_the_room_name_even_with_a_frame() {
+        let ctx = egui::Context::default();
+        let participants = [row("me", "Я")];
+        let (_, texts, shapes) = show_offscreen(
+            &ctx,
+            state(&participants, &Sharing::Idle, None),
+            &mut SourcePicker::Closed,
+            &loaded_screen(&ctx),
+        );
+        assert!(position(&texts, "room1").is_some());
+        assert!(image_rect(&shapes).is_none(), "кадр не рисуется");
+    }
+
+    #[test]
+    fn source_picker_lists_monitors_then_windows() {
+        let ctx = egui::Context::default();
+        let participants = [row("me", "Я")];
+        let sources = vec![
+            CaptureTarget { kind: CaptureKind::Screen, id: 1, label: "Монитор 1".to_string() },
+            CaptureTarget { kind: CaptureKind::Window, id: 7, label: "Документ — Word".to_string() },
+        ];
+        let (actions, texts, _) = show_offscreen(
+            &ctx,
+            state(&participants, &Sharing::Idle, None),
+            &mut SourcePicker::Listed(sources),
+            &mut ScreenTexture::default(),
+        );
+        assert!(actions.is_empty(), "без клика источник не выбирается");
+        let monitors = position(&texts, "Мониторы").expect("заголовок раздела");
+        let monitor = position(&texts, "Монитор 1").expect("монитор в списке");
+        let windows = position(&texts, "Окна").expect("заголовок раздела");
+        let window = position(&texts, "Документ — Word").expect("окно в списке");
+        assert!(monitors.y < monitor.y && monitor.y < windows.y && windows.y < window.y, "мониторы идут первыми");
+        assert!(position(&texts, "Что показать").is_some());
+        assert!(position(&texts, "Отмена").is_some());
+    }
+
+    #[test]
+    fn source_picker_reports_why_nothing_can_be_shown() {
+        let ctx = egui::Context::default();
+        let participants = [row("me", "Я")];
+        let state = state(&participants, &Sharing::Idle, None);
+        let failed = SourcePicker::Failed("захват экрана недоступен на этой системе".to_string());
+        let (_, texts, _) = show_offscreen(&ctx, state, &mut { failed }, &mut ScreenTexture::default());
+        assert!(position(&texts, "Захват экрана недоступен: захват экрана недоступен на этой системе").is_some());
+
+        let empty = SourcePicker::Listed(Vec::new());
+        let (_, texts, _) = show_offscreen(&ctx, state, &mut { empty }, &mut ScreenTexture::default());
+        assert!(position(&texts, "Не найдено ни одного монитора или окна").is_some());
+    }
+
+    #[test]
+    fn screen_texture_follows_new_frames_and_clears() {
+        let ctx = egui::Context::default();
+        let frames = LatestFrame::default();
+        let mut screen = ScreenTexture::default();
+        screen.refresh(&ctx, &frames);
+        assert_eq!(screen.size(), None, "кадра ещё не было");
+
+        frames.replace(egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+        screen.refresh(&ctx, &frames);
+        assert_eq!(screen.size(), Some((64, 36)));
+
+        frames.replace(egui::ColorImage::filled([32, 32], egui::Color32::BLACK));
+        screen.refresh(&ctx, &frames);
+        assert_eq!(screen.size(), Some((32, 32)), "новый кадр заменяет прежний");
+
+        // Вместе с текстурой сессия очищает и очередь кадров: прежний кадр не возвращается.
+        screen.clear();
+        frames.clear();
+        assert_eq!(screen.size(), None, "после сброса кадра нет");
+        screen.refresh(&ctx, &frames);
+        assert_eq!(screen.size(), None);
+
+        frames.replace(egui::ColorImage::filled([8, 8], egui::Color32::BLACK));
+        screen.refresh(&ctx, &frames);
+        assert_eq!(screen.size(), Some((8, 8)), "новый кадр загружается в новую текстуру");
     }
 }

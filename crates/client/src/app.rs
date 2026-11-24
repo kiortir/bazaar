@@ -1,5 +1,6 @@
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -7,8 +8,11 @@ use kiotalk_core::{APP_NAME, invite::service_base, settings::Settings};
 use tokio::sync::mpsc;
 
 use crate::api::{ApiError, CreatedRoom};
-use crate::room_screen::{self, ExitAction, RoomAction, RoomState};
-use crate::session::{self, Device, ParticipantRow, RecordingState, SessionCommand, UiEvent};
+use crate::room_screen::{self, ExitAction, RoomAction, RoomState, ScreenTexture, SourcePicker};
+use crate::screen_view::LatestFrame;
+use crate::session::{
+    self, Device, ParticipantRow, RecordingState, SessionCommand, SessionSink, Sharing, UiEvent,
+};
 use crate::start_screen::{
     self, SettingsAction, StartAction, StartError, StartForm, validate_join_form,
 };
@@ -38,6 +42,14 @@ struct RoomView {
     recording: RecordingState,
     /// Кто из остальных участников пишет встречу.
     recorders: Vec<String>,
+    /// Показ своего экрана.
+    sharing: Sharing,
+    /// Чей экран смотрят; `None` — «Ничего».
+    watching: Option<String>,
+    /// Выбор источника показа.
+    picker: SourcePicker,
+    /// Кадр показываемого экрана в текстуре.
+    screen: ScreenTexture,
     notice: Option<String>,
 }
 
@@ -53,6 +65,10 @@ impl RoomView {
             output: None,
             recording: RecordingState::Idle,
             recorders: Vec::new(),
+            sharing: Sharing::Idle,
+            watching: None,
+            picker: SourcePicker::Closed,
+            screen: ScreenTexture::default(),
             notice: None,
         }
     }
@@ -60,6 +76,10 @@ impl RoomView {
 
 pub struct App {
     rt: tokio::runtime::Runtime,
+    /// Просит окно перерисоваться, когда из сессии пришёл кадр экрана.
+    ctx: egui::Context,
+    /// Последний кадр показываемого экрана; им сессия текущей встречи делится с окном.
+    frames: Arc<LatestFrame>,
     tx: mpsc::UnboundedSender<UiEvent>,
     rx: mpsc::UnboundedReceiver<UiEvent>,
     create_tx: mpsc::UnboundedSender<CreateResult>,
@@ -86,7 +106,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(ctx: egui::Context) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -106,6 +126,8 @@ impl App {
         let name = settings.name.clone();
         Self {
             rt,
+            ctx,
+            frames: Arc::default(),
             tx,
             rx,
             create_tx,
@@ -190,6 +212,31 @@ impl App {
                     view.notice = Some(text);
                 }
             }
+            UiEvent::CaptureSources(sources) => {
+                // Список нужен, только пока пользователь его ждёт: после «Отмена» окно не открывается.
+                if let Screen::InRoom(view) = &mut self.screen {
+                    if view.picker == SourcePicker::Loading {
+                        view.picker = match sources {
+                            Ok(sources) => SourcePicker::Listed(sources),
+                            Err(error) => SourcePicker::Failed(error),
+                        };
+                    }
+                }
+            }
+            UiEvent::Sharing(sharing) => {
+                if let Screen::InRoom(view) = &mut self.screen {
+                    view.sharing = sharing;
+                }
+            }
+            UiEvent::Watching(identity) => {
+                if let Screen::InRoom(view) = &mut self.screen {
+                    // Другой экран: кадр прежнего не должен остаться на его месте.
+                    if view.watching != identity {
+                        view.watching = identity;
+                        view.screen.clear();
+                    }
+                }
+            }
             // Встречу отпустила, запись закрыта: после подтверждённого выхода окно закрывается.
             UiEvent::Left { notice } => {
                 self.back_to_start(notice, false);
@@ -264,7 +311,11 @@ impl App {
         self.close_settings();
         let (commands, receiver) = mpsc::unbounded_channel();
         self.commands = Some(commands);
-        session::spawn_by_link(link, name, self.tx.clone(), receiver, self.rt.handle());
+        // Своя очередь кадров на каждую встречу: кадры прежней не попадают в новую.
+        let frames = Arc::new(LatestFrame::default());
+        self.frames = frames.clone();
+        let sink = SessionSink { events: self.tx.clone(), repaint: self.ctx.clone(), frame: frames };
+        session::spawn_by_link(link, name, sink, receiver, self.rt.handle());
         self.screen = Screen::Connecting;
     }
 
@@ -367,6 +418,13 @@ impl App {
         }
     }
 
+    /// Загружает в текстуру новейший кадр показываемого экрана, если он пришёл.
+    fn refresh_screen(&mut self, ctx: &egui::Context) {
+        if let Screen::InRoom(view) = &mut self.screen {
+            view.screen.refresh(ctx, &self.frames);
+        }
+    }
+
     fn apply_room(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, action: RoomAction) {
         let command = match action {
             RoomAction::CopyLink => {
@@ -381,6 +439,23 @@ impl App {
                 return;
             }
             RoomAction::StopRecording => SessionCommand::StopRecording,
+            RoomAction::PickScreenSource => {
+                if let Screen::InRoom(view) = &mut self.screen {
+                    view.picker = SourcePicker::Loading;
+                }
+                self.send_command(SessionCommand::ListCaptureSources);
+                return;
+            }
+            RoomAction::StartScreenShare(target) => {
+                if let Screen::InRoom(view) = &mut self.screen {
+                    view.picker = SourcePicker::Closed;
+                    view.sharing = Sharing::Starting;
+                }
+                self.send_command(SessionCommand::StartScreenShare { target });
+                return;
+            }
+            RoomAction::StopScreenShare => SessionCommand::StopScreenShare,
+            RoomAction::Watch(identity) => SessionCommand::Watch(identity),
             RoomAction::ToggleMicrophone => {
                 let on = match &self.screen {
                     Screen::InRoom(view) => !view.participants.iter().any(|row| row.is_self && row.microphone_on),
@@ -434,6 +509,7 @@ fn settings_path() -> PathBuf {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events();
+        self.refresh_screen(ctx);
         // Встреча не отпустила за отведённое время: закрываемся, запись к этому моменту цела.
         if self.exit_by.is_some_and(|by| Instant::now() >= by) {
             self.exit_by = None;
@@ -470,8 +546,12 @@ impl eframe::App for App {
                         output: view.output.as_deref(),
                         recording: &view.recording,
                         recorders: &view.recorders,
+                        sharing: &view.sharing,
+                        watching: view.watching.as_deref(),
                         notice: view.notice.as_deref(),
                     },
+                    &mut view.picker,
+                    &view.screen,
                 );
             }
         }
@@ -506,6 +586,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::screen_capture::{CaptureKind, CaptureTarget};
 
     /// Идёт ли запись: её нельзя оборвать закрытием окна без вопроса.
     #[test]
@@ -531,12 +612,84 @@ mod tests {
         assert!(!app.confirm_exit, "вопрос о выходе остался на стартовом экране");
     }
 
+    #[test]
+    fn screen_events_update_the_room_view() {
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string())));
+        let Screen::InRoom(view) = &mut app.screen else {
+            panic!("встреча открыта");
+        };
+        view.picker = SourcePicker::Loading;
+        let target = CaptureTarget { kind: CaptureKind::Screen, id: 1, label: "Монитор 1".to_string() };
+        let _ = app.tx.send(UiEvent::Sharing(Sharing::Active("Монитор 1".to_string())));
+        let _ = app.tx.send(UiEvent::Watching(Some("a".to_string())));
+        let _ = app.tx.send(UiEvent::CaptureSources(Ok(vec![target.clone()])));
+        app.pump_events();
+        let Screen::InRoom(view) = &app.screen else {
+            panic!("встреча открыта");
+        };
+        assert_eq!(view.sharing, Sharing::Active("Монитор 1".to_string()));
+        assert_eq!(view.watching.as_deref(), Some("a"));
+        assert_eq!(view.picker, SourcePicker::Listed(vec![target]));
+    }
+
+    #[test]
+    fn source_list_opens_only_a_picker_that_is_waiting() {
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string())));
+        let target = CaptureTarget { kind: CaptureKind::Window, id: 7, label: "Документ".to_string() };
+        // Пользователь уже передумал: список не открывает окно заново.
+        let _ = app.tx.send(UiEvent::CaptureSources(Ok(vec![target])));
+        let _ = app.tx.send(UiEvent::Sharing(Sharing::Starting));
+        let _ = app.tx.send(UiEvent::Sharing(Sharing::Idle));
+        app.pump_events();
+        let Screen::InRoom(view) = &app.screen else {
+            panic!("встреча открыта");
+        };
+        assert_eq!(view.picker, SourcePicker::Closed);
+        assert_eq!(view.sharing, Sharing::Idle);
+    }
+
+    #[test]
+    fn new_frame_reaches_the_texture_until_the_choice_changes() {
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string())));
+        let Screen::InRoom(view) = &mut app.screen else {
+            panic!("встреча открыта");
+        };
+        view.watching = Some("a".to_string());
+        app.frames.replace(egui::ColorImage::filled([8, 8], egui::Color32::WHITE));
+        let ctx = app.ctx.clone();
+        app.refresh_screen(&ctx);
+        let Screen::InRoom(view) = &app.screen else {
+            panic!("встреча открыта");
+        };
+        assert_eq!(view.screen.size(), Some((8, 8)), "кадр загружен в текстуру");
+
+        // Тот же выбор повторно: кадр остаётся.
+        let _ = app.tx.send(UiEvent::Watching(Some("a".to_string())));
+        let _ = app.tx.send(UiEvent::Watching(Some("a".to_string())));
+        app.pump_events();
+        let Screen::InRoom(view) = &app.screen else {
+            panic!("встреча открыта");
+        };
+        assert_eq!(view.screen.size(), Some((8, 8)));
+
+        // Другой выбор: прежний кадр сбрасывается.
+        let _ = app.tx.send(UiEvent::Watching(Some("b".to_string())));
+        app.pump_events();
+        let Screen::InRoom(view) = &app.screen else {
+            panic!("встреча открыта");
+        };
+        assert_eq!(view.watching.as_deref(), Some("b"));
+        assert_eq!(view.screen.size(), None, "кадр прежнего экрана сброшен");
+    }
+
     /// Приложение с заданным экраном, без чтения настроек пользователя.
     fn app_with_screen(screen: Screen) -> App {
         let (tx, rx) = mpsc::unbounded_channel();
         let (create_tx, create_rx) = mpsc::unbounded_channel();
         App {
             rt: tokio::runtime::Builder::new_current_thread().build().unwrap(),
+            ctx: egui::Context::default(),
+            frames: Arc::default(),
             tx,
             rx,
             create_tx,
