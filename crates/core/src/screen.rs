@@ -17,19 +17,17 @@ pub struct FitRect {
 }
 
 /// Размер кадра, в который масштабируется кадр `width`×`height`: длинная сторона не больше
-/// `MAX_EDGE`, обе стороны чётные — кодировщику нужны чётные размеры. Кадр меньше потолка
-/// не увеличивается.
+/// `MAX_EDGE`, обе стороны чётные и не меньше двух — кодировщику нужны положительные чётные
+/// размеры. Кадр меньше потолка не увеличивается.
 pub fn frame_size(width: u32, height: u32) -> (u32, u32) {
-    let (width, height) = (width.max(2), height.max(2));
+    let (width, height) = (u64::from(width.max(2)), u64::from(height.max(2)));
     let long = width.max(height);
-    // Целочисленное умножение не уходит за разрядность: стороны кадра не больше 65536.
-    let (width, height) = if long > MAX_EDGE {
-        (width * MAX_EDGE / long, height * MAX_EDGE / long)
-    } else {
-        (width, height)
-    };
-    // Нечётная сторона уменьшается на пиксель.
-    (width & !1, height & !1)
+    // Считается в 64 битах: произведение стороны на потолок не помещается в 32.
+    let scaled = |side: u64| (side * u64::from(MAX_EDGE) / long) as u32;
+    let (width, height) = if long > u64::from(MAX_EDGE) { (scaled(width), scaled(height)) } else { (width as u32, height as u32) };
+    // Сторона не меньше двух, нечётная уменьшается на пиксель: у очень вытянутого кадра меньшая
+    // сторона после масштабирования округлилась бы до нуля.
+    (width.max(2) & !1, height.max(2) & !1)
 }
 
 /// Прямоугольник кадра `frame`, вписанный в область `area` и выровненный по её центру:
@@ -75,6 +73,17 @@ mod tests {
         assert_eq!(frame_size(1921, 1081), (1920, 1080));
         assert_eq!(frame_size(1, 1), (2, 2));
         assert_eq!(frame_size(0, 0), (2, 2));
+    }
+
+    #[test]
+    fn thin_frames_keep_at_least_two_pixels() {
+        // Нулевая сторона кадра роняет процесс внутри кодировщика.
+        assert_eq!(frame_size(1921, 2), (1920, 2));
+        assert_eq!(frame_size(2, 1921), (2, 1920));
+        assert_eq!(frame_size(4000, 1), (1920, 2));
+        // Произведение стороны на потолок не помещается в 32 бита.
+        assert_eq!(frame_size(u32::MAX, 1), (1920, 2));
+        assert_eq!(frame_size(u32::MAX, u32::MAX / 2 + 1), (1920, 960));
     }
 
     #[test]
