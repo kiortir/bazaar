@@ -33,6 +33,12 @@ const ANNOUNCE_FLUSH: Duration = Duration::from_secs(1);
 /// Столько после переподключения ждут возвращения показывающего, прежде чем сбросить выбор
 /// в «Смотрю»: участники приходят не сразу и не в одном порядке с событием о связи.
 const CHOICE_GRACE: Duration = Duration::from_secs(3);
+/// Столько зритель живого показа ждёт кадры, прежде чем развернуть подписку заново:
+/// подписка может числиться установленной (`is_desired` и `track()` при этом врут),
+/// а приёма не быть — после обрыва ICE сам по себе он не восстанавливается.
+const WATCH_STALL: Duration = Duration::from_secs(10);
+/// Отступ между развёртками подписки: при мёртвом потоке сторож не молотит по кругу.
+const RESUBSCRIBE_COOLDOWN: Duration = Duration::from_secs(15);
 
 /// Так SDK 0.12 показывает отказ сервера на рукопожатии. Сервер LiveKit отвечает 500, когда комната
 /// заполнена, и причину не передаёт (`ErrMaxParticipantsExceeded`, `pkg/rtc/errors.go` сервера).
@@ -280,6 +286,9 @@ async fn run(
     let mut watch = Watch::default();
     // Момент, когда выбор в «Смотрю» сбросится, если показывающий не вернётся после переподключения.
     let mut choice_check_at: Option<tokio::time::Instant> = None;
+    // Сторож застоя кадров: развёртка подписки идёт по кругу через тик — false, затем true.
+    let mut resubscribe_next_tick = false;
+    let mut resubscribed_at: Option<tokio::time::Instant> = None;
     // Поток захвата сообщает сюда, когда показываемый монитор или окно исчезли.
     let (capture_failed_tx, mut capture_failed_rx) = mpsc::unbounded_channel();
     // Передатчик живёт, пока работает сессия: приёмник не закрывается, когда записи нет.
@@ -797,6 +806,25 @@ async fn run(
                 // Экраны выравниваются с выбором: чужие отписываются, потерянный запрос
                 // о выбранном повторяется, приём стартует, когда трек получен.
                 sync_screens!();
+                if resubscribe_next_tick {
+                    resubscribe_next_tick = false;
+                    if let Some(publication) = watched_publication(&room, watch.identity()) {
+                        log::warn!("кадры экрана не шли более {} с: подписка разворачивается заново", WATCH_STALL.as_secs());
+                        publication.set_subscribed(true);
+                    }
+                    resubscribed_at = Some(tokio::time::Instant::now());
+                    sync_screens!();
+                } else {
+                    let idle = frame.idle();
+                    let since = resubscribed_at.map(|at| at.elapsed());
+                    if watch_is_stalled(idle, watch.is_watching_live(&remote_rows), since, WATCH_STALL, RESUBSCRIBE_COOLDOWN) {
+                        if let Some(publication) = watched_publication(&room, watch.identity()) {
+                            log::warn!("кадры экрана не идут более {} с: снимаю подписку, чтобы развернуть её заново", WATCH_STALL.as_secs());
+                            publication.set_subscribed(false);
+                            resubscribe_next_tick = true;
+                        }
+                    }
+                }
             }
             // Показывающий не вернулся за отведённое время после переподключения.
             _ = tokio::time::sleep_until(choice_check_at.unwrap_or_else(tokio::time::Instant::now)), if choice_check_at.is_some() => {
@@ -1067,6 +1095,33 @@ fn sync_subscriptions(room: &Room, watch: &Watch) -> Option<RemoteVideoTrack> {
     watched_track
 }
 
+/// Пора ли разворачивать подписку сторожем застоя: зритель смотрит живой показ, но кадры
+/// не приходят дольше `stall`, а предыдущая развёртка (если была) отстояла дольше `cooldown`.
+/// Пауза с начала ожидания первого кадра (`None`) — не застой: повтор запроса и повторение
+/// ключевого кадра сами доводят приём.
+fn watch_is_stalled(
+    idle: Option<Duration>,
+    watching_live: bool,
+    since_resubscribe: Option<Duration>,
+    stall: Duration,
+    cooldown: Duration,
+) -> bool {
+    watching_live
+        && idle.is_some_and(|idle| idle >= stall)
+        && since_resubscribe.is_none_or(|since| since >= cooldown)
+}
+
+/// Публикация экрана участника, чьё имя передано; `None`, если такого участника нет.
+fn watched_publication(room: &Room, identity: Option<&str>) -> Option<RemoteTrackPublication> {
+    let identity = identity?;
+    room.remote_participants()
+        .values()
+        .find(|participant| participant.identity().as_str() == identity)?
+        .track_publications()
+        .into_values()
+        .find(|publication| publication.source() == TrackSource::Screenshare)
+}
+
 /// Записывает, показывает ли участник экран и каким кодеком. Публикации не экрана не считаются.
 fn set_screen_state(rows: &mut [ParticipantRow], identity: &str, codec: Option<&str>) {
     if let Some(row) = rows.iter_mut().find(|row| row.identity == identity) {
@@ -1291,6 +1346,18 @@ mod tests {
         assert_eq!(codec_name("video/VP8"), "VP8");
         assert_eq!(codec_name("video/rtx"), "rtx");
         assert_eq!(codec_name("VP8"), "VP8");
+    }
+
+    #[test]
+    fn watch_stall_watchdog_fires_only_without_fresh_frames_and_not_before_cooldown() {
+        let stall = Duration::from_secs(10);
+        let cooldown = Duration::from_secs(15);
+        assert!(!watch_is_stalled(None, true, None, stall, cooldown), "кадров не было вовсе: это обычное ожидание первого кадра");
+        assert!(!watch_is_stalled(Some(Duration::from_secs(3)), true, None, stall, cooldown), "кадры идут недавно");
+        assert!(watch_is_stalled(Some(Duration::from_secs(11)), true, None, stall, cooldown), "кадры встали: пора разворачивать подписку");
+        assert!(!watch_is_stalled(Some(Duration::from_secs(11)), false, None, stall, cooldown), "живой показ не смотрят: сторож молчит");
+        assert!(!watch_is_stalled(Some(Duration::from_secs(11)), true, Some(Duration::from_secs(5)), stall, cooldown), "развернулись недавно: ждём кулдаун");
+        assert!(watch_is_stalled(Some(Duration::from_secs(11)), true, Some(Duration::from_secs(20)), stall, cooldown), "кулдаун вышел: можно разворачивать снова");
     }
 
     #[test]

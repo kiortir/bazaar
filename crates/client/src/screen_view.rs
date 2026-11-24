@@ -6,6 +6,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use egui::ColorImage;
@@ -47,6 +48,9 @@ struct FrameState {
     /// Растёт с каждой очисткой: приём старшего поколения больше не может класть кадры.
     generation: u64,
     frame: Option<ScreenFrame>,
+    /// Момент последнего кадра приёма. Очистка его не сбрасывает: смотря на паузу приёма,
+    /// сторож застоя разворачивает подписку, из которой кадры не идут.
+    last_at: Option<Instant>,
 }
 
 impl LatestFrame {
@@ -65,6 +69,12 @@ impl LatestFrame {
         }
         let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
         state.frame = Some(ScreenFrame { serial, image: Arc::new(image) });
+        state.last_at = Some(Instant::now());
+    }
+
+    /// Столько прошло с последнего кадра приёма; `None`, если кадров не было вовсе.
+    pub fn idle(&self) -> Option<Duration> {
+        self.lock().last_at.map(|at| at.elapsed())
     }
 
     /// Новейший кадр, если он не `shown` — тот, что уже в текстуре окна.
@@ -80,7 +90,7 @@ impl LatestFrame {
     /// Кадров больше нет, а приёмы, запущенные до этой очистки, больше не могут их класть.
     pub fn clear(&self) {
         let mut state = self.lock();
-        *state = FrameState { generation: state.generation.wrapping_add(1), frame: None };
+        *state = FrameState { generation: state.generation.wrapping_add(1), frame: None, last_at: state.last_at };
     }
 
     fn lock(&self) -> MutexGuard<'_, FrameState> {
@@ -292,6 +302,19 @@ mod tests {
         assert_ne!(current, cancelled);
         frames.replace(current, ColorImage::filled([2, 1], egui::Color32::BLACK));
         assert!(!frames.is_empty(), "новый приём кладёт кадры");
+    }
+
+    #[test]
+    fn idle_counts_from_the_last_real_frame_and_survives_clear() {
+        let frames = LatestFrame::default();
+        assert_eq!(frames.idle(), None, "кадров ещё не было вовсе");
+        frames.replace(frames.generation(), ColorImage::from_rgba_unmultiplied([4, 4], &vec![128u8; 4 * 4 * 4]));
+        let idle = frames.idle().expect("кадр был");
+        assert!(idle < Duration::from_secs(1), "отметка свежего кадра: {idle:?}");
+        // Очистка не сбрасывает отметку: сторож застоя должен видеть паузу приёма и
+        // разворачивать подписку, пока кадры не пошли.
+        frames.clear();
+        assert!(frames.idle().is_some());
     }
 
     #[test]
