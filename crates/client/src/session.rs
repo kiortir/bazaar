@@ -454,12 +454,17 @@ async fn run(
                             });
                         }
                     }
-                    RoomEvent::LocalTrackPublished { publication, track, .. }
-                    | RoomEvent::LocalTrackRepublished { publication, track, .. }
+                    RoomEvent::LocalTrackPublished { publication, .. }
+                    | RoomEvent::LocalTrackRepublished { publication, .. }
                         if publication.source() == TrackSource::Microphone => {
                         published = Some(publication.sid());
-                        if let (Some(recording), LocalTrack::Audio(track)) = (&mut recording, track) {
-                            recording.capture(&local_identity, track.rtc_track());
+                        // Свой микрофон в запись идёт параллельным захватом: трек SDK кадры
+                        // в sink не отдаёт (`self_capture.rs`). Чтение живёт, пока трек
+                        // опубликован; устройство — выбранное или системное по умолчанию.
+                        if let Some(recording) = &mut recording {
+                            if let Err(error) = recording.attach_local(microphone.as_deref().map(str::to_string)) {
+                                log::warn!("запись своего микрофона: {error}");
+                            }
                         }
                     }
                     RoomEvent::LocalTrackUnpublished { publication, .. }
@@ -572,7 +577,17 @@ async fn run(
                                 .map_err(|error| error.to_string()),
                         };
                         match result {
-                            Ok(()) => microphone = Some(id),
+                            Ok(()) => {
+                                microphone = Some(id.clone());
+                                // Идущая запись своего микрофона переключается вместе с трактом.
+                                if published.is_some() {
+                                    if let Some(recording) = &mut recording {
+                                        if let Err(error) = recording.attach_local(Some(id)) {
+                                            log::warn!("запись своего микрофона: {error}");
+                                        }
+                                    }
+                                }
+                            }
                             Err(error) => {
                                 log::warn!("микрофон: {error}");
                                 let _ = tx.send(UiEvent::Notice(format!("Не удалось переключить микрофон: {error}")));
@@ -606,6 +621,12 @@ async fn run(
                                     announcer.announce(Signal::Started);
                                     let state = RecordingState::Active(recorder.folder().to_path_buf());
                                     let _ = tx.send(UiEvent::Recording(state));
+                                    let mut recorder = recorder;
+                                    if published.is_some() {
+                                        if let Err(error) = recorder.attach_local(microphone.as_deref().map(str::to_string)) {
+                                            log::warn!("запись своего микрофона: {error}");
+                                        }
+                                    }
                                     recording = Some(recorder);
                                 }
                                 Err(error) => {

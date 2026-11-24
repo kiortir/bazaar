@@ -52,7 +52,19 @@ pub struct Recorder {
     tx: Sender<Message>,
     /// Задачи, читающие дорожки; ключ — идентификатор участника.
     captures: HashMap<String, Task<()>>,
+    /// Чтение СВОЕГО микрофона: параллельный захват вместо трека SDK.
+    local: Option<LocalReading>,
+    /// Идентификатор своего участника: файл микрофона — его первая дорожка.
+    local_identity: String,
     folder: PathBuf,
+}
+
+/// Чтение своего микрофона: нить WASAPI-захвата и нить пересылки кадров писателю.
+struct LocalReading {
+    identity: String,
+    /// Остановка захвата — при `Drop`.
+    _capture: crate::self_capture::SelfCapture,
+    forwarding: Option<thread::JoinHandle<()>>,
 }
 
 impl Recorder {
@@ -86,13 +98,11 @@ impl Recorder {
         if let Err(error) = writer {
             return Err(RecordingError::Folder(folder, error));
         }
-        let mut recorder = Self { tx, captures: HashMap::new(), folder };
+        let mut recorder =
+            Self { tx, captures: HashMap::new(), local: None, local_identity: local.identity().to_string(), folder };
 
-        let identity = local.identity().to_string();
+        let identity = recorder.local_identity.clone();
         recorder.joined(&identity, &local.name());
-        if let Some(track) = local_microphone(&local) {
-            recorder.capture(&identity, track.rtc_track());
-        }
         // Кто в записи, решает комната, а `remotes` задаёт порядок: участник, о котором
         // сессия ещё не успела узнать, тоже должен попасть в файлы.
         let participants = room.remote_participants();
@@ -140,10 +150,52 @@ impl Recorder {
         }));
     }
 
+    /// Подключает запись СВОЕГО микрофона параллельным захватом WASAPI: трек SDK
+    /// (`RtcAudioSource::Device`) кадры в sink не отдаёт, поэтому свой микрофон читается
+    /// мимо SDK, с того же устройства, что передаёт ADM. `device` — идентификатор из
+    /// `UiEvent::Devices`, `None` — системный по умолчанию. Повторный вызов
+    /// перезапускает захват: так звучит переключение устройства при идущей записи.
+    pub fn attach_local(&mut self, device: Option<String>) -> Result<(), String> {
+        self.detach_local();
+        let (frames, incoming) = mpsc::channel();
+        let capture = crate::self_capture::SelfCapture::start(device, frames)?;
+        let identity = self.local_identity.clone();
+        let tx = self.tx.clone();
+        let forwarding = thread::Builder::new()
+            .name("recording-local".to_string())
+            .spawn(move || {
+                for samples in incoming {
+                    // Время кадра отмечается здесь: затор писателя не должен превращаться в тишину.
+                    let audio = Message::Audio { identity: identity.clone(), at: Instant::now(), samples };
+                    if tx.send(audio).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| format!("нить пересылки: {error}"))?;
+        self.local =
+            Some(LocalReading { identity: self.local_identity.clone(), _capture: capture, forwarding: Some(forwarding) });
+        Ok(())
+    }
+
     /// Снимает чтение дорожки: микрофон выключили или подписка снялась.
     pub fn detach(&mut self, identity: &str) {
         if let Some(task) = self.captures.remove(identity) {
             task.abort();
+        }
+        if self.local.as_ref().is_some_and(|local| local.identity == identity) {
+            self.detach_local();
+        }
+    }
+
+    /// Останавливает чтение своего микрофона, если оно шло.
+    fn detach_local(&mut self) {
+        if let Some(mut local) = self.local.take() {
+            // Захват останавливается первым: его кадры после остановки не нужны.
+            drop(local._capture);
+            if let Some(forwarding) = local.forwarding.take() {
+                let _ = forwarding.join();
+            }
         }
     }
 
@@ -169,6 +221,7 @@ impl Recorder {
 impl Drop for Recorder {
     /// Без `stop`: чтение дорожек снимается, и писатель закрывает запись, когда канал опустеет.
     fn drop(&mut self) {
+        self.detach_local();
         for (_, task) in self.captures.drain() {
             task.abort();
         }
@@ -193,18 +246,6 @@ fn recording_order(listed: &[ParticipantRow], present: &[String]) -> Vec<String>
     unlisted.sort();
     order.extend(unlisted);
     order
-}
-
-/// Опубликованный микрофон этого участника.
-fn local_microphone(local: &LocalParticipant) -> Option<LocalAudioTrack> {
-    let publication = local
-        .track_publications()
-        .into_values()
-        .find(|publication| publication.source() == TrackSource::Microphone)?;
-    match publication.track()? {
-        LocalTrack::Audio(track) => Some(track),
-        LocalTrack::Video(_) => None,
-    }
 }
 
 /// Микрофон удалённого участника, если он опубликован. Выключенный тоже читается:

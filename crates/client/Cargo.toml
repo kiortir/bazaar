@@ -25,7 +25,8 @@ tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Захватчику экрана нужен COM в потоке захвата: через него работает Windows Graphics Capture.
-windows-sys = { version = "0.61", features = ["Win32_System_Com"] }
+# Захвату своего микрофона (self_capture) нужен COM, WASAPI и события потоков.
+windows-sys = { version = "0.61", features = ["Win32_System_Com", "Win32_Media_Audio", "Win32_System_Threading", "Win32_Foundation"] }
 
 [build-dependencies]
 pkg-config = "0.3"

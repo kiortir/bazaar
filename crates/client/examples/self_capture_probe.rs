@@ -1,0 +1,68 @@
+//! Зонд самозахвата: проверяет `self_capture::SelfCapture` на живом устройстве —
+//! приходят ли кадры своего микрофона в 48 кГц моно. Временный инструмент разбора,
+//! после разбора удалить.
+//!
+//! Запуск: `cargo run -p kiotalk-client --example self_capture_probe -- <секунды> [<guid устройства>]`
+
+use std::{sync::mpsc, time::{Duration, Instant}};
+
+// Модуль подключается из исходника бинаря: у крейта нет библиотечной цели.
+#[path = "../src/self_capture.rs"]
+mod self_capture;
+
+use self_capture::SelfCapture;
+
+fn main() {
+    env_logger::init();
+    let mut args = std::env::args().skip(1);
+    let seconds: u64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let device = args.next();
+
+    let (tx, rx) = mpsc::channel();
+    let capture = match SelfCapture::start(device.clone(), tx) {
+        Ok(capture) => capture,
+        Err(error) => {
+            println!("захват не начался: {error}");
+            return;
+        }
+    };
+    let _guard = capture; // живёт до конца прогона
+    println!("захват начался, устройство: {} — говорите у микрофона", device.as_deref().unwrap_or("по умолчанию"));
+
+    let started = Instant::now();
+    let mut frames = 0u64;
+    let mut samples = 0u64;
+    let mut peak: i16 = 0;
+    let mut next_report = Duration::from_secs(1);
+    while started.elapsed() < Duration::from_secs(seconds) {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(chunk) => {
+                frames += 1;
+                samples += chunk.len() as u64;
+                for &sample in &chunk {
+                    if sample.abs() > peak {
+                        peak = sample.abs();
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        if started.elapsed() >= next_report {
+            next_report += Duration::from_secs(1);
+            println!(
+                "t={:>2}s кадров={} отсчётов={} пик={}",
+                started.elapsed().as_secs(),
+                frames,
+                samples,
+                peak
+            );
+        }
+    }
+    let seconds = seconds.max(1) as f64;
+    println!(
+        "итог: {} кадров/с, пик {} — {}",
+        frames as f64 / seconds,
+        peak,
+        if peak > 0 { "звук идёт" } else { "полная тишина: захват не работает" }
+    );
+}

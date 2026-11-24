@@ -5,6 +5,7 @@ mod recorder;
 mod room_screen;
 mod screen_capture;
 mod screen_view;
+mod self_capture;
 mod session;
 mod start_screen;
 
