@@ -224,9 +224,11 @@ impl App {
         }
     }
 
-    /// Возвращает на стартовый экран, сохраняя имя и ссылку.
+    /// Возвращает на стартовый экран, сохраняя имя и ссылку. Вопрос о выходе снимается:
+    /// записи больше нет, и на стартовом экране он не нужен.
     fn back_to_start(&mut self, text: String, retryable: bool) {
         self.commands = None;
+        self.confirm_exit = false;
         self.screen = Screen::Start(StartForm {
             name: self.settings.name.clone(),
             link: self.link.clone(),
@@ -517,6 +519,16 @@ mod tests {
         ] {
             assert_eq!(app_with_screen(screen).recording_active(), active);
         }
+    }
+
+    #[test]
+    fn exit_question_does_not_outlive_the_meeting() {
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string())));
+        app.confirm_exit = true;
+        let _ = app.tx.send(UiEvent::Left { notice: String::new() });
+        app.pump_events();
+        assert!(matches!(app.screen, Screen::Start(_)));
+        assert!(!app.confirm_exit, "вопрос о выходе остался на стартовом экране");
     }
 
     /// Приложение с заданным экраном, без чтения настроек пользователя.

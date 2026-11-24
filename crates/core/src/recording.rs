@@ -388,9 +388,11 @@ impl Recording {
         let Some(index) = self.live_index(identity) else {
             return Ok(());
         };
+        // Момент выхода попадает в манифест и тогда, когда закрыть файл не удалось: запись
+        // прервётся, а выход участника останется отмеченным.
+        self.manifest.participants[index].left_at = Some(rfc3339(self.started_at + now));
         // Файл заканчивается моментом выхода: кадры, пришедшие позже, в него не попадают.
         self.tracks[index].close(now, true)?;
-        self.manifest.participants[index].left_at = Some(rfc3339(self.started_at + now));
         self.write_manifest()
     }
 

@@ -3,14 +3,19 @@
 use std::{fs, io, path::Path};
 
 /// Перезаписывает файл целиком: сначала пишет временный файл рядом, затем заменяет им цель.
-/// Сбой посреди записи не портит прежнее содержимое.
+/// Сбой посреди записи не портит прежнее содержимое и не оставляет временный файл.
+/// Если заменить цель не вышло — на Windows её может держать открытой другая программа, —
+/// файл перезаписывается на месте.
 pub fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let temporary = path.with_file_name(format!(".{name}.tmp"));
-    fs::write(&temporary, contents)?;
-    if let Err(error) = fs::rename(&temporary, path) {
+    if let Err(error) = fs::write(&temporary, contents) {
         let _ = fs::remove_file(&temporary);
         return Err(error);
+    }
+    if fs::rename(&temporary, path).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return overwrite_in_place(path, contents);
     }
     Ok(())
 }
@@ -55,6 +60,18 @@ mod tests {
         assert!(replace_file(&path, b"new").is_err());
         assert!(path.is_dir(), "цель осталась на месте");
         assert!(!path.with_file_name(".data.json.tmp").exists());
+        fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn replace_keeps_old_contents_when_temporary_cannot_be_written() {
+        let path = temp_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        replace_file(&path, b"old").unwrap();
+        // На месте временного файла — каталог: записать его не выйдет.
+        fs::create_dir_all(path.with_file_name(".data.json.tmp")).unwrap();
+        assert!(replace_file(&path, b"new").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
     }
 

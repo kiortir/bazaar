@@ -25,6 +25,8 @@ const DEVICES_REFRESH: Duration = Duration::from_secs(2);
 /// Пока идёт запись, сообщение о ней повторяется так часто: его получают вошедшие позже
 /// и переподключившиеся участники.
 const ANNOUNCE: Duration = Duration::from_secs(5);
+/// Столько выход из встречи ждёт отправки последних сообщений о записи.
+const ANNOUNCE_FLUSH: Duration = Duration::from_secs(1);
 
 /// Так SDK 0.12 показывает отказ сервера на рукопожатии. Сервер LiveKit отвечает 500, когда комната
 /// заполнена, и причину не передаёт (`ErrMaxParticipantsExceeded`, `pkg/rtc/errors.go` сервера).
@@ -203,9 +205,13 @@ async fn run(
     let mut microphone: Option<String> = None;
     let mut output: Option<String> = None;
     let mut recording: Option<Recorder> = None;
+    // Своё переподключение сервер показывает как выход и повторный вход остальных: пока оно
+    // идёт, их файлы не закрываются.
+    let mut reconnecting = false;
     let mut recorders = Recorders::default();
     // Передатчик живёт, пока работает сессия: приёмник не закрывается, когда записи нет.
     let (interrupted_tx, mut interrupted_rx) = mpsc::unbounded_channel();
+    let announcer = Announcer::start(&room);
 
     let mut devices_tick =
         tokio::time::interval_at(tokio::time::Instant::now() + DEVICES_REFRESH, DEVICES_REFRESH);
@@ -239,6 +245,7 @@ async fn run(
                 };
                 match event {
                     RoomEvent::ConnectionStateChanged(state) => {
+                        reconnecting = state == ConnectionState::Reconnecting;
                         let _ = tx.send(UiEvent::ConnectionChanged(connection_state_text(state).to_string()));
                     }
                     RoomEvent::ActiveSpeakersChanged { speakers } => {
@@ -271,7 +278,12 @@ async fn run(
                         // Пишущий вышел: его индикатор больше не показывают.
                         recorders.stopped(&identity);
                         if let Some(recording) = &mut recording {
-                            recording.left(&identity);
+                            recording.detach(&identity);
+                            // Пока переподключаемся сами, остальные на самом деле в комнате:
+                            // их файлы продолжаются, а пауза в них — тишина.
+                            if !reconnecting {
+                                recording.left(&identity);
+                            }
                         }
                         send_participants!();
                         send_recorders!();
@@ -403,7 +415,7 @@ async fn run(
                         if recording.is_none() {
                             match Recorder::start(&room, &remote_rows, &parent, interrupted_tx.clone()) {
                                 Ok(recorder) => {
-                                    announce(&room, Signal::Started);
+                                    announcer.announce(Signal::Started);
                                     let state = RecordingState::Active(recorder.folder().to_path_buf());
                                     let _ = tx.send(UiEvent::Recording(state));
                                     recording = Some(recorder);
@@ -417,7 +429,7 @@ async fn run(
                     }
                     SessionCommand::StopRecording => {
                         if let Some(recorder) = recording.take() {
-                            announce(&room, Signal::Stopped);
+                            announcer.announce(Signal::Stopped);
                             stop_recording(recorder, &tx).await;
                         }
                     }
@@ -425,6 +437,18 @@ async fn run(
             }
             // Писатель сам закончил запись: прервал из-за ошибки или упал. Файлы уже закрыты.
             interrupted = interrupted_rx.recv() => {
+                // После перезапуска записи может догнать запоздалое сообщение прежнего писателя.
+                let stale = match (&interrupted, &recording) {
+                    (Some(interrupted), Some(recorder)) => {
+                        !interruption_is_current(&interrupted.folder, Some(recorder.folder()))
+                    }
+                    _ => false,
+                };
+                if stale {
+                    let folder = interrupted.map_or_else(String::new, |event| event.folder.display().to_string());
+                    log::warn!("запись в {folder} прервана уже после перезапуска: сообщение устарело");
+                    continue;
+                }
                 let active = recording.take();
                 let (reason, folder) = match interrupted {
                     Some(interrupted) => (interrupted.reason, interrupted.folder),
@@ -436,7 +460,7 @@ async fn run(
                         )
                     }
                 };
-                announce(&room, Signal::Stopped);
+                announcer.announce(Signal::Stopped);
                 let _ = tx.send(UiEvent::Recording(RecordingState::Finished(folder.clone())));
                 let _ = tx.send(UiEvent::Notice(interruption_notice(reason, &folder)));
             }
@@ -450,25 +474,29 @@ async fn run(
             // Повтор сообщает о записи тем, кто вошёл позже или переподключился.
             _ = announce_tick.tick() => {
                 if recording.is_some() {
-                    announce(&room, Signal::Started);
+                    announcer.announce(Signal::Started);
                 }
             }
         }
     };
 
     // Запись закрывается до выхода из комнаты: участники успевают получить «запись остановлена».
-    if let Some(recorder) = recording.take() {
-        announce(&room, Signal::Stopped);
-        if let Err(error) = recorder.stop().await {
-            log::warn!("запись: {error}");
-        }
-    }
-    let _ = room.close().await;
-    drop(audio);
-    let notice = match end {
+    let mut notice = match end {
         End::Left => String::new(),
         End::Lost(notice) => notice,
     };
+    if let Some(recorder) = recording.take() {
+        announcer.announce(Signal::Stopped);
+        if let Err(error) = recorder.stop().await {
+            log::warn!("запись: {error}");
+            if notice.is_empty() {
+                notice = format!("Запись остановлена с ошибкой: {error}");
+            }
+        }
+    }
+    announcer.finish(ANNOUNCE_FLUSH).await;
+    let _ = room.close().await;
+    drop(audio);
     let _ = tx.send(UiEvent::Left { notice });
     Ok(())
 }
@@ -493,16 +521,44 @@ fn disconnected_end(reason: DisconnectReason) -> End {
     }
 }
 
-/// Посылает всем остальным сообщение о записи. Отправка уходит в отдельную задачу: при обрыве
-/// связи канал данных может долго не открываться, а цикл сессии не должен этого ждать.
-fn announce(room: &Room, signal: Signal) {
-    let participant = room.local_participant();
-    let packet = recording_indicator::message(signal, &participant.name());
-    tokio::spawn(async move {
-        if let Err(error) = participant.publish_data(packet).await {
-            log::warn!("сообщение о записи не ушло: {error}");
-        }
-    });
+/// Обрыв относится к записи, которая идёт сейчас. Сообщение прежнего писателя, дошедшее
+/// после перезапуска записи, устарело: новая запись идёт в другой папке.
+fn interruption_is_current(interrupted: &Path, active: Option<&Path>) -> bool {
+    active.is_none_or(|folder| folder == interrupted)
+}
+
+/// Отправка сообщений о записи: строго по очереди и по одному за раз. Каждое ждёт, пока
+/// откроется канал данных: при обрыве связи сообщения копятся, и «запись остановлена»
+/// не должно обогнать «запись начата». Цикл сессии при этом ничего не ждёт.
+struct Announcer {
+    signals: mpsc::UnboundedSender<Signal>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Announcer {
+    fn start(room: &Room) -> Self {
+        let (signals, mut queued) = mpsc::unbounded_channel();
+        let participant = room.local_participant();
+        let task = tokio::spawn(async move {
+            while let Some(signal) = queued.recv().await {
+                let packet = recording_indicator::message(signal, &participant.name());
+                if let Err(error) = participant.publish_data(packet).await {
+                    log::warn!("сообщение о записи не ушло: {error}");
+                }
+            }
+        });
+        Self { signals, task }
+    }
+
+    fn announce(&self, signal: Signal) {
+        let _ = self.signals.send(signal);
+    }
+
+    /// Отправляет накопленные сообщения и останавливается; дольше `wait` не ждёт.
+    async fn finish(self, wait: Duration) {
+        drop(self.signals);
+        let _ = tokio::time::timeout(wait, self.task).await;
+    }
 }
 
 /// Заканчивает запись и сообщает окну, где лежат файлы.
@@ -755,6 +811,14 @@ mod tests {
         };
         assert_eq!(microphone, None);
         assert_eq!(output, Some("s2".to_string()));
+    }
+
+    #[test]
+    fn late_interruption_of_previous_recording_is_recognised() {
+        let current = Path::new("C:/Записи/2026-11-24 12.00 room");
+        assert!(interruption_is_current(current, Some(current)), "обрыв идущей записи");
+        assert!(interruption_is_current(current, None), "записи нет: сообщение относится к последней");
+        assert!(!interruption_is_current(Path::new("C:/Записи/прежняя"), Some(current)));
     }
 
     #[test]

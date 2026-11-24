@@ -26,15 +26,16 @@ use crate::session::ParticipantRow;
 
 /// Так часто писатель сверяет дорожки со временем.
 const TICK: Duration = Duration::from_millis(100);
-/// Столько сессия ждёт от писателя подтверждения, что файлы закрыты.
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Столько сессия ждёт от писателя подтверждения, что файлы закрыты. Меньше запасного таймера
+/// окна (`EXIT_GRACE` в `app.rs`): окно не закроется раньше, чем сессия сдастся сама.
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Команда писателю. Не блокирует отправителя.
 enum Message {
     Joined { identity: String, name: String },
     Left { identity: String },
-    /// Кадр дорожки: 48 кГц, моно.
-    Audio { identity: String, samples: Vec<i16> },
+    /// Кадр дорожки: 48 кГц, моно; `at` — когда кадр получен от SDK.
+    Audio { identity: String, at: Instant, samples: Vec<i16> },
     /// Заканчивает запись и отвечает, когда файлы закрыты.
     Stop { reply: oneshot::Sender<Result<(), RecordingError>> },
 }
@@ -69,9 +70,19 @@ impl Recorder {
         let recording = Recording::start(parent, &room.name(), SystemTime::now())?;
         let folder = recording.folder().to_path_buf();
         let (tx, rx) = mpsc::channel();
+        let stranded = folder.clone();
         let writer = thread::Builder::new()
             .name("recording".to_string())
-            .spawn(move || write_loop(recording, rx, started, interrupted));
+            .spawn(move || {
+                let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    write_loop(recording, rx, started, interrupted.clone())
+                }));
+                // Писатель упал: сессия должна узнать, что записи больше нет.
+                if written.is_err() {
+                    let stopped = Interrupted { reason: InterruptReason::WriteError, folder: stranded };
+                    let _ = interrupted.send(stopped);
+                }
+            });
         if let Err(error) = writer {
             return Err(RecordingError::Folder(folder, error));
         }
@@ -120,7 +131,8 @@ impl Recorder {
         let identity = identity.to_string();
         self.captures.insert(identity.clone(), tokio::spawn(async move {
             while let Some(frame) = stream.next().await {
-                let audio = Message::Audio { identity: identity.clone(), samples: mono(&frame) };
+                // Время кадра отмечается здесь: затор писателя не должен превращаться в тишину.
+                let audio = Message::Audio { identity: identity.clone(), at: Instant::now(), samples: mono(&frame) };
                 if tx.send(audio).is_err() {
                     break;
                 }
@@ -195,12 +207,13 @@ fn local_microphone(local: &LocalParticipant) -> Option<LocalAudioTrack> {
     }
 }
 
-/// Микрофон удалённого участника, если он опубликован и включён.
+/// Микрофон удалённого участника, если он опубликован. Выключенный тоже читается:
+/// он несёт тишину или ничего, а после включения звук пойдёт в тот же файл.
 fn remote_microphone(participant: &RemoteParticipant) -> Option<RemoteAudioTrack> {
     let publication = participant
         .track_publications()
         .into_values()
-        .find(|publication| publication.source() == TrackSource::Microphone && !publication.is_muted())?;
+        .find(|publication| publication.source() == TrackSource::Microphone)?;
     match publication.track()? {
         RemoteTrack::Audio(track) => Some(track),
         RemoteTrack::Video(_) => None,
@@ -223,6 +236,8 @@ fn mono(frame: &AudioFrame<'_>) -> Vec<i16> {
 }
 
 /// Работа писателя: пишет кадры и раз в `TICK` сверяет дорожки со временем, пока канал не закрыт.
+/// Сверка ждёт, пока в очереди есть кадры: после затора — антивирус, медленный диск —
+/// опоздавшие кадры дописываются подряд, и вставлять вместо них тишину не нужно.
 fn write_loop(
     recording: Recording,
     rx: mpsc::Receiver<Message>,
@@ -231,29 +246,43 @@ fn write_loop(
 ) {
     let mut recording = recording;
     let mut next_tick = TICK;
+    // Сообщение, взятое из очереди проверкой «не осталось ли ещё»: обрабатывается следующим.
+    let mut queued: Option<Message> = None;
     loop {
-        let wait = next_tick.saturating_sub(started.elapsed());
-        let outcome = match rx.recv_timeout(wait) {
-            Ok(Message::Joined { identity, name }) => recording.participant_joined(&identity, &name, started.elapsed()),
-            Ok(Message::Left { identity }) => recording.participant_left(&identity, started.elapsed()),
-            Ok(Message::Audio { identity, samples }) => recording.write(&identity, &samples, started.elapsed()),
-            Ok(Message::Stop { reply }) => {
-                let _ = reply.send(recording.finish(started.elapsed(), Status::Complete, None));
-                return;
-            }
-            // Канал закрыли без команды — запись всё равно закрываем как завершённую.
-            Err(RecvTimeoutError::Disconnected) => {
-                let _ = recording.finish(started.elapsed(), Status::Complete, None);
-                return;
-            }
-            Err(RecvTimeoutError::Timeout) => Ok(()),
+        let message = match queued.take() {
+            Some(message) => Some(message),
+            None => match rx.recv_timeout(next_tick.saturating_sub(started.elapsed())) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Timeout) => None,
+                // Канал закрыли без команды — запись всё равно закрываем как завершённую.
+                Err(RecvTimeoutError::Disconnected) => {
+                    if let Err(error) = recording.finish(started.elapsed(), Status::Complete, None) {
+                        log::error!("запись закрыта с ошибкой: {error}");
+                    }
+                    return;
+                }
+            },
         };
-        if let Err(error) = outcome {
-            abort(recording, started.elapsed(), error, interrupted);
-            return;
+        if let Some(message) = message {
+            let outcome = match message {
+                Message::Joined { identity, name } => recording.participant_joined(&identity, &name, started.elapsed()),
+                Message::Left { identity } => recording.participant_left(&identity, started.elapsed()),
+                Message::Audio { identity, at, samples } => {
+                    recording.write(&identity, &samples, at.duration_since(started))
+                }
+                Message::Stop { reply } => {
+                    let _ = reply.send(recording.finish(started.elapsed(), Status::Complete, None));
+                    return;
+                }
+            };
+            if let Err(error) = outcome {
+                abort(recording, started.elapsed(), error, interrupted);
+                return;
+            }
+            queued = rx.try_recv().ok();
         }
-        if started.elapsed() >= next_tick {
-            next_tick += TICK;
+        if queued.is_none() && started.elapsed() >= next_tick {
+            next_tick = started.elapsed() + TICK;
             if let Err(error) = recording.tick(started.elapsed()) {
                 abort(recording, started.elapsed(), error, interrupted);
                 return;
@@ -331,6 +360,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_frames_are_written_whole_without_silence() {
+        let started = Instant::now();
+        let parent = temp_parent();
+        let recording = Recording::start(&parent, "room1", SystemTime::now()).unwrap();
+        let folder = recording.folder().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = thread::spawn(move || write_loop(recording, rx, started, interrupted_tx));
+        tx.send(Message::Joined { identity: "me".to_string(), name: "Я".to_string() }).unwrap();
+        // Полсекунды кадров поступают в очередь быстрее реального времени, как после затора.
+        for step in 0..50 {
+            let audio = Message::Audio {
+                identity: "me".to_string(),
+                at: started + Duration::from_millis(10 * (step + 1)),
+                samples: vec![7; 480],
+            };
+            tx.send(audio).unwrap();
+        }
+        let (reply, done) = oneshot::channel();
+        tx.send(Message::Stop { reply }).unwrap();
+        tokio::time::timeout(STOP_TIMEOUT, done).await.unwrap().unwrap().unwrap();
+        writer.join().unwrap();
+
+        let file = fs::read(folder.join("01_Я.wav")).unwrap();
+        let data_bytes = u32::from_le_bytes(file[40..44].try_into().unwrap()) as usize;
+        assert_eq!(file.len(), 44 + data_bytes, "заголовок сходится с файлом");
+        // Все 50 кадров по 10 мс на месте; тишины между ними нет.
+        assert_eq!(data_bytes, 2 * 50 * 480, "полсекунды звука");
+        assert!(file[44..].chunks(2).all(|pair| pair == [7, 0]), "записан только звук, без тишины");
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[tokio::test]
     async fn writer_closes_files_on_stop() {
         let parent = temp_parent();
         let recording = Recording::start(&parent, "room1", SystemTime::now()).unwrap();
@@ -339,7 +401,8 @@ mod tests {
         let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();
         let writer = thread::spawn(move || write_loop(recording, rx, Instant::now(), interrupted_tx));
         tx.send(Message::Joined { identity: "me".to_string(), name: "Я".to_string() }).unwrap();
-        tx.send(Message::Audio { identity: "me".to_string(), samples: vec![7; 480] }).unwrap();
+        let audio = |at: Instant| Message::Audio { identity: "me".to_string(), at, samples: vec![7; 480] };
+        tx.send(audio(Instant::now())).unwrap();
         let (reply, done) = oneshot::channel();
         tx.send(Message::Stop { reply }).unwrap();
         tokio::time::timeout(STOP_TIMEOUT, done).await.unwrap().unwrap().unwrap();
