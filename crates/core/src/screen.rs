@@ -3,9 +3,9 @@
 /// Потолок длинной стороны кадра, который уходит в показ.
 pub const MAX_EDGE: u32 = 1920;
 /// Сколько кадров в секунду уходит в показ.
-pub const FRAMES_PER_SEC: u32 = 5;
+pub const FRAMES_PER_SEC: u32 = 10;
 /// Потолок скорости потока показа, бит в секунду.
-pub const MAX_BITRATE: u64 = 2_000_000;
+pub const MAX_BITRATE: u64 = 6_000_000;
 
 /// Прямоугольник в окне, в логических пикселях.
 #[derive(Clone, Copy, Debug, PartialEq)]

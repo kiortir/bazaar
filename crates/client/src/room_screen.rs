@@ -311,9 +311,9 @@ impl ScreenTexture {
         let Some(frame) = frames.newer(self.loaded) else {
             return;
         };
-        // При увеличении текст читается чётче без сглаживания, при уменьшении сглаживание скрывает мерцание.
+        // Увеличение почти всегда нецелочисленное, и Nearest даёт ступенчатые контуры на буквах — сглаживает; при уменьшении сглаживание скрывает мерцание.
         let options = egui::TextureOptions {
-            magnification: egui::TextureFilter::Nearest,
+            magnification: egui::TextureFilter::Linear,
             minification: egui::TextureFilter::Linear,
             ..Default::default()
         };

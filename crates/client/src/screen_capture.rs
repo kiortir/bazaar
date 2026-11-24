@@ -4,7 +4,7 @@
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -22,7 +22,7 @@ use livekit::{
             DesktopFrame,
         },
         native::yuv_helper,
-        video_frame::{I420Buffer, VideoFrame, VideoRotation},
+        video_frame::{I420Buffer, VideoBuffer as _, VideoFrame, VideoRotation},
         video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource},
     },
 };
@@ -35,7 +35,7 @@ const SOURCE_GONE: &str = "показанный монитор или окно �
 const CAPTURE_REFUSED: &str = "захватчик не смог начать захват этого монитора или окна — попробуйте другой";
 /// Показ нельзя начать, пока клиент переподключается: трек ушёл бы в мёртвую комнату.
 pub const NOT_CONNECTED: &str = "нет связи с комнатой";
-/// Переменная окружения, которой задаётся кодек показа: `vp8`, `vp9` или `av1`.
+/// Переменная окружения, которой задаётся кодек показа: `vp8`, `vp9` или `av1` (по умолчанию `vp9`).
 const ENV_CODEC: &str = "KIOTALK_SCREEN_CODEC";
 /// Столько захват ждёт первый кадр.
 const FIRST_FRAME: Duration = Duration::from_secs(5);
@@ -45,8 +45,16 @@ const REFUSED_AFTER: u32 = 5;
 /// Столько публикация трека ждёт подтверждения сервера.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 const PUBLISH_TIMED_OUT: &str = "сервер не подтвердил публикацию экрана за 10 секунд";
-/// Столько ошибок захвата подряд означают, что источник исчез: три секунды при пяти кадрах в секунду.
+/// Столько ошибок захвата подряд означают, что источник исчез: три секунды при десяти кадрах в секунду.
 const GONE_AFTER: u32 = 3 * FRAMES_PER_SEC;
+/// Столько временных ошибок подряд (те же три секунды) попадают в журнал: молчащий захват
+/// выглядит работающим показом, но кадров не даёт.
+const TEMPORARY_STREAK_TO_LOG: u32 = 3 * FRAMES_PER_SEC;
+/// Через такое отсутствие кадров в идущем показе цикл пишет предупреждение.
+const NO_FRAME_LOG_AFTER: Duration = Duration::from_secs(5);
+/// Статичный показ повторяет последний кадр с таким шагом: чтобы запрос ключевого
+/// кадра от зрителя всегда мог быть выполнен кодировщиком.
+const REPEAT_FRAME_AFTER: Duration = Duration::from_secs(1);
 /// С таким шагом поток захвата спит: так он быстро замечает остановку.
 const SLEEP_STEP: Duration = Duration::from_millis(10);
 
@@ -196,8 +204,8 @@ impl ScreenShare {
     }
 }
 
-/// Параметры публикации экрана: источник «экран», без симулкаста, 5 кадров в секунду
-/// и потолок 2 Мбит/с. При нехватке канала SDK держит разрешение, а не частоту кадров.
+/// Параметры публикации экрана: источник «экран», без симулкаста, 10 кадров в секунду
+/// и потолок 6 Мбит/с. При нехватке канала SDK держит разрешение, а не частоту кадров.
 fn publish_options(codec: VideoCodec) -> TrackPublishOptions {
     TrackPublishOptions {
         source: TrackSource::Screenshare,
@@ -208,8 +216,8 @@ fn publish_options(codec: VideoCodec) -> TrackPublishOptions {
     }
 }
 
-/// Кодек показа — VP8. Для сравнения кодеков его задаёт переменная окружения `KIOTALK_SCREEN_CODEC`
-/// (`vp8`, `vp9` или `av1`, без учёта регистра); незнакомое значение означает VP8.
+/// Кодек показа — VP9: чётче текст при том же битрейте. Для сравнения кодеков его задаёт
+/// переменная окружения `KIOTALK_SCREEN_CODEC` (`vp8`, `vp9` или `av1`, без учёта регистра); незнакомое значение означает VP9.
 fn codec() -> VideoCodec {
     codec_from(std::env::var(ENV_CODEC).ok().as_deref())
 }
@@ -217,12 +225,15 @@ fn codec() -> VideoCodec {
 fn codec_from(value: Option<&str>) -> VideoCodec {
     let value = value.unwrap_or_default().trim().to_ascii_lowercase();
     match value.as_str() {
-        "" | "vp8" => VideoCodec::VP8,
-        "vp9" => VideoCodec::VP9,
+        "" | "vp9" => VideoCodec::VP9,
+        "vp8" => VideoCodec::VP8,
         "av1" => VideoCodec::AV1,
+        // Аппаратный H.264 (AMF на Radeon, NVENC на Nvidia): чётче текст при высоком
+        // битрейте, CPU почти не тратится — на этом строится резкость показа в Discord.
+        "h264" => VideoCodec::H264,
         other => {
-            log::warn!("{ENV_CODEC}: неизвестный кодек «{other}», показ идёт кодеком VP8");
-            VideoCodec::VP8
+            log::warn!("{ENV_CODEC}: неизвестный кодек «{other}», показ идёт кодеком VP9");
+            VideoCodec::VP9
         }
     }
 }
@@ -276,6 +287,41 @@ struct Seen {
     size: AtomicU64,
     /// Ошибки захвата подряд.
     errors: AtomicU32,
+    /// Временные ошибки подряд: захватчик жив, но кадров не даёт — показ молча
+    /// превращается в чёрный, поэтому серия долгоиграющих временных ошибок попадает в журнал.
+    temporary: AtomicU32,
+    /// Сколько кадров всего ушло в трек: по нему цикл замечает остановку кадров.
+    frames: AtomicU64,
+}
+
+/// Последний отданный кадр: копии плоскостей I420. Статичный показ не порождает новых
+/// кадров, и запросу ключевого кадра от зрителя нечего кодировать — последний кадр
+/// повторяется в трек с низким темпом, чтобы кодировщик ответил ключевым.
+#[derive(Clone)]
+struct LastFrame {
+    width: u32,
+    height: u32,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+impl LastFrame {
+    /// Снимок плоскостей буфера.
+    fn snapshot(buffer: &I420Buffer, width: u32, height: u32) -> Self {
+        let (y, u, v) = buffer.data();
+        Self { width, height, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() }
+    }
+
+    /// Восстанавливает буфер из снимка.
+    fn buffer(&self) -> I420Buffer {
+        let mut buffer = I420Buffer::new(self.width, self.height);
+        let (y, u, v) = buffer.data_mut();
+        y.copy_from_slice(&self.y);
+        u.copy_from_slice(&self.u);
+        v.copy_from_slice(&self.v);
+        buffer
+    }
 }
 
 fn capturer(kind: CaptureKind) -> Option<DesktopCapturer> {
@@ -309,9 +355,13 @@ fn capture_loop(
         return;
     };
     let seen = Arc::new(Seen::default());
+    // Последний отданный кадр: им повторяется статичный показ.
+    let last = Arc::new(Mutex::new(None));
     capturer.start_capture(Some(source), {
         let seen = seen.clone();
-        move |result| on_frame(result, &seen, &slot)
+        let slot = slot.clone();
+        let last = last.clone();
+        move |result| on_frame(result, &seen, &slot, &last)
     });
 
     // Первый кадр решает размер трека.
@@ -342,6 +392,13 @@ fn capture_loop(
     // Дальше — ровно `FRAMES_PER_SEC` кадров в секунду, пока показ не остановят.
     let period = Duration::from_secs(1) / FRAMES_PER_SEC;
     let mut next = Instant::now();
+    // Сторож кадров: показ без кадров — не показ. Ошибками он не счётется (захватчик бывает
+    // жив, а кадров не даёт), поэтому сравнивается число выданных кадров.
+    let mut seen_frames = seen.frames.load(Ordering::Relaxed);
+    let mut progress = Instant::now();
+    // Время последнего НОВОГО кадра захватчика: по нему статичный показ повторяет
+    // последний кадр, чтобы кодировщик всегда мог выдать ключевой.
+    let mut last_new_frame_at = Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -353,6 +410,31 @@ fn capture_loop(
             return;
         }
         capturer.capture_frame();
+        let frames = seen.frames.load(Ordering::Relaxed);
+        if frames != seen_frames {
+            seen_frames = frames;
+            progress = Instant::now();
+            last_new_frame_at = Instant::now();
+        } else if progress.elapsed() > NO_FRAME_LOG_AFTER {
+            log::warn!("показ идёт без кадров уже {} с: {}", NO_FRAME_LOG_AFTER.as_secs(), SOURCE_GONE);
+            progress = Instant::now();
+        }
+        // Статичный показ: последний кадр повторяется в трек с низким темпом, чтобы запрос
+        // ключевого кадра от зрителя был выполнен. Повтор не считается новым кадром: сторож
+        // должен видеть остановку захватчика.
+        if last_new_frame_at.elapsed() >= REPEAT_FRAME_AFTER {
+            let snapshot =
+                last.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let (Some(source), Some(frame)) = (slot.get(), snapshot) {
+                source.capture_frame(&VideoFrame {
+                    rotation: VideoRotation::VideoRotation0,
+                    timestamp_us: 0,
+                    frame_metadata: None,
+                    buffer: frame.buffer(),
+                });
+                last_new_frame_at = Instant::now();
+            }
+        }
         // Отставший цикл не наверстывает упущенное: следующий кадр идёт через полный период.
         next = next.max(Instant::now()) + period;
         if !sleep_until(&stop, next) {
@@ -374,7 +456,12 @@ fn sleep_until(stop: &AtomicBool, until: Instant) -> bool {
 
 /// Обработчик кадра захватчика. Вызывается из потока захвата SDK, пока кадр не освобождён:
 /// перевод в I420 делается здесь же.
-fn on_frame(result: Result<DesktopFrame, CaptureError>, seen: &Seen, slot: &OnceLock<NativeVideoSource>) {
+fn on_frame(
+    result: Result<DesktopFrame, CaptureError>,
+    seen: &Seen,
+    slot: &OnceLock<NativeVideoSource>,
+    last: &Mutex<Option<LastFrame>>,
+) {
     let frame = match result {
         Ok(frame) => frame,
         Err(CaptureError::Permanent) => {
@@ -382,9 +469,19 @@ fn on_frame(result: Result<DesktopFrame, CaptureError>, seen: &Seen, slot: &Once
             return;
         }
         // Временные ошибки бывают у самого захватчика, например пока стартует Windows Graphics Capture.
-        Err(CaptureError::Temporary) => return,
+        // Серия длиной в три секунды означает, что кадров нет, а показ из-за них молча чернеет:
+        // серия попадает в журнал один раз, у следующего кадра счёт обнуляется.
+        Err(CaptureError::Temporary) => {
+            let streak = seen.temporary.fetch_add(1, Ordering::Relaxed) + 1;
+            if streak == TEMPORARY_STREAK_TO_LOG {
+                log::warn!("захват не даёт кадров: {streak} временных ошибок подряд");
+            }
+            return;
+        }
     };
     seen.errors.store(0, Ordering::Relaxed);
+    seen.temporary.store(0, Ordering::Relaxed);
+    seen.frames.fetch_add(1, Ordering::Relaxed);
     let (width, height) = (frame.width().max(0) as u32, frame.height().max(0) as u32);
     if width == 0 || height == 0 {
         return;
@@ -403,6 +500,10 @@ fn on_frame(result: Result<DesktopFrame, CaptureError>, seen: &Seen, slot: &Once
             return;
         }
     };
+    // Снимок делается от буфера, который уходит в трек: его размерности могли смениться
+    // при приведении к потолку длинной стороны.
+    *last.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some(LastFrame::snapshot(&buffer, buffer.width(), buffer.height()));
     source.capture_frame(&VideoFrame {
         rotation: VideoRotation::VideoRotation0,
         timestamp_us: 0,
@@ -511,23 +612,57 @@ mod tests {
     }
 
     #[test]
-    fn publish_options_match_the_specification() {
-        let options = publish_options(VideoCodec::VP8);
-        assert_eq!(options.source, TrackSource::Screenshare);
-        assert_eq!(options.video_codec, VideoCodec::VP8);
-        assert!(!options.simulcast);
-        let encoding = options.video_encoding.expect("поток задан явно");
-        assert_eq!(encoding.max_bitrate, 2_000_000);
-        assert_eq!(encoding.max_framerate, 5.0);
+    fn last_frame_snapshot_roundtrips_planes() {
+        let mut buf = I420Buffer::new(8, 6);
+        {
+            let (y, u, v) = buf.data_mut();
+            for (at, byte) in y.iter_mut().enumerate() {
+                *byte = at as u8;
+            }
+            for (at, byte) in u.iter_mut().enumerate() {
+                *byte = (at + 0) as u8;
+            }
+            for (at, byte) in v.iter_mut().enumerate() {
+                *byte = (at + 12) as u8;
+            }
+        }
+        let snapshot = LastFrame::snapshot(&buf, 8, 6);
+        let mut restored = snapshot.buffer();
+        assert_eq!((restored.width(), restored.height()), (8, 6));
+        let (y, u, v) = restored.data_mut();
+        assert_eq!(y.len(), 48);
+        assert_eq!(u.len(), 12);
+        assert_eq!(v.len(), 12);
+        for (at, byte) in y.iter().enumerate() {
+            assert_eq!(*byte, at as u8, "y[{at}]");
+        }
+        for (at, byte) in u.iter().enumerate() {
+            assert_eq!(*byte, at as u8, "u[{at}]");
+        }
+        for (at, byte) in v.iter().enumerate() {
+            assert_eq!(*byte, (at + 12) as u8, "v[{at}]");
+        }
     }
 
     #[test]
-    fn codec_comes_from_the_environment_and_defaults_to_vp8() {
-        assert_eq!(codec_from(None), VideoCodec::VP8);
-        assert_eq!(codec_from(Some("  ")), VideoCodec::VP8);
+    fn publish_options_match_the_specification() {
+        let options = publish_options(VideoCodec::VP9);
+        assert_eq!(options.source, TrackSource::Screenshare);
+        assert_eq!(options.video_codec, VideoCodec::VP9);
+        assert!(!options.simulcast);
+        let encoding = options.video_encoding.expect("поток задан явно");
+        assert_eq!(encoding.max_bitrate, 6_000_000);
+        assert_eq!(encoding.max_framerate, 10.0);
+    }
+
+    #[test]
+    fn codec_comes_from_the_environment_and_defaults_to_vp9() {
+        assert_eq!(codec_from(None), VideoCodec::VP9);
+        assert_eq!(codec_from(Some("  ")), VideoCodec::VP9);
         assert_eq!(codec_from(Some(" VP9 ")), VideoCodec::VP9);
         assert_eq!(codec_from(Some("AV1")), VideoCodec::AV1);
         assert_eq!(codec_from(Some("av1")), VideoCodec::AV1);
-        assert_eq!(codec_from(Some("h265")), VideoCodec::VP8);
+        assert_eq!(codec_from(Some("h265")), VideoCodec::VP9);
+        assert_eq!(codec_from(Some("vp8")), VideoCodec::VP8);
     }
 }
