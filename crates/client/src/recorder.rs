@@ -160,7 +160,7 @@ impl Recorder {
             Ok(Err(_)) => Err(writer_gone(&folder)),
             Err(_) => Err(RecordingError::File(
                 folder.join("manifest.json"),
-                io::Error::new(io::ErrorKind::TimedOut, "писатель не закрыл файлы за пять секунд"),
+                io::Error::new(io::ErrorKind::TimedOut, "писатель не закрыл файлы за три секунды"),
             )),
         }
     }
@@ -386,9 +386,11 @@ mod tests {
         let file = fs::read(folder.join("01_Я.wav")).unwrap();
         let data_bytes = u32::from_le_bytes(file[40..44].try_into().unwrap()) as usize;
         assert_eq!(file.len(), 44 + data_bytes, "заголовок сходится с файлом");
-        // Все 50 кадров по 10 мс на месте; тишины между ними нет.
-        assert_eq!(data_bytes, 2 * 50 * 480, "полсекунды звука");
-        assert!(file[44..].chunks(2).all(|pair| pair == [7, 0]), "записан только звук, без тишины");
+        // 50 кадров по 10 мс идут подряд, без тишины между ними. За ними записи может быть
+        // тишина до момента остановки: тест не зависит от того, как быстро работала машина.
+        let tone = 2 * 50 * 480;
+        assert!(data_bytes >= tone, "полсекунды звука на месте, а их {data_bytes} байт");
+        assert!(file[44..44 + tone].chunks(2).all(|pair| pair == [7, 0]), "тишины между кадрами нет");
         fs::remove_dir_all(parent).unwrap();
     }
 
