@@ -539,6 +539,7 @@ async fn run(
                                 // Приём уже мог стартовать сверкой подписок: повторный запуск
                                 // перервал бы идущие кадры.
                                 if let (None, RemoteTrack::Video(track)) = (&viewer, track) {
+                                    log::info!("экран {} получен: приём стартует", participant.name());
                                     viewer = Some(Viewer::start(track, frame.clone(), repaint.clone()));
                                 }
                             } else if !publication.is_desired() {
@@ -556,6 +557,7 @@ async fn run(
                         } else if publication.source() == TrackSource::Screenshare
                             && watch.identity() == Some(identity.as_str())
                         {
+                            log::info!("экран {} снят с приёма", participant.name());
                             detach_viewing!();
                         }
                     }
@@ -1083,7 +1085,14 @@ fn sync_subscriptions(room: &Room, watch: &Watch) -> Option<RemoteVideoTrack> {
             let attached = publication.track().is_some();
             match subscription(wanted, desired, attached) {
                 Subscription::Keep => {}
-                Subscription::Subscribe | Subscription::Unsubscribe => publication.set_subscribed(wanted),
+                Subscription::Subscribe | Subscription::Unsubscribe => {
+                    log::debug!(
+                        "сверка: экран {} → {}",
+                        participant.identity(),
+                        if wanted { "запрашиваю подписку" } else { "отписываюсь" }
+                    );
+                    publication.set_subscribed(wanted);
+                }
                 Subscription::Watch => {
                     if let Some(RemoteTrack::Video(track)) = publication.track() {
                         watched_track = Some(track);
