@@ -463,6 +463,9 @@ async fn run(
                                 if let (None, RemoteTrack::Video(track)) = (&viewer, track) {
                                     viewer = Some(Viewer::start(track, frame.clone(), repaint.clone()));
                                 }
+                            } else if !publication.is_desired() {
+                                // Трек пришёл позже просьбы отписаться: подписка на него не действует.
+                                publication.set_subscribed(false);
                             }
                         }
                     }
@@ -885,10 +888,14 @@ fn note_screen(rows: &mut [ParticipantRow], identity: &str, publication: &Remote
 /// двух секунд, а потерянный запрос о выбранном экране повторяется, пока у него нет трека.
 ///
 /// Каждый вызов `set_subscribed` SDK отправляет своим сообщением, и два вызова подряд доходят
-/// до сервера в произвольном порядке. Поэтому здесь не отправляются запросы, которые не меняют
-/// состояние: на подписку — когда экран уже подписан, на отписку — когда клиент её уже просил.
+/// до сервера в произвольном порядке. Поэтому запросы отправляются только те, что меняют
+/// состояние клиента: отписка — когда клиент ещё просил подписку, подписка — когда не просил.
 ///
-/// Возвращает трек выбранного экрана, если он уже получен.
+/// Трек считается полученным, только если подписку клиент просил: трек может прийти позже
+/// просьбы отписаться и остаться подключённым без действующей подписки — по такому кадры
+/// не идут.
+///
+/// Возвращает трек выбранного экрана, если он получен.
 fn sync_subscriptions(room: &Room, watch: &Watch) -> Option<RemoteVideoTrack> {
     let mut watched_track = None;
     for participant in room.remote_participants().values() {
@@ -897,13 +904,14 @@ fn sync_subscriptions(room: &Room, watch: &Watch) -> Option<RemoteVideoTrack> {
             if publication.source() != TrackSource::Screenshare {
                 continue;
             }
-            if !wanted {
-                if publication.is_desired() {
-                    publication.set_subscribed(false);
-                }
-            } else if let Some(RemoteTrack::Video(track)) = publication.track() {
+            let desired = publication.is_desired();
+            if wanted != desired {
+                // Клиент просил не то, что выбрано: подписка ставится или снимается.
+                publication.set_subscribed(wanted);
+            } else if let Some(RemoteTrack::Video(track)) = publication.track().filter(|_| wanted) {
                 watched_track = Some(track);
-            } else {
+            } else if wanted {
+                // Подписка запрошена, а трека ещё нет: запрос повторяется.
                 publication.set_subscribed(true);
             }
         }
