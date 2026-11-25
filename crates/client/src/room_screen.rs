@@ -179,7 +179,7 @@ pub fn show(
             });
             ui.separator();
         }
-        // Смотрим чей-то экран: он занимает основную область, вписанный по размеру.
+        // Смотрим чей-то экран: рисуется по пиксельной сетке — натуральный размер, если помещается, иначе вписанный.
         let watched = state
             .watching
             .and_then(|identity| state.participants.iter().find(|row| row.identity == identity));
@@ -556,6 +556,7 @@ mod tests {
     }
 
     /// Текстура с загруженным белым кадром 64×36.
+    /// Текстура намеренно не совпадает с source: тест различает расчёт прямоугольника от исходного размера кадра, а не от размера текстуры.
     fn loaded_screen(ctx: &egui::Context) -> ScreenTexture {
         let frames = LatestFrame::default();
         frames.replace(frames.generation(), (36, 36), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
@@ -652,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn watched_screen_fills_the_main_area() {
+    fn watched_screen_is_shown_at_natural_size_centred() {
         let ctx = egui::Context::default();
         let mut anna = row("a", "Анна");
         anna.screen_on = true;
