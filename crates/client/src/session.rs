@@ -758,10 +758,12 @@ async fn run(
                 };
                 log::warn!("тракт микрофона: {error}");
                 // Тракт уже остановлен: публикация без источника кадров — тишина в эфире.
+                // Тракт чистим безусловно: во время переподключения публикация могла быть
+                // снята SDK раньше смерти тракта.
                 if let Some(sid) = published.take() {
                     let _ = room.local_participant().unpublish_track(&sid).await;
-                    tract = None;
                 }
+                tract = None;
                 let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
                 send_participants!();
             }
