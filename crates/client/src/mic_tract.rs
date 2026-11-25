@@ -58,9 +58,10 @@ impl MicTract {
         );
         let (control, control_rx) = tokio::sync::mpsc::unbounded_channel();
         let (frames_tx, frames_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ended_tx, ended_rx) = tokio::sync::mpsc::unbounded_channel();
         // Синхронное ожидание старта WASAPI занимает миллисекунды; блокировать рабочий
         // поток tokio на дольше нечему.
-        let capture = Capture::start(device, frames_tx.clone())?;
+        let capture = Capture::start(device, frames_tx.clone(), ended_tx.clone())?;
         let taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>> = Arc::default();
         rt_spawn(
             source.clone(),
@@ -68,6 +69,8 @@ impl MicTract {
             frames_tx,
             frames_rx,
             control_rx,
+            ended_tx,
+            ended_rx,
             taps.clone(),
             noise_suppression,
             failures,
@@ -107,11 +110,15 @@ fn rt_spawn(
     frames_tx: UnboundedSender<Vec<i16>>,
     frames_rx: UnboundedReceiver<Vec<i16>>,
     control_rx: UnboundedReceiver<Control>,
+    ended_tx: UnboundedSender<String>,
+    ended_rx: UnboundedReceiver<String>,
     taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
     noise_suppression: bool,
     failures: UnboundedSender<String>,
 ) {
-    tokio::spawn(run_tract(source, capture, frames_tx, frames_rx, control_rx, taps, noise_suppression, failures));
+    tokio::spawn(run_tract(
+        source, capture, frames_tx, frames_rx, control_rx, ended_tx, ended_rx, taps, noise_suppression, failures,
+    ));
 }
 
 /// Цикл конвейера: кадры захвата обрабатываются и уходят в источник и подписчикам,
@@ -122,6 +129,8 @@ async fn run_tract(
     frames_tx: UnboundedSender<Vec<i16>>,
     mut frames_rx: UnboundedReceiver<Vec<i16>>,
     mut control_rx: UnboundedReceiver<Control>,
+    ended_tx: UnboundedSender<String>,
+    mut ended_rx: UnboundedReceiver<String>,
     taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
     mut noise_suppression: bool,
     failures: UnboundedSender<String>,
@@ -133,11 +142,15 @@ async fn run_tract(
             command = control_rx.recv() => match command {
                 Some(Control::SetNoiseSuppression(on)) => noise_suppression = on,
                 Some(Control::SwitchDevice(device)) => {
-                    // Старый захват останавливается при Drop; очередь источника чистится,
-                    // чтобы хвост прежнего устройства не попал в эфир.
+                    // Старый захват останавливается при Drop (нить дожидается join).
                     drop(capture);
+                    // Кадры прежнего захвата, уже летящие в канале, и хвост assembler'а
+                    // выкидываем: в эфир они не нужны.
+                    while frames_rx.try_recv().is_ok() {}
+                    assembler = FrameAssembler::default();
+                    // Очередь источника чистится: хвост прежнего устройства не попадает в эфир.
                     source.clear_buffer();
-                    match Capture::start(device, frames_tx.clone()) {
+                    match Capture::start(device, frames_tx.clone(), ended_tx.clone()) {
                         Ok(new) => capture = new,
                         Err(error) => {
                             let _ = failures.send(error);
@@ -146,6 +159,10 @@ async fn run_tract(
                     }
                 }
                 None => return, // владелец бросил тракт: канал команд закрыт
+            },
+            ended = ended_rx.recv() => match ended {
+                Some(error) => { let _ = failures.send(error); return; }
+                None => return, // канал смерти закрылся — тракт останавливается
             },
             samples = frames_rx.recv() => match samples {
                 Some(samples) => {
@@ -166,8 +183,8 @@ async fn run_tract(
                     }
                 }
                 None => {
-                    // Захват умер сам (устройство исчезло): без публикации кадров тракт мёртв.
-                    let _ = failures.send("захват микрофона прекратился".to_string());
+                    // Канал кадров закрылся совсем (владелец бросил тракт): теоретическая
+                    // страховка, в обычной работе сюда не попадаем.
                     return;
                 }
             },

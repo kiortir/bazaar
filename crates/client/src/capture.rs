@@ -19,8 +19,12 @@ impl Capture {
     /// (он же идентификатор WASAPI), `None` — системный по умолчанию. Кадры — 48 кГц,
     /// моно, i16. Ошибка возникает до возврата: захват либо пошёл, либо сообщено, что
     /// не смог.
-    pub fn start(device: Option<String>, frames: UnboundedSender<Vec<i16>>) -> Result<Self, String> {
-        Imp::start(device, frames).map(|inner| Self { inner })
+    pub fn start(
+        device: Option<String>,
+        frames: UnboundedSender<Vec<i16>>,
+        ended: UnboundedSender<String>,
+    ) -> Result<Self, String> {
+        Imp::start(device, frames, ended).map(|inner| Self { inner })
     }
 }
 
@@ -389,14 +393,18 @@ mod imp {
     }
 
     impl Imp {
-        pub(super) fn start(device: Option<String>, frames: UnboundedSender<Vec<i16>>) -> Result<Self, String> {
+        pub(super) fn start(
+            device: Option<String>,
+            frames: UnboundedSender<Vec<i16>>,
+            ended: UnboundedSender<String>,
+        ) -> Result<Self, String> {
             let (ready, result) = std::sync::mpsc::channel();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_for_thread = stop.clone();
             let thread = thread::Builder::new()
                 .name("self-audio".to_string())
                 .spawn(move || {
-                    capture_loop(device.as_deref(), &frames, &stop_for_thread, &ready);
+                    capture_loop(device.as_deref(), &frames, &ended, &stop_for_thread, &ready);
                 })
                 .map_err(|error| format!("нить захвата: {error}"))?;
             match result.recv() {
@@ -434,7 +442,13 @@ mod imp {
 
     /// Нить захвата: COM, устройство, клиент WASAPI; результат старта уходит в `ready`,
     /// дальше нить читает кадры до флага остановки.
-    fn capture_loop(device: Option<&str>, frames: &UnboundedSender<Vec<i16>>, stop: &AtomicBool, ready: &std::sync::mpsc::Sender<Outcome>) {
+    fn capture_loop(
+        device: Option<&str>,
+        frames: &UnboundedSender<Vec<i16>>,
+        ended: &UnboundedSender<String>,
+        stop: &AtomicBool,
+        ready: &std::sync::mpsc::Sender<Outcome>,
+    ) {
         unsafe {
             let com = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED as u32);
             log::debug!("самозахват: CoInitializeEx -> 0x{:08X}", com as u32);
@@ -443,7 +457,7 @@ mod imp {
                 return;
             }
 
-            let outcome = capture_setup(device, frames, stop, ready);
+            let outcome = capture_setup(device, frames, ended, stop, ready);
 
             if com == 0 {
                 windows_sys::Win32::System::Com::CoUninitialize();
@@ -459,6 +473,7 @@ mod imp {
     unsafe fn capture_setup(
         device: Option<&str>,
         frames: &UnboundedSender<Vec<i16>>,
+        ended: &UnboundedSender<String>,
         stop: &AtomicBool,
         ready: &std::sync::mpsc::Sender<Outcome>,
     ) -> Result<(), String> {
@@ -576,6 +591,10 @@ mod imp {
         // Захват пошёл: стартер отпускаем, дальше нить читает кадры до флага остановки.
         let _ = ready.send(Outcome::Started);
         let reading = read_packets(capture, event, frames, stop, mix);
+        if let Err(error) = &reading {
+            // Захват умер сам (не по флагу остановки): причина уходит в канал смерти тракта.
+            let _ = ended.send(error.clone());
+        }
 
         let _ = ((*client).vtable.read().stop)(client);
         let _ = ((*capture).vtable.read().release)(capture);
@@ -700,7 +719,11 @@ mod imp {
     pub(super) struct Imp;
 
     impl Imp {
-        pub(super) fn start(_device: Option<String>, _frames: UnboundedSender<Vec<i16>>) -> Result<Self, String> {
+        pub(super) fn start(
+            _device: Option<String>,
+            _frames: UnboundedSender<Vec<i16>>,
+            _ended: UnboundedSender<String>,
+        ) -> Result<Self, String> {
             Err("запись своего микрофона работает только на Windows".to_string())
         }
     }

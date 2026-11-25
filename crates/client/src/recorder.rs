@@ -158,7 +158,10 @@ impl Recorder {
     pub fn attach_local(&mut self, device: Option<String>) -> Result<(), String> {
         self.detach_local();
         let (frames, mut incoming) = tokio::sync::mpsc::unbounded_channel();
-        let capture = crate::capture::Capture::start(device, frames)?;
+        // Временная адаптация — задача 5 переписывает подписку на тракт; канал смерти
+        // захвату нужен, но здесь приёмник бросается сразу.
+        let (ended, _ended_rx) = tokio::sync::mpsc::unbounded_channel();
+        let capture = crate::capture::Capture::start(device, frames, ended)?;
         let identity = self.local_identity.clone();
         let tx = self.tx.clone();
         let forwarding = thread::Builder::new()

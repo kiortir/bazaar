@@ -19,7 +19,9 @@ fn main() {
     let device = args.next();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let capture = match Capture::start(device.clone(), tx) {
+    // Канал смерти захвату нужен, зонду не полезен: приёмник бросается сразу.
+    let (ended, _ended_rx) = tokio::sync::mpsc::unbounded_channel();
+    let capture = match Capture::start(device.clone(), tx, ended) {
         Ok(capture) => capture,
         Err(error) => {
             println!("захват не начался: {error}");
