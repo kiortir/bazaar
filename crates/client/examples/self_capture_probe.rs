@@ -4,7 +4,7 @@
 //!
 //! Запуск: `cargo run -p kiotalk-client --example self_capture_probe -- <секунды> [<guid устройства>]`
 
-use std::{sync::mpsc, time::{Duration, Instant}};
+use std::time::{Duration, Instant};
 
 // Модуль подключается из исходника бинаря: у крейта нет библиотечной цели.
 #[path = "../src/capture.rs"]
@@ -18,7 +18,7 @@ fn main() {
     let seconds: u64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(5);
     let device = args.next();
 
-    let (tx, rx) = mpsc::channel();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let capture = match Capture::start(device.clone(), tx) {
         Ok(capture) => capture,
         Err(error) => {
@@ -35,7 +35,8 @@ fn main() {
     let mut peak: i16 = 0;
     let mut next_report = Duration::from_secs(1);
     while started.elapsed() < Duration::from_secs(seconds) {
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        // tokio-канал не даёт таймаута чтения; опрашиваем без блокировки и подстраховываемся паузой.
+        match rx.try_recv() {
             Ok(chunk) => {
                 frames += 1;
                 samples += chunk.len() as u64;
@@ -45,7 +46,7 @@ fn main() {
                     }
                 }
             }
-            Err(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
         if started.elapsed() >= next_report {
             next_report += Duration::from_secs(1);

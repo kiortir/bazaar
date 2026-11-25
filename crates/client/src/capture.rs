@@ -4,7 +4,7 @@
 //! только параллельную запись своего микрофона (с 2026-11-24), шаг 9 сделал его источником
 //! всей передачи.
 
-use std::sync::mpsc::Sender;
+use tokio::sync::mpsc::UnboundedSender;
 
 /// Идущий захват. Остановка — при `Drop`.
 pub struct Capture {
@@ -19,7 +19,7 @@ impl Capture {
     /// (он же идентификатор WASAPI), `None` — системный по умолчанию. Кадры — 48 кГц,
     /// моно, i16. Ошибка возникает до возврата: захват либо пошёл, либо сообщено, что
     /// не смог.
-    pub fn start(device: Option<String>, frames: Sender<Vec<i16>>) -> Result<Self, String> {
+    pub fn start(device: Option<String>, frames: UnboundedSender<Vec<i16>>) -> Result<Self, String> {
         Imp::start(device, frames).map(|inner| Self { inner })
     }
 }
@@ -191,11 +191,12 @@ mod imp {
         ptr,
         sync::{
             atomic::{AtomicBool, Ordering},
-            mpsc::Sender,
             Arc,
         },
         thread,
     };
+
+    use tokio::sync::mpsc::UnboundedSender;
 
     use windows_sys::{
         core::{GUID, HRESULT, PCWSTR, PWSTR},
@@ -388,7 +389,7 @@ mod imp {
     }
 
     impl Imp {
-        pub(super) fn start(device: Option<String>, frames: Sender<Vec<i16>>) -> Result<Self, String> {
+        pub(super) fn start(device: Option<String>, frames: UnboundedSender<Vec<i16>>) -> Result<Self, String> {
             let (ready, result) = std::sync::mpsc::channel();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_for_thread = stop.clone();
@@ -433,7 +434,7 @@ mod imp {
 
     /// Нить захвата: COM, устройство, клиент WASAPI; результат старта уходит в `ready`,
     /// дальше нить читает кадры до флага остановки.
-    fn capture_loop(device: Option<&str>, frames: &Sender<Vec<i16>>, stop: &AtomicBool, ready: &std::sync::mpsc::Sender<Outcome>) {
+    fn capture_loop(device: Option<&str>, frames: &UnboundedSender<Vec<i16>>, stop: &AtomicBool, ready: &std::sync::mpsc::Sender<Outcome>) {
         unsafe {
             let com = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED as u32);
             log::debug!("самозахват: CoInitializeEx -> 0x{:08X}", com as u32);
@@ -457,7 +458,7 @@ mod imp {
     /// Подготовка тракта захвата; о неудаче сообщает `Err`, об успехе — запуск цикла кадров.
     unsafe fn capture_setup(
         device: Option<&str>,
-        frames: &Sender<Vec<i16>>,
+        frames: &UnboundedSender<Vec<i16>>,
         stop: &AtomicBool,
         ready: &std::sync::mpsc::Sender<Outcome>,
     ) -> Result<(), String> {
@@ -635,7 +636,7 @@ mod imp {
     fn read_packets(
         capture: *mut IAudioCaptureClient,
         event: HANDLE,
-        frames: &Sender<Vec<i16>>,
+        frames: &UnboundedSender<Vec<i16>>,
         stop: &AtomicBool,
         mix: MixFormat,
     ) -> Result<(), String> {
@@ -681,7 +682,7 @@ mod imp {
                     let mut output = Vec::new();
                     resampler.push(&samples, mix.rate, &mut output);
                     if !output.is_empty() && frames.send(output).is_err() {
-                        // Чтение записи кончилось: кадры больше не нужны.
+                        // Приёмник кадров закрылся: тракт завершается.
                         return Ok(());
                     }
                 }
@@ -692,14 +693,14 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use std::sync::mpsc::Sender;
+    use tokio::sync::mpsc::UnboundedSender;
 
     /// На системах без WASAPI захват своего микрофона недоступен: запись себя остаётся
     /// тишиной, как раньше. Передача через SDK от этого не меняется.
     pub(super) struct Imp;
 
     impl Imp {
-        pub(super) fn start(_device: Option<String>, _frames: Sender<Vec<i16>>) -> Result<Self, String> {
+        pub(super) fn start(_device: Option<String>, _frames: UnboundedSender<Vec<i16>>) -> Result<Self, String> {
             Err("запись своего микрофона работает только на Windows".to_string())
         }
     }

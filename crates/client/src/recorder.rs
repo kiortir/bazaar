@@ -157,14 +157,14 @@ impl Recorder {
     /// перезапускает захват: так звучит переключение устройства при идущей записи.
     pub fn attach_local(&mut self, device: Option<String>) -> Result<(), String> {
         self.detach_local();
-        let (frames, incoming) = mpsc::channel();
+        let (frames, mut incoming) = tokio::sync::mpsc::unbounded_channel();
         let capture = crate::capture::Capture::start(device, frames)?;
         let identity = self.local_identity.clone();
         let tx = self.tx.clone();
         let forwarding = thread::Builder::new()
             .name("recording-local".to_string())
             .spawn(move || {
-                for samples in incoming {
+                while let Some(samples) = incoming.blocking_recv() {
                     // Время кадра отмечается здесь: затор писателя не должен превращаться в тишину.
                     let audio = Message::Audio { identity: identity.clone(), at: Instant::now(), samples };
                     if tx.send(audio).is_err() {

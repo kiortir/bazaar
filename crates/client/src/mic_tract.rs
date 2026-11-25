@@ -8,6 +8,179 @@
 
 use nnnoiseless::DenoiseState;
 
+use std::sync::{Arc, Mutex};
+
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::{native::NativeAudioSource, AudioSourceOptions, RtcAudioSource};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::capture::Capture;
+
+/// Частота тракта, Гц — как у записи.
+const RATE: u32 = 48_000;
+/// Очередь источника SDK, мс: сглаживает неровности темпа захвата.
+const QUEUE_MS: u32 = 100;
+/// Кадр RNNoise, отсчётов (10 мс при 48 кГц).
+const FRAME: usize = 480;
+
+/// Команда владельца тракту.
+#[derive(Debug)]
+enum Control {
+    /// Включить или выключить RNNoise — со следующего кадра.
+    SetNoiseSuppression(bool),
+    /// Перезапустить захват на другом устройстве; `None` — системное по умолчанию.
+    SwitchDevice(Option<String>),
+}
+
+/// Свой тракт микрофона. Живёт, пока опубликован: владелец держит значение и роняет
+/// при выключении микрофона. Об ошибках (захват не открылся, устройство исчезло на ходу,
+/// источник закрылся) сообщает в `failures`, после чего тракт надо считать остановленным.
+pub struct MicTract {
+    control: UnboundedSender<Control>,
+    /// Приёмники обработанных кадров (запись). Мёртвые убираются при отправке.
+    taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
+    source: NativeAudioSource,
+}
+
+impl MicTract {
+    /// Стартует тракт: источник SDK без встроенной обработки, захват устройства, задача
+    /// конвейера. Захват открывается до возврата: не открылся — `Err`, публикация не начинается.
+    pub fn start(
+        device: Option<String>,
+        noise_suppression: bool,
+        failures: UnboundedSender<String>,
+    ) -> Result<Self, String> {
+        let source = NativeAudioSource::new(
+            AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false },
+            RATE,
+            1,
+            QUEUE_MS,
+        );
+        let (control, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (frames_tx, frames_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Синхронное ожидание старта WASAPI занимает миллисекунды; блокировать рабочий
+        // поток tokio на дольше нечему.
+        let capture = Capture::start(device, frames_tx.clone())?;
+        let taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>> = Arc::default();
+        rt_spawn(
+            source.clone(),
+            capture,
+            frames_tx,
+            frames_rx,
+            control_rx,
+            taps.clone(),
+            noise_suppression,
+            failures,
+        );
+        Ok(Self { control, taps, source })
+    }
+
+    /// Источник для `LocalAudioTrack::create_audio_track`.
+    pub fn rtc_source(&self) -> RtcAudioSource {
+        RtcAudioSource::Native(self.source.clone())
+    }
+
+    /// Переключатель RNNoise: действует на очередной кадр, конвейер не перезапускает.
+    pub fn set_noise_suppression(&self, on: bool) {
+        let _ = self.control.send(Control::SetNoiseSuppression(on));
+    }
+
+    /// Переключение устройства при идущей публикации: захват перезапускается, источник
+    /// и трек не меняются. Не открылось — ошибка уйдёт в `failures`, тракт остановится.
+    pub fn switch_device(&self, device: Option<String>) {
+        let _ = self.control.send(Control::SwitchDevice(device));
+    }
+
+    /// Приёмник обработанных кадров для записи. Вызывается один раз на публикацию;
+    /// отвалить подписку можно, только бросив приёмник — тракт сам уберёт мёртвый канал.
+    pub fn add_tap(&self) -> std::sync::mpsc::Receiver<Vec<i16>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.taps.lock().expect("мьютокс тапов не отравлен").push(tx);
+        rx
+    }
+}
+
+/// Запускает задачу конвейера на текущем runtime (сессия всегда внутри tokio).
+fn rt_spawn(
+    source: NativeAudioSource,
+    capture: Capture,
+    frames_tx: UnboundedSender<Vec<i16>>,
+    frames_rx: UnboundedReceiver<Vec<i16>>,
+    control_rx: UnboundedReceiver<Control>,
+    taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
+    noise_suppression: bool,
+    failures: UnboundedSender<String>,
+) {
+    tokio::spawn(run_tract(source, capture, frames_tx, frames_rx, control_rx, taps, noise_suppression, failures));
+}
+
+/// Цикл конвейера: кадры захвата обрабатываются и уходят в источник и подписчикам,
+/// команды владельца применяются на ходу. Возврат — тракт остановлен, причина в `failures`.
+async fn run_tract(
+    source: NativeAudioSource,
+    mut capture: Capture,
+    frames_tx: UnboundedSender<Vec<i16>>,
+    mut frames_rx: UnboundedReceiver<Vec<i16>>,
+    mut control_rx: UnboundedReceiver<Control>,
+    taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
+    mut noise_suppression: bool,
+    failures: UnboundedSender<String>,
+) {
+    let mut denoise = DenoiseState::new();
+    let mut assembler = FrameAssembler::default();
+    loop {
+        tokio::select! {
+            command = control_rx.recv() => match command {
+                Some(Control::SetNoiseSuppression(on)) => noise_suppression = on,
+                Some(Control::SwitchDevice(device)) => {
+                    // Старый захват останавливается при Drop; очередь источника чистится,
+                    // чтобы хвост прежнего устройства не попал в эфир.
+                    drop(capture);
+                    source.clear_buffer();
+                    match Capture::start(device, frames_tx.clone()) {
+                        Ok(new) => capture = new,
+                        Err(error) => {
+                            let _ = failures.send(error);
+                            return;
+                        }
+                    }
+                }
+                None => return, // владелец бросил тракт: канал команд закрыт
+            },
+            samples = frames_rx.recv() => match samples {
+                Some(samples) => {
+                    assembler.push(&samples);
+                    while let Some(frame) = assembler.next_frame() {
+                        let processed = process_frame(&frame, noise_suppression, &mut denoise);
+                        let audio = AudioFrame {
+                            data: processed.clone().into(),
+                            sample_rate: RATE,
+                            num_channels: 1,
+                            samples_per_channel: FRAME as u32,
+                        };
+                        if source.capture_frame(&audio).await.is_err() {
+                            let _ = failures.send("источник микрофона закрылся".to_string());
+                            return;
+                        }
+                        publish_to_taps(&taps, processed);
+                    }
+                }
+                None => {
+                    // Захват умер сам (устройство исчезло): без публикации кадров тракт мёртв.
+                    let _ = failures.send("захват микрофона прекратился".to_string());
+                    return;
+                }
+            },
+        }
+    }
+}
+
+/// Отдаёт обработанные кадры подписчикам записи; отваленные каналы убирает.
+fn publish_to_taps(taps: &Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>, samples: Vec<i16>) {
+    let mut taps = taps.lock().expect("мьютокс тапов не отравлен");
+    taps.retain(|tap| tap.send(samples.clone()).is_ok());
+}
+
 /// Отсчёт i16 в масштабе 16-бит PCM: фильтр ждёт ±32768, а не нормализованный float.
 pub(crate) fn pcm_f32(sample: i16) -> f32 {
     f32::from(sample)
