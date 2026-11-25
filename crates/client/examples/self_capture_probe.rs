@@ -1,4 +1,4 @@
-//! Зонд самозахвата: проверяет `self_capture::SelfCapture` на живом устройстве —
+//! Зонд самозахвата: проверяет `capture::Capture` на живом устройстве —
 //! приходят ли кадры своего микрофона в 48 кГц моно. Временный инструмент разбора,
 //! после разбора удалить.
 //!
@@ -7,10 +7,10 @@
 use std::{sync::mpsc, time::{Duration, Instant}};
 
 // Модуль подключается из исходника бинаря: у крейта нет библиотечной цели.
-#[path = "../src/self_capture.rs"]
-mod self_capture;
+#[path = "../src/capture.rs"]
+mod capture;
 
-use self_capture::SelfCapture;
+use capture::Capture;
 
 fn main() {
     env_logger::init();
@@ -19,7 +19,7 @@ fn main() {
     let device = args.next();
 
     let (tx, rx) = mpsc::channel();
-    let capture = match SelfCapture::start(device.clone(), tx) {
+    let capture = match Capture::start(device.clone(), tx) {
         Ok(capture) => capture,
         Err(error) => {
             println!("захват не начался: {error}");

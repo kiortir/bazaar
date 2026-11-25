@@ -1,12 +1,12 @@
 mod api;
 mod app;
+mod capture;
 mod audio_stats;
 mod recording_indicator;
 mod recorder;
 mod room_screen;
 mod screen_capture;
 mod screen_view;
-mod self_capture;
 mod session;
 mod start_screen;
 

@@ -63,7 +63,7 @@ pub struct Recorder {
 struct LocalReading {
     identity: String,
     /// Остановка захвата — при `Drop`.
-    _capture: crate::self_capture::SelfCapture,
+    _capture: crate::capture::Capture,
     forwarding: Option<thread::JoinHandle<()>>,
 }
 
@@ -158,7 +158,7 @@ impl Recorder {
     pub fn attach_local(&mut self, device: Option<String>) -> Result<(), String> {
         self.detach_local();
         let (frames, incoming) = mpsc::channel();
-        let capture = crate::self_capture::SelfCapture::start(device, frames)?;
+        let capture = crate::capture::Capture::start(device, frames)?;
         let identity = self.local_identity.clone();
         let tx = self.tx.clone();
         let forwarding = thread::Builder::new()
