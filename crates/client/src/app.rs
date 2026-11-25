@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::api::{ApiError, CreatedRoom};
 use crate::room_screen::{self, ExitAction, RoomAction, RoomState, ScreenTexture, SourcePicker};
-use crate::screen_view::LatestFrame;
+use crate::screen_view::{LatestFrame, ScreenTarget};
 use crate::session::{
     self, Device, ParticipantRow, RecordingState, SessionCommand, SessionSink, Sharing, UiEvent,
 };
@@ -80,6 +80,8 @@ pub struct App {
     ctx: egui::Context,
     /// Последний кадр показываемого экрана; им сессия текущей встречи делится с окном.
     frames: Arc<LatestFrame>,
+    /// Цель уменьшения кадров показа; её окно пишет, задача приёма читает.
+    screen_target: Arc<ScreenTarget>,
     tx: mpsc::UnboundedSender<UiEvent>,
     rx: mpsc::UnboundedReceiver<UiEvent>,
     create_tx: mpsc::UnboundedSender<CreateResult>,
@@ -128,6 +130,7 @@ impl App {
             rt,
             ctx,
             frames: Arc::default(),
+            screen_target: Arc::default(),
             tx,
             rx,
             create_tx,
@@ -314,7 +317,10 @@ impl App {
         // Своя очередь кадров на каждую встречу: кадры прежней не попадают в новую.
         let frames = Arc::new(LatestFrame::default());
         self.frames = frames.clone();
-        let sink = SessionSink { events: self.tx.clone(), repaint: self.ctx.clone(), frame: frames };
+        let screen_target = Arc::new(ScreenTarget::default());
+        self.screen_target = screen_target.clone();
+        let sink =
+            SessionSink { events: self.tx.clone(), repaint: self.ctx.clone(), frame: frames, screen: screen_target };
         // Микрофон входит в сохранённом состоянии: выключенный не публикуется вовсе,
         // вместо публикации с немедленным снятием.
         session::spawn_by_link(link, name, self.settings.microphone_on, sink, receiver, self.rt.handle());
@@ -423,7 +429,7 @@ impl App {
     /// Загружает в текстуру новейший кадр показываемого экрана, если он пришёл.
     fn refresh_screen(&mut self, ctx: &egui::Context) {
         if let Screen::InRoom(view) = &mut self.screen {
-            view.screen.refresh(ctx, &self.frames);
+            view.screen.refresh(ctx, &self.frames, &self.screen_target);
         }
     }
 
@@ -557,6 +563,7 @@ impl eframe::App for App {
                     },
                     &mut view.picker,
                     &view.screen,
+                    &self.screen_target,
                 );
             }
         }
@@ -660,7 +667,7 @@ mod tests {
             panic!("встреча открыта");
         };
         view.watching = Some("a".to_string());
-        app.frames.replace(app.frames.generation(), egui::ColorImage::filled([8, 8], egui::Color32::WHITE));
+        app.frames.replace(app.frames.generation(), (8, 8), egui::ColorImage::filled([8, 8], egui::Color32::WHITE));
         let ctx = app.ctx.clone();
         app.refresh_screen(&ctx);
         let Screen::InRoom(view) = &app.screen else {
@@ -695,6 +702,7 @@ mod tests {
             rt: tokio::runtime::Builder::new_current_thread().build().unwrap(),
             ctx: egui::Context::default(),
             frames: Arc::default(),
+            screen_target: Arc::default(),
             tx,
             rx,
             create_tx,

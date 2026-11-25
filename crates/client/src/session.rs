@@ -22,7 +22,7 @@ use crate::{
     recording_indicator::{self, Recorders, Signal},
     recorder::Recorder,
     screen_capture::{self, CaptureTarget, NOT_CONNECTED, ScreenShare},
-    screen_view::{LatestFrame, Viewer, Watch},
+    screen_view::{LatestFrame, ScreenTarget, Viewer, Watch},
 };
 
 /// Так часто обновляется список устройств: так подхватываются наушники, подключённые во встрече.
@@ -68,6 +68,8 @@ pub struct SessionSink {
     pub repaint: egui::Context,
     /// Последний кадр показываемого экрана; окно забирает его при отрисовке.
     pub frame: Arc<LatestFrame>,
+    /// Цель уменьшения кадров показа; окно пишет её, задача приёма читает.
+    pub screen: Arc<ScreenTarget>,
 }
 
 /// Команда сессии. Окно отправляет её после `UiEvent::Connected`.
@@ -176,7 +178,7 @@ pub fn spawn_by_link(
     rt: &tokio::runtime::Handle,
 ) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
-        let SessionSink { events, repaint, frame } = sink;
+        let SessionSink { events, repaint, frame, screen } = sink;
         let tx = events.clone();
         let failed = |text: String, retryable: bool| {
             let _ = tx.send(UiEvent::Failed { text, retryable });
@@ -203,7 +205,7 @@ pub fn spawn_by_link(
         };
 
         let params = JoinParams { url: fetched.url, token: fetched.token, key: key.to_vec() };
-        let sink = SessionSink { events, repaint, frame };
+        let sink = SessionSink { events, repaint, frame, screen };
         if let Err(error) = run(params, microphone_on, sink, commands).await {
             let (text, retryable) = join_failure(&format!("{error:#}"));
             failed(text, retryable);
@@ -218,7 +220,7 @@ async fn run(
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
 ) -> anyhow::Result<()> {
-    let SessionSink { events: tx, repaint, frame } = sink;
+    let SessionSink { events: tx, repaint, frame, screen } = sink;
     let key_provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), params.key);
     let mut options = RoomOptions::default();
     // Режим одного peer connection (дефолт SDK 0.12) портит переговоры: SDK подмешивает
@@ -332,7 +334,7 @@ async fn run(
         () => {
             if let Some(track) = sync_subscriptions(&room, &watch, &mut last_sub_signal) {
                 if viewer.is_none() {
-                    viewer = Some(Viewer::start(track, frame.clone(), repaint.clone()));
+                    viewer = Some(Viewer::start(track, frame.clone(), screen.clone(), repaint.clone()));
                 }
             }
         };
@@ -341,6 +343,7 @@ async fn run(
         () => {
             drop(viewer.take());
             frame.clear();
+            screen.set(None);
             let _ = tx.send(UiEvent::Watching(watch.identity().map(str::to_string)));
         };
     }
@@ -356,6 +359,7 @@ async fn run(
         () => {
             drop(viewer.take());
             frame.clear();
+            screen.set(None);
             sync_screens!();
             let _ = tx.send(UiEvent::Watching(watch.identity().map(str::to_string)));
         };
@@ -549,7 +553,7 @@ async fn run(
                                 // перервал бы идущие кадры.
                                 if let (None, RemoteTrack::Video(track)) = (&viewer, track) {
                                     log::info!("экран {} получен: приём стартует", participant.name());
-                                    viewer = Some(Viewer::start(track, frame.clone(), repaint.clone()));
+                                    viewer = Some(Viewer::start(track, frame.clone(), screen.clone(), repaint.clone()));
                                 }
                             } else if !publication.is_desired() {
                                 // Трек пришёл позже просьбы отписаться: подписка на него не действует.
@@ -876,6 +880,7 @@ async fn run(
     }
     drop(viewer.take());
     frame.clear();
+    screen.set(None);
     announcer.finish(ANNOUNCE_FLUSH).await;
     let _ = room.close().await;
     drop(audio);

@@ -14,22 +14,46 @@ use futures_util::StreamExt;
 use livekit::{
     prelude::*,
     webrtc::{
-        video_frame::{BoxVideoFrame, VideoFormatType},
+        video_frame::{BoxVideoFrame, VideoFormatType, native::VideoFrameBufferExt},
         video_stream::native::NativeVideoStream,
     },
 };
 use tokio::task::JoinHandle;
 
 use crate::session::ParticipantRow;
+use kiotalk_core::screen;
 
 /// Меньше этой стороны кадры — служебные: SDK шлёт чёрную мелочь, когда трек останавливается.
 const MIN_FRAME_EDGE: usize = 32;
 
-/// Кадр показываемого экрана в памяти; `serial` растёт с каждым новым кадром.
+/// Кадр показываемого экрана в памяти; `serial` растёт с каждым новым кадром. `source` —
+/// исходный размер кадра: изображение может быть уменьшенной копией, подпись и цель
+/// уменьшения считаются по исходному размеру.
 #[derive(Clone, Debug)]
 pub struct ScreenFrame {
     pub serial: u64,
+    pub source: (u32, u32),
     pub image: Arc<ColorImage>,
+}
+
+/// Цель уменьшения кадров показа: размер прямоугольника отрисовки в пикселях устройства.
+/// Окно пишет её на каждом кадре отрисовки (`ScreenTexture::show`), задача приёма читает
+/// на каждом кадре приёма. `None` — цели нет: кадр идёт как есть.
+#[derive(Debug, Default)]
+pub struct ScreenTarget(Mutex<Option<(u32, u32)>>);
+
+impl ScreenTarget {
+    pub fn set(&self, size: Option<(u32, u32)>) {
+        *self.lock() = size;
+    }
+
+    pub fn get(&self) -> Option<(u32, u32)> {
+        *self.lock()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<(u32, u32)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Последний кадр показываемого экрана. Задача приёма кладёт сюда кадры, окно забирает
@@ -60,7 +84,7 @@ impl LatestFrame {
     }
 
     /// Кладёт новейший кадр приёма поколения `generation`; чужое поколение молча отбрасывается.
-    pub fn replace(&self, generation: u64, image: ColorImage) {
+    pub fn replace(&self, generation: u64, source: (u32, u32), image: ColorImage) {
         static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
 
         let mut state = self.lock();
@@ -68,7 +92,7 @@ impl LatestFrame {
             return;
         }
         let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
-        state.frame = Some(ScreenFrame { serial, image: Arc::new(image) });
+        state.frame = Some(ScreenFrame { serial, source, image: Arc::new(image) });
         state.last_at = Some(Instant::now());
     }
 
@@ -105,17 +129,19 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn start(track: RemoteVideoTrack, frames: Arc<LatestFrame>, repaint: egui::Context) -> Self {
+    pub fn start(track: RemoteVideoTrack, frames: Arc<LatestFrame>, target: Arc<ScreenTarget>, repaint: egui::Context) -> Self {
         // Поколение фиксируется при старте: очистка очереди после него отменяет плоды этой задачи.
         let generation = frames.generation();
+        // Цель прежнего показа не должна уменьшать первый кадр нового.
+        target.set(None);
         let task = tokio::spawn(async move {
             // Очередь SDK держит один кадр: отставшая задача получит новейший, а не очередь.
             let mut stream = NativeVideoStream::new(track.rtc_track());
             while let Some(frame) = stream.next().await {
-                let image = catch_unwind(AssertUnwindSafe(|| to_image(&frame)));
+                let image = catch_unwind(AssertUnwindSafe(|| to_image(&frame, target.get())));
                 match image {
-                    Ok(Some(image)) => {
-                        frames.replace(generation, image);
+                    Ok(Some((source, image))) => {
+                        frames.replace(generation, source, image);
                         repaint.request_repaint();
                     }
                     Ok(None) => {}
@@ -135,18 +161,29 @@ impl Drop for Viewer {
     }
 }
 
-/// Переводит кадр SDK в изображение окна: RGBA, построчно, без запаса в строках.
-/// Служебные кадры меньше `MIN_FRAME_EDGE` пропускаются.
-fn to_image(frame: &BoxVideoFrame) -> Option<ColorImage> {
+/// Переводит кадр SDK в изображение окна: RGBA, построчно, без запаса в строках. Служебные
+/// кадры меньше `MIN_FRAME_EDGE` пропускаются — по исходному размеру, до уменьшения. Кадр
+/// больше цели уменьшается средствами SDK (`screen::scaled_size`, libyuv в пребилде,
+/// усреднением — проверено пробой шага 8); возврат — исходный размер отдельно от изображения.
+fn to_image(frame: &BoxVideoFrame, target: Option<(u32, u32)>) -> Option<((u32, u32), ColorImage)> {
     let buffer = frame.buffer.as_ref();
     let (width, height) = (buffer.width() as usize, buffer.height() as usize);
     if width < MIN_FRAME_EDGE || height < MIN_FRAME_EDGE {
         return None;
     }
+    let source = (width as u32, height as u32);
+    let scaled = screen::scaled_size(source, target);
+    let (width, height) = (scaled.0 as usize, scaled.1 as usize);
     // У libwebrtc формат `ABGR` — это байты R, G, B, A в памяти: ровно их ждёт `ColorImage`.
     let mut rgba = vec![0; width * height * 4];
-    buffer.to_argb(VideoFormatType::ABGR, &mut rgba, (width * 4) as u32, width as i32, height as i32);
-    Some(ColorImage::from_rgba_unmultiplied([width, height], &rgba))
+    if scaled == source {
+        buffer.to_argb(VideoFormatType::ABGR, &mut rgba, (width * 4) as u32, width as i32, height as i32);
+    } else {
+        let mut i420 = buffer.to_i420();
+        let reduced = i420.scale(scaled.0 as i32, scaled.1 as i32);
+        reduced.to_argb(VideoFormatType::ABGR, &mut rgba, (width * 4) as u32, width as i32, height as i32);
+    }
+    Some((source, ColorImage::from_rgba_unmultiplied([width, height], &rgba)))
 }
 
 /// Выбор в «Смотрю»: чей экран смотрит участник. `None` — «Ничего».
@@ -238,8 +275,90 @@ mod tests {
     }
 
     #[test]
+    fn sdk_scale_averages_instead_of_picking() {
+        // Проба «что не сверено» спеки V2: усреднение обязательно, выбор ближайшего пикселя
+        // рвёт тонкий текст. Полосы 255/0 при уменьшении 2:1 обязаны стать серым.
+        let mut buffer = I420Buffer::new(4, 4);
+        {
+            let (y, u, v) = buffer.data_mut();
+            assert_eq!(y.len(), 16, "без запаса в строках");
+            for row in 0..4usize {
+                for col in 0..4usize {
+                    y[row * 4 + col] = if col % 2 == 0 { 255 } else { 0 };
+                }
+            }
+            u.fill(128);
+            v.fill(128);
+        }
+        let scaled = buffer.scale(2, 2);
+        let mut rgba = vec![0u8; 2 * 2 * 4];
+        scaled.to_argb(VideoFormatType::ABGR, &mut rgba, 8, 2, 2);
+        for px in rgba.chunks_exact(4) {
+            let (r, g, b) = (px[0], px[1], px[2]);
+            assert!(
+                (100..155).contains(&r) && (100..155).contains(&g) && (100..155).contains(&b),
+                "полосы должны усредниться в серый, получили {r} {g} {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn larger_than_target_frame_is_reduced_and_keeps_its_source_size() {
+        let image = to_image(&frame(64, 32), Some((32, 16))).expect("кадр переведён");
+        assert_eq!(image.0, (64, 32), "исходный размер несётся отдельно от изображения");
+        assert_eq!(image.1.size, [32, 16], "изображение уменьшено до цели");
+        assert_eq!(
+            to_image(&frame(64, 32), Some((64, 32))).expect("равен цели").1.size,
+            [64, 32],
+            "равен цели — как есть"
+        );
+        assert_eq!(
+            to_image(&frame(64, 32), Some((128, 64))).expect("меньше цели").1.size,
+            [64, 32],
+            "увеличение запрещено"
+        );
+        assert_eq!(to_image(&frame(64, 32), None).expect("цели нет").1.size, [64, 32], "цели нет — как есть");
+    }
+
+    #[test]
+    fn service_frames_are_skipped_before_the_downscale() {
+        // Порог — по исходному размеру, до уменьшения: цель не протаскивает мелочь.
+        assert!(to_image(&frame(8, 8), Some((2, 2))).is_none());
+    }
+
+    #[test]
+    fn downscale_plus_conversion_is_no_slower_than_conversion_alone() {
+        // Замер спеки V2: синтетический кадр 2560×1440, «перевод в RGBA» против
+        // «уменьшение до 1000×562 + перевод». libyuv живёт в пребилде и в debug быстр.
+        let big = plain_frame(2560, 1440, 126, 128, 128);
+        let shortest = |target: Option<(u32, u32)>| {
+            (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    to_image(&big, target).expect("кадр переведён");
+                    started.elapsed()
+                })
+                .min()
+                .expect("есть замер")
+        };
+        let before = shortest(None);
+        let after = shortest(Some((1000, 562)));
+        assert!(after <= before, "после ({after:?}) не дольше, чем до ({before:?})");
+    }
+
+    #[test]
+    fn screen_target_carries_the_last_size() {
+        let target = ScreenTarget::default();
+        assert_eq!(target.get(), None, "цели ещё нет");
+        target.set(Some((1200, 675)));
+        assert_eq!(target.get(), Some((1200, 675)));
+        target.set(None);
+        assert_eq!(target.get(), None);
+    }
+
+    #[test]
     fn frame_becomes_an_opaque_image_of_the_same_size() {
-        let image = to_image(&frame(64, 32)).expect("кадр переведён");
+        let (_, image) = to_image(&frame(64, 32), None).expect("кадр переведён");
         assert_eq!(image.size, [64, 32]);
         // Чёрный кадр остаётся чёрным и непрозрачным: байты кадра идут как R, G, B, A.
         assert_eq!(image.pixels.len(), 64 * 32);
@@ -249,14 +368,14 @@ mod tests {
     #[test]
     fn tiny_service_frames_are_skipped() {
         // SDK шлёт такие, когда трек останавливается: показывать их не нужно.
-        assert!(to_image(&frame(8, 8)).is_none());
-        assert!(to_image(&frame(1920, 1)).is_none());
-        assert!(to_image(&frame(32, 32)).is_some(), "первый нормальный размер");
+        assert!(to_image(&frame(8, 8), None).is_none());
+        assert!(to_image(&frame(1920, 1), None).is_none());
+        assert!(to_image(&frame(32, 32), None).is_some(), "первый нормальный размер");
     }
 
     #[test]
     fn grey_frame_stays_grey() {
-        let image = to_image(&plain_frame(64, 32, 126, 128, 128)).expect("кадр переведён");
+        let (_, image) = to_image(&plain_frame(64, 32, 126, 128, 128), None).expect("кадр переведён");
         for pixel in &image.pixels {
             let [r, g, b, a] = pixel.to_array();
             assert_eq!([r, g, b, a], [128, 128, 128, 255], "серый остаётся серым и непрозрачным");
@@ -267,7 +386,7 @@ mod tests {
     fn red_frame_stays_red() {
         // Красный в I420: яркость 82, синяя составляющая 90, красная 240. Так проверяется
         // порядок каналов: серый и чёрный его не различают.
-        let image = to_image(&plain_frame(64, 32, 82, 90, 240)).expect("кадр переведён");
+        let (_, image) = to_image(&plain_frame(64, 32, 82, 90, 240), None).expect("кадр переведён");
         for pixel in &image.pixels {
             let [r, g, b, a] = pixel.to_array();
             assert!(r > 200 && g < 60 && b < 60 && a == 255, "красный остаётся красным: [{r}, {g}, {b}, {a}]");
@@ -279,8 +398,8 @@ mod tests {
         let frames = LatestFrame::default();
         assert!(frames.newer(None).is_none(), "кадров ещё нет");
         let generation = frames.generation();
-        frames.replace(generation, ColorImage::filled([2, 1], egui::Color32::WHITE));
-        frames.replace(generation, ColorImage::filled([2, 1], egui::Color32::BLACK));
+        frames.replace(generation, (2, 2), ColorImage::filled([2, 1], egui::Color32::WHITE));
+        frames.replace(generation, (2, 2), ColorImage::filled([2, 1], egui::Color32::BLACK));
         let newest = frames.newer(None).expect("есть кадр");
         assert_eq!(*newest.image, ColorImage::filled([2, 1], egui::Color32::BLACK));
         assert!(frames.newer(Some(newest.serial)).is_none(), "этот кадр уже показан");
@@ -292,15 +411,15 @@ mod tests {
     fn late_frame_of_a_cancelled_reception_is_dropped() {
         let frames = LatestFrame::default();
         let cancelled = frames.generation();
-        frames.replace(cancelled, ColorImage::filled([2, 1], egui::Color32::WHITE));
+        frames.replace(cancelled, (2, 2), ColorImage::filled([2, 1], egui::Color32::WHITE));
         frames.clear();
         assert!(frames.is_empty());
         // Отменённая задача заканчивает перевод кадра уже после очистки.
-        frames.replace(cancelled, ColorImage::filled([2, 1], egui::Color32::BLACK));
+        frames.replace(cancelled, (2, 2), ColorImage::filled([2, 1], egui::Color32::BLACK));
         assert!(frames.is_empty(), "кадр отменённого приёма не попадает в очищенную очередь");
         let current = frames.generation();
         assert_ne!(current, cancelled);
-        frames.replace(current, ColorImage::filled([2, 1], egui::Color32::BLACK));
+        frames.replace(current, (2, 2), ColorImage::filled([2, 1], egui::Color32::BLACK));
         assert!(!frames.is_empty(), "новый приём кладёт кадры");
     }
 
@@ -308,7 +427,7 @@ mod tests {
     fn idle_counts_from_the_last_real_frame_and_survives_clear() {
         let frames = LatestFrame::default();
         assert_eq!(frames.idle(), None, "кадров ещё не было вовсе");
-        frames.replace(frames.generation(), ColorImage::from_rgba_unmultiplied([4, 4], &vec![128u8; 4 * 4 * 4]));
+        frames.replace(frames.generation(), (4, 4), ColorImage::from_rgba_unmultiplied([4, 4], &vec![128u8; 4 * 4 * 4]));
         let idle = frames.idle().expect("кадр был");
         assert!(idle < Duration::from_secs(1), "отметка свежего кадра: {idle:?}");
         // Очистка не сбрасывает отметку: сторож застоя должен видеть паузу приёма и

@@ -3,7 +3,7 @@
 use kiotalk_core::screen;
 
 use crate::screen_capture::{CaptureKind, CaptureTarget};
-use crate::screen_view::LatestFrame;
+use crate::screen_view::{LatestFrame, ScreenTarget};
 use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingState, Sharing};
 
 /// Просьба окна встречи к приложению.
@@ -80,6 +80,7 @@ pub fn show(
     state: RoomState<'_>,
     picker: &mut SourcePicker,
     screen: &ScreenTexture,
+    screen_target: &ScreenTarget,
 ) -> Vec<RoomAction> {
     let mut actions = Vec::new();
     let reconnecting = state.connection != CONNECTION_CONNECTED;
@@ -189,13 +190,13 @@ pub fn show(
                 // Выбор переживает конец показа: пока показывающий не показывает, в области стоит последний кадр.
                 let ended = (!row.screen_on).then_some(" (последний кадр)").unwrap_or_default();
                 ui.label(format!("Экран: {}, {height}p{codec}{ended}", row.name));
-                screen.show(ui, ui.available_rect_before_wrap());
+                screen.show(ui, ui.available_rect_before_wrap(), screen_target);
             }
             // Выбран, но первый кадр ещё не пришёл.
             Some(row) => placeholder(ui, format!("Ждём экран: {}", row.name)),
             // Показывающий вышел: последний кадр остаётся до смены выбора, имени уже нет.
             None if state.watching.is_some() && screen.size().is_some() => {
-                screen.show(ui, ui.available_rect_before_wrap());
+                screen.show(ui, ui.available_rect_before_wrap(), screen_target);
             }
             // Выбран, но показывающего нет в списке: зритель переподключается и ждёт его возвращения.
             None if state.watching.is_some() => placeholder(ui, "Ждём экран…".to_string()),
@@ -301,17 +302,19 @@ pub struct ScreenTexture {
     texture: Option<egui::TextureHandle>,
     /// Номер кадра, который загружен.
     loaded: Option<u64>,
-    /// Размер загруженного кадра, пикселей; `None` — кадра ещё нет.
-    size: Option<(usize, usize)>,
+    /// Исходный размер кадра, пикселей: изображение в текстуре может быть уменьшенной
+    /// копией, подпись и прямоугольник показа считаются по исходному. `None` — кадра ещё нет.
+    source: Option<(usize, usize)>,
 }
 
 impl ScreenTexture {
     /// Загружает новейший кадр, если он ещё не загружен.
-    pub fn refresh(&mut self, ctx: &egui::Context, frames: &LatestFrame) {
+    pub fn refresh(&mut self, ctx: &egui::Context, frames: &LatestFrame, target: &ScreenTarget) {
         // Очередь пуста — показанного экрана в окне быть не должно: прежний кадр не остаётся
         // в текстуре, пока выбор не вернулся.
         if frames.is_empty() {
             self.clear();
+            target.set(None);
             return;
         }
         let Some(frame) = frames.newer(self.loaded) else {
@@ -327,32 +330,35 @@ impl ScreenTexture {
             Some(texture) => texture.set(frame.image, options),
             None => self.texture = Some(ctx.load_texture("screen", frame.image, options)),
         }
-        self.size = self.texture.as_ref().map(|texture| {
-            let [width, height] = texture.size();
-            (width, height)
-        });
+        self.source = Some((frame.source.0 as usize, frame.source.1 as usize));
         self.loaded = Some(frame.serial);
     }
 
-    /// Размер кадра в текстуре, пикселей; `None` — кадра ещё нет.
+    /// Исходный размер кадра, пикселей; `None` — кадра ещё нет.
     pub fn size(&self) -> Option<(usize, usize)> {
-        self.size
+        self.source
     }
 
     /// Показанного экрана в окне больше нет.
     pub fn clear(&mut self) {
         self.texture = None;
         self.loaded = None;
-        self.size = None;
+        self.source = None;
     }
 
-    /// Рисует кадр по пиксельной сетке: помещающийся — в натуральном размере, по центру.
-    fn show(&self, ui: &egui::Ui, area: egui::Rect) {
+    /// Рисует кадр по пиксельной сетке: помещающийся — в натуральном размере, по центру;
+    /// прямоугольник показа уходит задаче приёма целью уменьшения.
+    fn show(&self, ui: &egui::Ui, area: egui::Rect, target: &ScreenTarget) {
         let Some(texture) = &self.texture else {
             return;
         };
+        let Some(source) = self.source else {
+            return;
+        };
+        let (rect, target_size) =
+            screen_rect(area, (source.0 as u32, source.1 as u32), ui.ctx().pixels_per_point());
+        target.set(Some(target_size));
         let size = texture.size_vec2();
-        let (rect, _) = screen_rect(area, (size.x as u32, size.y as u32), ui.ctx().pixels_per_point());
         egui::Image::from_texture(egui::load::SizedTexture::new(texture, size)).paint_at(ui, rect);
     }
 }
@@ -513,11 +519,12 @@ mod tests {
         };
         // Первым кадром верхняя панель узнаёт свою высоту и обрезает нижние ряды; смотрим второй.
         ctx.run_ui(input.clone(), |ui| {
-            show(ui, state, picker, screen);
+            show(ui, state, picker, screen, &ScreenTarget::default());
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
-        let mut output = ctx.run_ui(input, |ui| actions = show(ui, state, picker, screen));
+        let mut output =
+            ctx.run_ui(input, |ui| actions = show(ui, state, picker, screen, &ScreenTarget::default()));
         let shapes: Vec<egui::epaint::ClippedShape> = output.shapes.drain(..).collect();
         output.drop_without_applying_deltas();
         let texts = shapes
@@ -551,9 +558,9 @@ mod tests {
     /// Текстура с загруженным белым кадром 64×36.
     fn loaded_screen(ctx: &egui::Context) -> ScreenTexture {
         let frames = LatestFrame::default();
-        frames.replace(frames.generation(), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+        frames.replace(frames.generation(), (36, 36), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
         let mut screen = ScreenTexture::default();
-        screen.refresh(ctx, &frames);
+        screen.refresh(ctx, &frames, &ScreenTarget::default());
         screen
     }
 
@@ -657,11 +664,12 @@ mod tests {
         assert!(position(&texts, "Экран: Анна, 36p · VP9").is_some(), "подпись называет экран");
         assert!(position(&texts, "room1").is_none(), "заглушки с названием встречи нет");
         assert!(position(&texts, "Ждём экран").is_none());
-        // Кадр нарисован текстурой в натуральном размере (V1: помещающийся кадр не
-        // растягивается) и выровнен по центру основной области — 1280 по ширине окна без
-        // 280 на панель участников и полей панели.
+        // Кадр нарисован в прямоугольнике исходного размера (V1: помещающийся кадр не
+        // растягивается; прямоугольник считается по исходному размеру кадра, текстура может
+        // быть уменьшенной копией) и выровнен по центру основной области — 1280 по ширине
+        // окна без 280 на панель участников и полей панели.
         let image = image_rect(&shapes).expect("кадр экрана нарисован");
-        assert_eq!((image.width(), image.height()), (64.0, 36.0), "натуральный размер: {image:?}");
+        assert_eq!((image.width(), image.height()), (36.0, 36.0), "размер по исходному кадру: {image:?}");
         let center = image.center();
         assert!((center.x - 500.0).abs() < 15.0, "по центру области: {image:?}");
         assert!(image.left() >= 0.0 && image.right() <= 1000.0, "не заезжает на правую панель: {image:?}");
@@ -752,26 +760,26 @@ mod tests {
         let ctx = egui::Context::default();
         let frames = LatestFrame::default();
         let mut screen = ScreenTexture::default();
-        screen.refresh(&ctx, &frames);
+        screen.refresh(&ctx, &frames, &ScreenTarget::default());
         assert_eq!(screen.size(), None, "кадра ещё не было");
 
-        frames.replace(frames.generation(), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
-        screen.refresh(&ctx, &frames);
+        frames.replace(frames.generation(), (64, 36), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+        screen.refresh(&ctx, &frames, &ScreenTarget::default());
         assert_eq!(screen.size(), Some((64, 36)));
 
-        frames.replace(frames.generation(), egui::ColorImage::filled([32, 32], egui::Color32::BLACK));
-        screen.refresh(&ctx, &frames);
+        frames.replace(frames.generation(), (32, 32), egui::ColorImage::filled([32, 32], egui::Color32::BLACK));
+        screen.refresh(&ctx, &frames, &ScreenTarget::default());
         assert_eq!(screen.size(), Some((32, 32)), "новый кадр заменяет прежний");
 
         // Вместе с текстурой сессия очищает и очередь кадров: прежний кадр не возвращается.
         screen.clear();
         frames.clear();
         assert_eq!(screen.size(), None, "после сброса кадра нет");
-        screen.refresh(&ctx, &frames);
+        screen.refresh(&ctx, &frames, &ScreenTarget::default());
         assert_eq!(screen.size(), None);
 
-        frames.replace(frames.generation(), egui::ColorImage::filled([8, 8], egui::Color32::BLACK));
-        screen.refresh(&ctx, &frames);
+        frames.replace(frames.generation(), (8, 8), egui::ColorImage::filled([8, 8], egui::Color32::BLACK));
+        screen.refresh(&ctx, &frames, &ScreenTarget::default());
         assert_eq!(screen.size(), Some((8, 8)), "новый кадр загружается в новую текстуру");
     }
 
@@ -780,13 +788,13 @@ mod tests {
         let ctx = egui::Context::default();
         let frames = LatestFrame::default();
         let mut screen = ScreenTexture::default();
-        frames.replace(frames.generation(), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
-        screen.refresh(&ctx, &frames);
+        frames.replace(frames.generation(), (64, 36), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+        screen.refresh(&ctx, &frames, &ScreenTarget::default());
         assert_eq!(screen.size(), Some((64, 36)));
 
         // Очередь очистилась без текстуры: при отрисовке пустой кадр не остаётся в окне.
         frames.clear();
-        screen.refresh(&ctx, &frames);
+        screen.refresh(&ctx, &frames, &ScreenTarget::default());
         assert_eq!(screen.size(), None, "пустая очередь сбрасывает текстуру");
     }
 }
