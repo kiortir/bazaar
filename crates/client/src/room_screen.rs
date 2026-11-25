@@ -346,19 +346,34 @@ impl ScreenTexture {
         self.size = None;
     }
 
-    /// Рисует кадр, вписанный в `area` и выровненный по её центру.
+    /// Рисует кадр по пиксельной сетке: помещающийся — в натуральном размере, по центру.
     fn show(&self, ui: &egui::Ui, area: egui::Rect) {
         let Some(texture) = &self.texture else {
             return;
         };
         let size = texture.size_vec2();
-        let fit = screen::fitted((size.x as u32, size.y as u32), (area.width(), area.height()));
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(area.left() + fit.left, area.top() + fit.top),
-            egui::vec2(fit.width, fit.height),
-        );
+        let (rect, _) = screen_rect(area, (size.x as u32, size.y as u32), ui.ctx().pixels_per_point());
         egui::Image::from_texture(egui::load::SizedTexture::new(texture, size)).paint_at(ui, rect);
     }
+}
+
+/// Прямоугольник показа в поинтах и цель уменьшения в пикселях устройства: область
+/// переводится в целые пиксели, `fitted` считает прямоугольник кадра `source` относительно
+/// неё, результат переводится в поинты от округлённого начала — начало области встаёт на
+/// пиксельную сетку. Цель — размер прямоугольника: он же ждёт кадр от задачи приёма, тогда
+/// текстура встанет в прямоугольник без пересэмплирования.
+fn screen_rect(area: egui::Rect, source: (u32, u32), pixels_per_point: f32) -> (egui::Rect, (u32, u32)) {
+    let ((origin_x, origin_y), (area_width, area_height)) =
+        screen::area_in_pixels((area.left(), area.top()), (area.width(), area.height()), pixels_per_point);
+    let fit = screen::fitted(source, (area_width, area_height));
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(
+            (origin_x + fit.left as i32) as f32 / pixels_per_point,
+            (origin_y + fit.top as i32) as f32 / pixels_per_point,
+        ),
+        egui::vec2(fit.width as f32 / pixels_per_point, fit.height as f32 / pixels_per_point),
+    );
+    (rect, (fit.width, fit.height))
 }
 
 /// Кнопка «Запись», а пока идёт запись — индикатор и кнопка «Остановить запись».
@@ -415,6 +430,33 @@ fn device_picker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_rect_maps_the_area_to_whole_device_pixels() {
+        let (rect, target) = screen_rect(
+            egui::Rect::from_min_size(egui::pos2(100.33, 50.2), egui::vec2(800.0, 600.0)),
+            (1920, 1080),
+            1.5,
+        );
+        // Область 1200×900 px с началом (150, 75): кадр 1920×1080 → 1200×675, тесна ширина,
+        // чётность даёт 674, отступ (900−674)/2 = 113 px сверху. Начало результата — от
+        // округлённого начала области.
+        assert_eq!(target, (1200, 674));
+        assert_eq!(rect.min.x, 150.0 / 1.5, "начало области встало на пиксельную сетку");
+        assert_eq!(rect.min.y, (75.0 + 113.0) / 1.5);
+        assert_eq!((rect.width(), rect.height()), (800.0, 674.0 / 1.5));
+    }
+
+    #[test]
+    fn screen_rect_at_100_percent_keeps_pixels() {
+        let (rect, target) = screen_rect(
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0)),
+            (400, 300),
+            1.0,
+        );
+        assert_eq!(target, (400, 300));
+        assert_eq!(rect, egui::Rect::from_min_size(egui::pos2(200.0, 150.0), egui::vec2(400.0, 300.0)));
+    }
 
     fn row(identity: &str, name: &str) -> ParticipantRow {
         ParticipantRow {
@@ -615,11 +657,13 @@ mod tests {
         assert!(position(&texts, "Экран: Анна, 36p · VP9").is_some(), "подпись называет экран");
         assert!(position(&texts, "room1").is_none(), "заглушки с названием встречи нет");
         assert!(position(&texts, "Ждём экран").is_none());
-        // Кадр нарисован текстурой и вписан в основную область: 1280 по ширине окна без 280 на панель
-        // участников и полей панели, пропорции сохранены.
+        // Кадр нарисован текстурой в натуральном размере (V1: помещающийся кадр не
+        // растягивается) и выровнен по центру основной области — 1280 по ширине окна без
+        // 280 на панель участников и полей панели.
         let image = image_rect(&shapes).expect("кадр экрана нарисован");
-        assert!((980.0..=1000.0).contains(&image.width()), "почти во всю ширину области: {image:?}");
-        assert!((image.height() - image.width() * 36.0 / 64.0).abs() < 2.0, "пропорции сохранены: {image:?}");
+        assert_eq!((image.width(), image.height()), (64.0, 36.0), "натуральный размер: {image:?}");
+        let center = image.center();
+        assert!((center.x - 500.0).abs() < 15.0, "по центру области: {image:?}");
         assert!(image.left() >= 0.0 && image.right() <= 1000.0, "не заезжает на правую панель: {image:?}");
     }
 
