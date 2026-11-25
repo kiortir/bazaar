@@ -14,6 +14,7 @@ dirs = "7"
 env_logger.workspace = true
 futures-util.workspace = true
 livekit = { version = "0.12", features = ["rustls-tls-webpki-roots"] }
+nnnoiseless = "0.5.2"
 log.workspace = true
 eframe = "0.37"
 egui = "0.37"
