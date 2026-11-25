@@ -323,7 +323,15 @@ impl App {
             SessionSink { events: self.tx.clone(), repaint: self.ctx.clone(), frame: frames, screen: screen_target };
         // Микрофон входит в сохранённом состоянии: выключенный не публикуется вовсе,
         // вместо публикации с немедленным снятием.
-        session::spawn_by_link(link, name, self.settings.microphone_on, sink, receiver, self.rt.handle());
+        session::spawn_by_link(
+            link,
+            name,
+            self.settings.microphone_on,
+            self.settings.noise_suppression_on,
+            sink,
+            receiver,
+            self.rt.handle(),
+        );
         self.screen = Screen::Connecting;
     }
 

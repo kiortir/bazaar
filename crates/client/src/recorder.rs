@@ -52,18 +52,16 @@ pub struct Recorder {
     tx: Sender<Message>,
     /// Задачи, читающие дорожки; ключ — идентификатор участника.
     captures: HashMap<String, Task<()>>,
-    /// Чтение СВОЕГО микрофона: параллельный захват вместо трека SDK.
+    /// Чтение СВОЕГО микрофона: подписка на кадры тракта.
     local: Option<LocalReading>,
     /// Идентификатор своего участника: файл микрофона — его первая дорожка.
     local_identity: String,
     folder: PathBuf,
 }
 
-/// Чтение своего микрофона: нить WASAPI-захвата и нить пересылки кадров писателю.
+/// Чтение своего микрофона: обработанные кадры тракта и нить пересылки писателю.
 struct LocalReading {
     identity: String,
-    /// Остановка захвата — при `Drop`.
-    _capture: crate::capture::Capture,
     forwarding: Option<thread::JoinHandle<()>>,
 }
 
@@ -150,24 +148,17 @@ impl Recorder {
         }));
     }
 
-    /// Подключает запись СВОЕГО микрофона параллельным захватом WASAPI: трек SDK
-    /// (`RtcAudioSource::Device`) кадры в sink не отдаёт, поэтому свой микрофон читается
-    /// мимо SDK, с того же устройства, что передаёт ADM. `device` — идентификатор из
-    /// `UiEvent::Devices`, `None` — системный по умолчанию. Повторный вызов
-    /// перезапускает захват: так звучит переключение устройства при идущей записи.
-    pub fn attach_local(&mut self, device: Option<String>) -> Result<(), String> {
+    /// Подключает запись СВОЕГО микрофона: готовые обработанные кадры тракта (`mic_tract.rs`).
+    /// Запись ведёт то, что услышали участники; фильтр выключен — те же кадры без обработки.
+    /// Повторный вызов заменяет подписку: так звучит включение микрофона при идущей записи.
+    pub fn attach_local(&mut self, incoming: std::sync::mpsc::Receiver<Vec<i16>>) -> Result<(), String> {
         self.detach_local();
-        let (frames, mut incoming) = tokio::sync::mpsc::unbounded_channel();
-        // Временная адаптация — задача 5 переписывает подписку на тракт; канал смерти
-        // захвату нужен, но здесь приёмник бросается сразу.
-        let (ended, _ended_rx) = tokio::sync::mpsc::unbounded_channel();
-        let capture = crate::capture::Capture::start(device, frames, ended)?;
         let identity = self.local_identity.clone();
         let tx = self.tx.clone();
         let forwarding = thread::Builder::new()
             .name("recording-local".to_string())
             .spawn(move || {
-                while let Some(samples) = incoming.blocking_recv() {
+                for samples in incoming {
                     // Время кадра отмечается здесь: затор писателя не должен превращаться в тишину.
                     let audio = Message::Audio { identity: identity.clone(), at: Instant::now(), samples };
                     if tx.send(audio).is_err() {
@@ -177,7 +168,7 @@ impl Recorder {
             })
             .map_err(|error| format!("нить пересылки: {error}"))?;
         self.local =
-            Some(LocalReading { identity: self.local_identity.clone(), _capture: capture, forwarding: Some(forwarding) });
+            Some(LocalReading { identity: self.local_identity.clone(), forwarding: Some(forwarding) });
         Ok(())
     }
 
@@ -194,8 +185,8 @@ impl Recorder {
     /// Останавливает чтение своего микрофона, если оно шло.
     fn detach_local(&mut self) {
         if let Some(mut local) = self.local.take() {
-            // Захват останавливается первым: его кадры после остановки не нужны.
-            drop(local._capture);
+            // Приёмник кадры дропается вместе с LocalReading: тракт уберёт свой канал при
+            // следующей отправке. Пересылку дожидаемся, чтобы хвост не попал в новую запись.
             if let Some(forwarding) = local.forwarding.take() {
                 let _ = forwarding.join();
             }

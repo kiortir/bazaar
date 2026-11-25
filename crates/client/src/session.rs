@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     api,
+    mic_tract::MicTract,
     audio_stats::{Journal, INTERVAL},
     recording_indicator::{self, Recorders, Signal},
     recorder::Recorder,
@@ -81,6 +82,8 @@ pub enum SessionCommand {
     SelectMicrophone(String),
     /// Переключает устройство вывода.
     SelectOutput(String),
+    /// Включает или выключает RNNoise в тракте микрофона.
+    SetNoiseSuppression(bool),
     /// Начинает запись встречи в новую папку внутри `parent`.
     StartRecording { parent: PathBuf },
     /// Заканчивает запись.
@@ -173,6 +176,7 @@ pub fn spawn_by_link(
     link: String,
     name: String,
     microphone_on: bool,
+    noise_suppression_on: bool,
     sink: SessionSink,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
     rt: &tokio::runtime::Handle,
@@ -206,7 +210,7 @@ pub fn spawn_by_link(
 
         let params = JoinParams { url: fetched.url, token: fetched.token, key: key.to_vec() };
         let sink = SessionSink { events, repaint, frame, screen };
-        if let Err(error) = run(params, microphone_on, sink, commands).await {
+        if let Err(error) = run(params, microphone_on, noise_suppression_on, sink, commands).await {
             let (text, retryable) = join_failure(&format!("{error:#}"));
             failed(text, retryable);
         }
@@ -217,6 +221,7 @@ pub fn spawn_by_link(
 async fn run(
     params: JoinParams,
     microphone_on: bool,
+    noise_suppression_on: bool,
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
 ) -> anyhow::Result<()> {
@@ -248,7 +253,7 @@ async fn run(
         Ok(audio) => Some(audio),
         Err(error) => {
             log::warn!("аудиоустройства недоступны: {error}");
-            notices.push(MICROPHONE_UNAVAILABLE.to_string());
+            notices.push("Аудиоустройства недоступны: списки устройств и вывод звука не работают".to_string());
             None
         }
     };
@@ -257,8 +262,13 @@ async fn run(
     // Публикуется только включённый микрофон: иначе вход делал две лишние переговорки —
     // публикацию с немедленным снятием, на которых ломался ранний показ экрана.
     let mut published: Option<TrackSid> = None;
-    if publishes_microphone_at_join(audio.is_some(), microphone_on) {
-        if let Err(error) = set_microphone(&room, audio.as_ref(), &mut published, true).await {
+    let mut microphone: Option<String> = None;
+    let mut tract: Option<MicTract> = None;
+    let mut noise_suppression = noise_suppression_on;
+    // Ошибки тракта приходят из его задачи: захват не открылся, устройство исчезло на ходу.
+    let (tract_failed_tx, mut tract_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if microphone_on {
+        if let Err(error) = set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, &tract_failed_tx, &mut published, true).await {
             log::warn!("микрофон: {error}");
             notices.push(format!("Не удалось включить микрофон: {error}"));
         }
@@ -274,7 +284,6 @@ async fn run(
     let local_name = local.name();
     let mut speaking: HashSet<String> = HashSet::new();
     let mut remote_rows: Vec<ParticipantRow> = Vec::new();
-    let mut microphone: Option<String> = None;
     let mut output: Option<String> = None;
     let mut recording: Option<Recorder> = None;
     // Своё переподключение сервер показывает как выход и повторный вход остальных: пока оно
@@ -517,11 +526,10 @@ async fn run(
                     | RoomEvent::LocalTrackRepublished { publication, .. }
                         if publication.source() == TrackSource::Microphone => {
                         published = Some(publication.sid());
-                        // Свой микрофон в запись идёт параллельным захватом: трек SDK кадры
-                        // в sink не отдаёт (`self_capture.rs`). Чтение живёт, пока трек
-                        // опубликован; устройство — выбранное или системное по умолчанию.
-                        if let Some(recording) = &mut recording {
-                            if let Err(error) = recording.attach_local(microphone.as_deref().map(str::to_string)) {
+                        // Свой микрофон в запись идёт подпиской на обработанные кадры тракта:
+                        // там то, что ушло в эфир. Чтение живёт, пока трек опубликован.
+                        if let (Some(recording), Some(tract)) = (&mut recording, &tract) {
+                            if let Err(error) = recording.attach_local(tract.add_tap()) {
                                 log::warn!("запись своего микрофона: {error}");
                             }
                         }
@@ -622,7 +630,9 @@ async fn run(
                         // после восстановления связи микрофон остаётся выключенным.
                         if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
                             let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
-                        } else if let Err(error) = set_microphone(&room, audio.as_ref(), &mut published, on).await {
+                        } else if let Err(error) =
+                            set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, &tract_failed_tx, &mut published, on).await
+                        {
                             log::warn!("микрофон: {error}");
                             let verb = if on { "включить" } else { "выключить" };
                             let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
@@ -630,32 +640,20 @@ async fn run(
                         send_participants!();
                     }
                     SessionCommand::SelectMicrophone(id) => {
-                        let result = match &audio {
-                            None => Err(MICROPHONE_UNAVAILABLE.to_string()),
-                            Some(audio) => audio
-                                .switch_recording_device(&RecordingDeviceId::from_unchecked_guid(&id))
-                                .map_err(|error| error.to_string()),
-                        };
-                        match result {
-                            Ok(()) => {
-                                microphone = Some(id.clone());
-                                // Идущая запись своего микрофона переключается вместе с трактом.
-                                if published.is_some() {
-                                    if let Some(recording) = &mut recording {
-                                        if let Err(error) = recording.attach_local(Some(id)) {
-                                            log::warn!("запись своего микрофона: {error}");
-                                        }
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                log::warn!("микрофон: {error}");
-                                let _ = tx.send(UiEvent::Notice(format!("Не удалось переключить микрофон: {error}")));
-                            }
+                        // Выбор запоминается даже при выключенном микрофоне: включение стартует
+                        // тракт на выбранном устройстве. С трактом — перезапуск захвата на ходу.
+                        if let Some(tract) = &tract {
+                            tract.switch_device(Some(id.clone()));
                         }
-                        // Устройство могло исчезнуть: список и выбор пересчитываются здесь же.
+                        microphone = Some(id);
                         devices_now = device_lists(audio.as_ref());
                         let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
+                    }
+                    SessionCommand::SetNoiseSuppression(on) => {
+                        noise_suppression = on;
+                        if let Some(tract) = &tract {
+                            tract.set_noise_suppression(on);
+                        }
                     }
                     SessionCommand::SelectOutput(id) => {
                         let result = match &audio {
@@ -682,8 +680,10 @@ async fn run(
                                     let state = RecordingState::Active(recorder.folder().to_path_buf());
                                     let _ = tx.send(UiEvent::Recording(state));
                                     let mut recorder = recorder;
-                                    if published.is_some() {
-                                        if let Err(error) = recorder.attach_local(microphone.as_deref().map(str::to_string)) {
+                                    // Запись начинается при включённом микрофоне: подписывается
+                                    // на обработанные кадры тракта.
+                                    if let Some(tract) = &tract {
+                                        if let Err(error) = recorder.attach_local(tract.add_tap()) {
                                             log::warn!("запись своего микрофона: {error}");
                                         }
                                     }
@@ -750,6 +750,20 @@ async fn run(
                         }
                     }
                 }
+            }
+            error = tract_failed_rx.recv() => {
+                let error = match error {
+                    Some(error) => error,
+                    None => break End::Lost("тракт микрофона прервался без причины".to_string()),
+                };
+                log::warn!("тракт микрофона: {error}");
+                // Тракт уже остановлен: публикация без источника кадров — тишина в эфире.
+                if let Some(sid) = published.take() {
+                    let _ = room.local_participant().unpublish_track(&sid).await;
+                    tract = None;
+                }
+                let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
+                send_participants!();
             }
             // Захват остановился сам: показываемый монитор или окно исчезли.
             failed = capture_failed_rx.recv() => {
@@ -1120,34 +1134,38 @@ fn set_microphone_state(rows: &mut [ParticipantRow], identity: &str, source: Tra
     }
 }
 
-/// Ставит или снимает публикацию микрофона. Выключенный микрофон не публикуется вовсе,
-/// поэтому звук с него не покидает компьютер.
-/// Микрофон публикуется при входе, только когда он включён и есть аудиоустройства.
-fn publishes_microphone_at_join(audio_available: bool, microphone_on: bool) -> bool {
-    audio_available && microphone_on
-}
-
+/// Публикует или снимает трек микрофона. Трек создаётся из собственного тракта
+/// (`MicTract`): встроенная обработка SDK выключена, обработка — в тракте.
 async fn set_microphone(
     room: &Room,
-    audio: Option<&PlatformAudio>,
+    tract: &mut Option<MicTract>,
+    device: Option<String>,
+    noise_suppression: bool,
+    failures: &tokio::sync::mpsc::UnboundedSender<String>,
     published: &mut Option<TrackSid>,
     on: bool,
 ) -> Result<(), String> {
     match (on, published.clone()) {
         (true, None) => {
-            let Some(audio) = audio else {
-                return Err(MICROPHONE_UNAVAILABLE.to_string());
-            };
-            let track = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
-            let publication = room
+            let new_tract = MicTract::start(device, noise_suppression, failures.clone())?;
+            let track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
+            let publication = match room
                 .local_participant()
                 .publish_track(LocalTrack::Audio(track), microphone_publish_options())
                 .await
-                .map_err(|error| error.to_string())?;
+            {
+                Ok(publication) => publication,
+                Err(error) => {
+                    drop(new_tract);
+                    return Err(error.to_string());
+                }
+            };
+            *tract = Some(new_tract);
             *published = Some(publication.sid());
         }
         (false, Some(sid)) => {
             room.local_participant().unpublish_track(&sid).await.map_err(|error| error.to_string())?;
+            *tract = None;
             *published = None;
         }
         _ => {}
@@ -1286,17 +1304,6 @@ mod tests {
         assert!(rows[0].microphone_on);
         set_microphone_state(&mut rows, "a", TrackSource::Microphone, false);
         assert!(!rows[0].microphone_on);
-    }
-
-    #[test]
-    fn microphone_at_join_publishes_only_when_enabled() {
-        assert!(publishes_microphone_at_join(true, true));
-        assert!(
-            !publishes_microphone_at_join(true, false),
-            "вход с выключенным микрофоном не публикует трек: публикация с немедленным снятием — две лишние переговорки"
-        );
-        assert!(!publishes_microphone_at_join(false, true), "без аудиоустройств публиковать нечего");
-        assert!(!publishes_microphone_at_join(false, false));
     }
 
     #[test]
