@@ -10,6 +10,8 @@ use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingStat
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoomAction {
     ToggleMicrophone,
+    /// Переключает RNNoise в тракте микрофона.
+    ToggleNoiseSuppression,
     /// Аргумент — идентификатор устройства, `Device::id`.
     SelectMicrophone(String),
     SelectOutput(String),
@@ -61,6 +63,8 @@ pub struct RoomState<'a> {
     /// Идентификаторы выбранных устройств; `None` — системное устройство по умолчанию.
     pub microphone: Option<&'a str>,
     pub output: Option<&'a str>,
+    /// Включён ли RNNoise в тракте микрофона.
+    pub noise_suppression: bool,
     /// Запись на этом компьютере.
     pub recording: &'a RecordingState,
     /// Показ своего экрана.
@@ -92,10 +96,37 @@ pub fn show(
             if ui.selectable_label(microphone_on, caption).clicked() {
                 actions.push(RoomAction::ToggleMicrophone);
             }
-            device_picker(ui, "microphone", state.microphones, state.microphone, RoomAction::SelectMicrophone, &mut actions);
+            // Меню микрофона: устройства и переключатель шумоподавления рядом — всё,
+            // что меняет звук микрофона, живёт в одном месте.
+            let mic_caption = state
+                .microphone
+                .and_then(|id| state.microphones.iter().find(|device| device.id == id))
+                .map_or(DEFAULT_DEVICE, |device| device.name.as_str());
+            let mut noise_suppression = state.noise_suppression;
+            let mut mic_choice = None;
+            egui::ComboBox::from_id_salt("microphone").selected_text(mic_caption).show_ui(ui, |ui| {
+                ui.add_enabled(microphone_on, egui::Checkbox::new(&mut noise_suppression, "Шумоподавление"));
+                ui.separator();
+                for device in state.microphones {
+                    if ui
+                        .selectable_label(state.microphone == Some(device.id.as_str()), device.name.as_str())
+                        .clicked()
+                    {
+                        mic_choice = Some(device.id.clone());
+                    }
+                }
+            });
+            if noise_suppression != state.noise_suppression {
+                actions.push(RoomAction::ToggleNoiseSuppression);
+            }
+            if let Some(id) = mic_choice {
+                actions.push(RoomAction::SelectMicrophone(id));
+            }
             device_picker(ui, "output", state.outputs, state.output, RoomAction::SelectOutput, &mut actions);
-            // Шумоподавление, эхоподавление и автогейн включены всегда: SDK не даёт их отключить.
-            ui.label("ШП Вкл").on_hover_text("Шумоподавление, эхоподавление и автогейн включены");
+            // Индикатор — состояние переключателя RNNoise, а не встроенной обработки SDK:
+            // встроенной у тракта микрофона больше нет.
+            ui.label(if state.noise_suppression { "ШП Вкл" } else { "ШП Выкл" })
+                .on_hover_text("Шумоподавление микрофона (RNNoise): клавиатура и фон; шёпот может ослаблять");
             if reconnecting {
                 ui.colored_label(egui::Color32::YELLOW, "Переподключение…");
             }
@@ -493,6 +524,7 @@ mod tests {
             outputs: &[],
             microphone: None,
             output: None,
+            noise_suppression: false,
             recording: &IDLE,
             sharing,
             watching,
