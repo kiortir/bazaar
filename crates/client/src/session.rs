@@ -1136,10 +1136,7 @@ async fn set_microphone(
             let track = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
             let publication = room
                 .local_participant()
-                .publish_track(
-                    LocalTrack::Audio(track),
-                    TrackPublishOptions { source: TrackSource::Microphone, ..Default::default() },
-                )
+                .publish_track(LocalTrack::Audio(track), microphone_publish_options())
                 .await
                 .map_err(|error| error.to_string())?;
             *published = Some(publication.sid());
@@ -1151,6 +1148,19 @@ async fn set_microphone(
         _ => {}
     }
     Ok(())
+}
+
+/// Параметры публикации микрофона. DTX выключен: в тишине кодировщик работает и посылает,
+/// начало фразы после паузы не восстанавливается с нуля (проба A2). Потолок 64 кбит/с —
+/// запас на некомпенсированный шум микрофона, как у Discord (проба A3). Канальность
+/// не задаётся — моно, как у источника.
+fn microphone_publish_options() -> TrackPublishOptions {
+    TrackPublishOptions {
+        source: TrackSource::Microphone,
+        dtx: false,
+        audio_encoding: Some(AudioEncoding { max_bitrate: 64_000 }),
+        ..Default::default()
+    }
 }
 
 /// Список микрофонов и устройств вывода. Без платформенного аудио оба пусты.
@@ -1282,6 +1292,15 @@ mod tests {
         );
         assert!(!publishes_microphone_at_join(false, true), "без аудиоустройств публиковать нечего");
         assert!(!publishes_microphone_at_join(false, false));
+    }
+
+    #[test]
+    fn microphone_publish_options_match_the_specification() {
+        let options = microphone_publish_options();
+        assert_eq!(options.source, TrackSource::Microphone);
+        assert!(!options.dtx, "DTX выключен: фраза после паузы кодируется с самого начала");
+        let encoding = options.audio_encoding.expect("битрейт задан явно");
+        assert_eq!(encoding.max_bitrate, 64_000, "потолок 64 кбит/с — запас на шум микрофона");
     }
 
     #[test]
