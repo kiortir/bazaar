@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod audio_stats;
 mod recording_indicator;
 mod recorder;
 mod room_screen;

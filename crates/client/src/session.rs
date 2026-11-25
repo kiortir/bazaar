@@ -12,11 +12,13 @@ use livekit::e2ee::{
     E2eeOptions, EncryptionType,
     key_provider::{KeyProvider, KeyProviderOptions},
 };
+use livekit::options::AudioEncoding;
 use livekit::prelude::*;
 use tokio::sync::mpsc;
 
 use crate::{
     api,
+    audio_stats::{Journal, INTERVAL},
     recording_indicator::{self, Recorders, Signal},
     recorder::Recorder,
     screen_capture::{self, CaptureTarget, NOT_CONNECTED, ScreenShare},
@@ -301,6 +303,10 @@ async fn run(
     let mut devices_tick =
         tokio::time::interval_at(tokio::time::Instant::now() + DEVICES_REFRESH, DEVICES_REFRESH);
     let mut announce_tick = tokio::time::interval(ANNOUNCE);
+    // Журнал входящего звука: раз в INTERVAL по каждому чужому микрофону строка
+    // уровня debug о потерях, джиттере и сокрытиях (спека A1).
+    let mut sound_tick = tokio::time::interval(INTERVAL);
+    let mut sound_journal = Journal::default();
     let mut devices_now = device_lists(audio.as_ref());
     let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
 
@@ -834,6 +840,11 @@ async fn run(
                 if recording.is_some() {
                     announcer.announce(Signal::Started);
                 }
+            }
+            // Журнал входящего звука: статистику не достали (ошибка, тайм-аут) — строка
+            // просто не пишется, встрече это не мешает.
+            _ = sound_tick.tick() => {
+                sound_journal.log(&room).await;
             }
         }
     };
