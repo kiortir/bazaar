@@ -102,32 +102,17 @@ mod tests {
         assert!(process_frame(&frame, true, &mut denoise).iter().all(|&sample| sample == 0));
     }
 
-    /// Детерминированный белый шум в масштабе PCM: xorshift64 с фиксированным зерном —
-    /// результат одинаковый на каждом прогоне, внешних генераторов случайности нет.
-    fn noise_samples(count: usize) -> Vec<i16> {
-        let mut state: u64 = 0x9E3779B97F4A7C15;
-        (0..count)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (((state >> 33) as f64 / (u64::MAX >> 1) as f64 - 1.0) * 16_000.0) as i16
-            })
-            .collect()
-    }
-
     #[test]
-    fn noise_is_attenuated_by_the_filter() {
-        // Стационарный шум — не речь: RNNoise ослабляет его заметно. Якорь активности фильтра
-        // на масштабе ±32768: на нормализованном сигнале он «молчит» (спайк 2026-11-25);
-        // чистый тон фильтр классифицирует как речь и не трогает — замер при исполнении шага 9.
+    fn constant_offset_is_attenuated_by_the_filter() {
+        // Постоянное смещение (DC) — не речь: RNNoise глушит его заметно. Якорь активности
+        // фильтра на масштабе ±32768. Стимул не тон и не белый шум: тон фильтр считает
+        // речью, симметричный белый шум почти не ослабляет (замеры при исполнении шага 9).
         let mut denoise = DenoiseState::new();
-        let noise = noise_samples(30 * 480);
+        let frame = [16_000i16; 480];
         let mut power_in = 0.0f64;
         let mut power_out = 0.0f64;
         let mut count = 0usize;
         for step in 0..30 {
-            let frame: [i16; 480] = std::array::from_fn(|i| noise[step * 480 + i]);
             let out = process_frame(&frame, true, &mut denoise);
             if step >= 10 {
                 power_in += frame.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
