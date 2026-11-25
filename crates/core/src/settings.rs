@@ -21,13 +21,22 @@ pub struct Settings {
     /// Включён ли микрофон при входе. Запоминается при переключении во время встречи:
     /// вход сразу публикует или не публикует трек, без публикации с немедленным снятием.
     pub microphone_on: bool,
+    /// Подавление шума микрофона (RNNoise, шаг 9). Запоминается при переключении
+    /// во время встречи; действует на старт тракта следующей сессии.
+    pub noise_suppression_on: bool,
 }
 
 impl Default for Settings {
     /// Микрофон при входе включён: так ведёт себя и первая встреча без файла настроек,
     /// и старый файл без этого ключа.
     fn default() -> Self {
-        Self { name: String::new(), server_url: String::new(), organizer_secret: String::new(), microphone_on: true }
+        Self {
+            name: String::new(),
+            server_url: String::new(),
+            organizer_secret: String::new(),
+            microphone_on: true,
+            noise_suppression_on: true,
+        }
     }
 }
 
@@ -103,6 +112,7 @@ mod tests {
             server_url: "http://127.0.0.1:8080".into(),
             organizer_secret: "s3cret".into(),
             microphone_on: false,
+            noise_suppression_on: true,
         };
         assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
     }
@@ -134,6 +144,18 @@ mod tests {
     #[test]
     fn microphone_in_old_file_without_the_key_is_on() {
         assert!(Settings::parse("name = \"Борис\"\n").unwrap().microphone_on);
+    }
+
+    #[test]
+    fn noise_suppression_is_on_by_default_and_survives_round_trip() {
+        assert!(Settings::default().noise_suppression_on, "по умолчанию шумоподавление включено");
+        let settings = Settings { noise_suppression_on: false, ..Default::default() };
+        assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
+    }
+
+    #[test]
+    fn noise_suppression_in_old_file_without_the_key_is_on() {
+        assert!(Settings::parse("name = \"Борис\"\n").unwrap().noise_suppression_on);
     }
 
     #[test]
