@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod capture;
+mod dfn;
 mod mic_tract;
 mod audio_stats;
 mod recording_indicator;

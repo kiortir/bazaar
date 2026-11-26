@@ -84,6 +84,8 @@ pub enum SessionCommand {
     SelectOutput(String),
     /// Включает или выключает RNNoise в тракте микрофона.
     SetNoiseSuppression(bool),
+    /// Включает или выключает улучшенное шумоподавление (DeepFilterNet 3) в тракте.
+    SetEnhancedNoiseSuppression(bool),
     /// Начинает запись встречи в новую папку внутри `parent`.
     StartRecording { parent: PathBuf },
     /// Заканчивает запись.
@@ -165,6 +167,9 @@ pub enum UiEvent {
     Watching(Option<String>),
     /// Сообщение во встрече, не мешающее её продолжать: микрофон недоступен, устройство не переключилось.
     Notice(String),
+    /// Фактическое состояние улучшенного шумоподавления от тракта: недоступно — галочка
+    /// в окне выключается (спека A9, раздел 4).
+    EnhancedNoiseSuppression(bool),
     /// Встреча закончилась: участник вышел сам (`notice` пуста) или соединение оборвалось.
     Left { notice: String },
     /// Войти не удалось. При `retryable` окно показывает кнопку «Повторить».
@@ -177,6 +182,7 @@ pub fn spawn_by_link(
     name: String,
     microphone_on: bool,
     noise_suppression_on: bool,
+    enhanced_noise_suppression_on: bool,
     sink: SessionSink,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
     rt: &tokio::runtime::Handle,
@@ -210,7 +216,9 @@ pub fn spawn_by_link(
 
         let params = JoinParams { url: fetched.url, token: fetched.token, key: key.to_vec() };
         let sink = SessionSink { events, repaint, frame, screen };
-        if let Err(error) = run(params, microphone_on, noise_suppression_on, sink, commands).await {
+        if let Err(error) =
+            run(params, microphone_on, noise_suppression_on, enhanced_noise_suppression_on, sink, commands).await
+        {
             let (text, retryable) = join_failure(&format!("{error:#}"));
             failed(text, retryable);
         }
@@ -222,6 +230,7 @@ async fn run(
     params: JoinParams,
     microphone_on: bool,
     noise_suppression_on: bool,
+    enhanced_noise_suppression_on: bool,
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
 ) -> anyhow::Result<()> {
@@ -265,10 +274,13 @@ async fn run(
     let mut microphone: Option<String> = None;
     let mut tract: Option<MicTract> = None;
     let mut noise_suppression = noise_suppression_on;
+    let mut enhanced_noise_suppression = enhanced_noise_suppression_on;
     // Ошибки тракта приходят из его задачи: захват не открылся, устройство исчезло на ходу.
     let (tract_failed_tx, mut tract_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    // Ошибки улучшенного шумоподавления: тракт продолжает работать на RNNoise.
+    let (enhanced_failed_tx, mut enhanced_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     if microphone_on {
-        if let Err(error) = set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, &tract_failed_tx, &mut published, true).await {
+        if let Err(error) = set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, true).await {
             log::warn!("микрофон: {error}");
             notices.push(format!("Не удалось включить микрофон: {error}"));
         }
@@ -631,7 +643,7 @@ async fn run(
                         if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
                             let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
                         } else if let Err(error) =
-                            set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, &tract_failed_tx, &mut published, on).await
+                            set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, on).await
                         {
                             log::warn!("микрофон: {error}");
                             let verb = if on { "включить" } else { "выключить" };
@@ -653,6 +665,12 @@ async fn run(
                         noise_suppression = on;
                         if let Some(tract) = &tract {
                             tract.set_noise_suppression(on);
+                        }
+                    }
+                    SessionCommand::SetEnhancedNoiseSuppression(on) => {
+                        enhanced_noise_suppression = on;
+                        if let Some(tract) = &tract {
+                            tract.set_enhanced_noise_suppression(on);
                         }
                     }
                     SessionCommand::SelectOutput(id) => {
@@ -766,6 +784,17 @@ async fn run(
                 tract = None;
                 let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
                 send_participants!();
+            }
+            error = enhanced_failed_rx.recv() => {
+                // Тракт продолжает работать на RNNoise; галочка выключается вместе с сообщением.
+                // Канал не закрывается: передатчик живёт до конца сессии.
+                let Some(error) = error else { continue };
+                log::warn!("улучшенное шумоподавление: {error}");
+                // DFN упал: локальный тумблер сбрасывается, как в обработчике команды, —
+                // иначе включение микрофона в этой же встрече поднимет тракт со старым true.
+                enhanced_noise_suppression = false;
+                let _ = tx.send(UiEvent::Notice(format!("Улучшенное шумоподавление недоступно: {error}")));
+                let _ = tx.send(UiEvent::EnhancedNoiseSuppression(false));
             }
             // Захват остановился сам: показываемый монитор или окно исчезли.
             failed = capture_failed_rx.recv() => {
@@ -1143,13 +1172,21 @@ async fn set_microphone(
     tract: &mut Option<MicTract>,
     device: Option<String>,
     noise_suppression: bool,
+    enhanced_noise_suppression: bool,
     failures: &tokio::sync::mpsc::UnboundedSender<String>,
+    enhanced_failures: &tokio::sync::mpsc::UnboundedSender<String>,
     published: &mut Option<TrackSid>,
     on: bool,
 ) -> Result<(), String> {
     match (on, published.clone()) {
         (true, None) => {
-            let new_tract = MicTract::start(device, noise_suppression, failures.clone())?;
+            let new_tract = MicTract::start(
+                device,
+                noise_suppression,
+                enhanced_noise_suppression,
+                failures.clone(),
+                enhanced_failures.clone(),
+            )?;
             let track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
             let publication = match room
                 .local_participant()

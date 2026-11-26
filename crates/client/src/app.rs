@@ -41,6 +41,8 @@ struct RoomView {
     output: Option<String>,
     /// Включён ли RNNoise в тракте микрофона.
     noise_suppression: bool,
+    /// Включено ли улучшенное шумоподавление (DeepFilterNet 3).
+    enhanced_noise_suppression: bool,
     recording: RecordingState,
     /// Кто из остальных участников пишет встречу.
     recorders: Vec<String>,
@@ -56,7 +58,7 @@ struct RoomView {
 }
 
 impl RoomView {
-    fn new(room: String, noise_suppression: bool) -> Self {
+    fn new(room: String, noise_suppression: bool, enhanced_noise_suppression: bool) -> Self {
         Self {
             room,
             connection: session::CONNECTION_CONNECTED.to_string(),
@@ -66,6 +68,7 @@ impl RoomView {
             microphone: None,
             output: None,
             noise_suppression,
+            enhanced_noise_suppression,
             recording: RecordingState::Idle,
             recorders: Vec::new(),
             sharing: Sharing::Idle,
@@ -183,7 +186,11 @@ impl App {
                         self.save_settings();
                     }
                 }
-                self.screen = Screen::InRoom(RoomView::new(room, self.settings.noise_suppression_on));
+                self.screen = Screen::InRoom(RoomView::new(
+                    room,
+                    self.settings.noise_suppression_on,
+                    self.settings.enhanced_noise_suppression_on,
+                ));
             }
             UiEvent::ConnectionChanged(state) => {
                 if let Screen::InRoom(view) = &mut self.screen {
@@ -216,6 +223,14 @@ impl App {
             UiEvent::Notice(text) => {
                 if let Screen::InRoom(view) = &mut self.screen {
                     view.notice = Some(text);
+                }
+            }
+            UiEvent::EnhancedNoiseSuppression(on) => {
+                // Тракт сам выключил улучшенное шумоподавление (ошибка) — окно синхронизируется.
+                self.settings.enhanced_noise_suppression_on = on;
+                self.save_settings();
+                if let Screen::InRoom(view) = &mut self.screen {
+                    view.enhanced_noise_suppression = on;
                 }
             }
             UiEvent::CaptureSources(sources) => {
@@ -331,6 +346,7 @@ impl App {
             name,
             self.settings.microphone_on,
             self.settings.noise_suppression_on,
+            self.settings.enhanced_noise_suppression_on,
             sink,
             receiver,
             self.rt.handle(),
@@ -494,6 +510,15 @@ impl App {
                     }
                     SessionCommand::SetNoiseSuppression(self.settings.noise_suppression_on)
                 }
+                RoomAction::ToggleEnhancedNoiseSuppression => {
+                    // Состояние запоминается: следующий вход стартует тракт с тем же тумблером.
+                    self.settings.enhanced_noise_suppression_on = !self.settings.enhanced_noise_suppression_on;
+                    self.save_settings();
+                    if let Screen::InRoom(view) = &mut self.screen {
+                        view.enhanced_noise_suppression = self.settings.enhanced_noise_suppression_on;
+                    }
+                    SessionCommand::SetEnhancedNoiseSuppression(self.settings.enhanced_noise_suppression_on)
+                }
             RoomAction::SelectMicrophone(id) => SessionCommand::SelectMicrophone(id),
             RoomAction::SelectOutput(id) => SessionCommand::SelectOutput(id),
             RoomAction::Leave => SessionCommand::Leave,
@@ -576,6 +601,7 @@ impl eframe::App for App {
                         microphone: view.microphone.as_deref(),
                         output: view.output.as_deref(),
                         noise_suppression: view.noise_suppression,
+                        enhanced_noise_suppression: view.enhanced_noise_suppression,
                         recording: &view.recording,
                         recorders: &view.recorders,
                         sharing: &view.sharing,
@@ -624,7 +650,7 @@ mod tests {
     /// Идёт ли запись: её нельзя оборвать закрытием окна без вопроса.
     #[test]
     fn only_active_recording_blocks_closing() {
-        let room = |recording| Screen::InRoom(RoomView { recording, ..RoomView::new("room1".to_string(), false) });
+        let room = |recording| Screen::InRoom(RoomView { recording, ..RoomView::new("room1".to_string(), false, false) });
         for (screen, active) in [
             (room(RecordingState::Active(PathBuf::from("C:/Записи"))), true),
             (room(RecordingState::Finished(PathBuf::from("C:/Записи"))), false),
@@ -637,7 +663,7 @@ mod tests {
 
     #[test]
     fn exit_question_does_not_outlive_the_meeting() {
-        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false)));
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false, false)));
         app.confirm_exit = true;
         let _ = app.tx.send(UiEvent::Left { notice: String::new() });
         app.pump_events();
@@ -647,7 +673,7 @@ mod tests {
 
     #[test]
     fn screen_events_update_the_room_view() {
-        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false)));
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false, false)));
         let Screen::InRoom(view) = &mut app.screen else {
             panic!("встреча открыта");
         };
@@ -667,7 +693,7 @@ mod tests {
 
     #[test]
     fn source_list_opens_only_a_picker_that_is_waiting() {
-        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false)));
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false, false)));
         let target = CaptureTarget { kind: CaptureKind::Window, id: 7, label: "Документ".to_string() };
         // Пользователь уже передумал: список не открывает окно заново.
         let _ = app.tx.send(UiEvent::CaptureSources(Ok(vec![target])));
@@ -683,7 +709,7 @@ mod tests {
 
     #[test]
     fn new_frame_reaches_the_texture_until_the_choice_changes() {
-        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false)));
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false, false)));
         let Screen::InRoom(view) = &mut app.screen else {
             panic!("встреча открыта");
         };
