@@ -389,8 +389,11 @@ impl DfnFilter {
                 stage.feed(frame);
                 match stage.take() {
                     StageReply::Frame(enhanced) => {
+                        // История может быть пустой после смены устройства: нить продолжает работу,
+                        // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
+                        // заменяет пара текущей подачи.
                         let (rn_old, prob_old) =
-                            self.history.pop_front().expect("история при переходе не пуста");
+                            self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
                         self.history.push_back((rn_out.to_vec(), prob));
                         if mixed + 1 >= LAG_FRAMES {
                             self.phase = Phase::On;
@@ -408,8 +411,11 @@ impl DfnFilter {
                 match stage.take() {
                     StageReply::Frame(enhanced) => {
                         // RNNoise-кадр выбрасывается: в эфир уходит чистый выход DFN.
+                        // История может быть пустой после смены устройства: нить продолжает работу,
+                        // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
+                        // заменяет пара текущей подачи.
                         let (_rn_old, prob_old) =
-                            self.history.pop_front().expect("история в DFN не пуста");
+                            self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
                         self.history.push_back((rn_out.to_vec(), prob));
                         if !effective {
                             // Выключение вступает в силу после DFN: три кадра смеси назад
@@ -426,8 +432,11 @@ impl DfnFilter {
                 stage.feed(frame);
                 match stage.take() {
                     StageReply::Frame(enhanced) => {
+                        // История может быть пустой после смены устройства: нить продолжает работу,
+                        // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
+                        // заменяет пара текущей подачи.
                         let (rn_old, prob_old) =
-                            self.history.pop_front().expect("история при переходе не пуста");
+                            self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
                         self.history.push_back((rn_out.to_vec(), prob));
                         let mut aired =
                             vec![(mix(&rn_old, &enhanced, dfn_weight(mixed, false)), prob_old)];
