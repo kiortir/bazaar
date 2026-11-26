@@ -30,8 +30,6 @@ pub struct ServerInfo {
 
 /// Ответ `POST /api/servers`: новый сервер, его комнаты и ссылка-приглашение.
 /// Ссылка показывается организатору один раз — в базе сервиса остаётся только её хеш.
-// Временно, до задач 9–10: потребителей этого ответа пока нет.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Created {
     pub server: ServerBrief,
@@ -56,8 +54,6 @@ struct TokenResponseDto {
 }
 
 /// Участник комнаты, как его отдаёт сервис: идентификатор LiveKit, имя и состояние треков.
-// Временно, до задач 9–10: потребителей этого ответа пока нет.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ApiParticipant {
     pub identity: String,
@@ -66,16 +62,12 @@ pub struct ApiParticipant {
     pub screen_on: bool,
 }
 
-// Временно, до задач 9–10: потребителей этого ответа пока нет.
-#[allow(dead_code)]
 #[derive(Deserialize)]
 struct ParticipantsResponseDto {
     participants: Vec<ApiParticipant>,
 }
 
 /// Сервис отвечает на создание плоским `{id, name, url, rooms}` — перекладываем в `Created`.
-// Временно, до задач 9–10: потребителей этого ответа пока нет.
-#[allow(dead_code)]
 #[derive(Deserialize)]
 struct CreatedResponseDto {
     id: String,
@@ -92,8 +84,6 @@ pub enum ApiError {
     /// 403: секрета ссылки нет в базе — ссылка неверна. Других отказов по ссылке нет.
     InvalidLink,
     /// 401 при создании сервера: секрет организатора неверен.
-    // Временно, до задач 9–10: потребителей этой ошибки пока нет.
-    #[allow(dead_code)]
     BadOrganizerSecret,
     /// Код, который клиент не разбирает.
     UnexpectedStatus(u16),
@@ -198,8 +188,6 @@ fn unreadable_key(cause: impl std::fmt::Display) -> ApiError {
 /// Создаёт сервер от имени организатора. В заголовке уходит секрет организатора, а не секрет
 /// ссылки: по нему сервис создаёт новую запись и один раз отдаёт ссылку-приглашение. Неверный
 /// секрет (401) — отдельная ошибка: организатору надо поправить поле, а не звать участников.
-// Временно, до задач 9–10: потребителей этого запроса пока нет.
-#[allow(dead_code)]
 pub fn create_server(base: &str, organizer_secret: &str, name: &str) -> Result<Created, ApiError> {
     let response = authorized(ureq::post(&format!("{}/api/servers", base)), organizer_secret)
         .send_json(serde_json::json!({ "name": name }));
@@ -209,8 +197,6 @@ pub fn create_server(base: &str, organizer_secret: &str, name: &str) -> Result<C
 
 /// Перечисляет участников комнаты. Сервис отдаёт их в произвольном порядке (спека сервера 7),
 /// поэтому сортирует клиент: список в интерфейсе не должен прыгать от опроса к опросу.
-// Временно, до задач 9–10: потребителей этого запроса пока нет.
-#[allow(dead_code)]
 pub fn fetch_participants(link: &Link, room: &str) -> Result<Vec<ApiParticipant>, ApiError> {
     let response = authorized(ureq::get(&format!("{}/api/rooms/{room}/participants", link.base)), &link.secret).call();
     let mut rows = read_json::<ParticipantsResponseDto>(send(response, 403, ApiError::InvalidLink)?)?.participants;
