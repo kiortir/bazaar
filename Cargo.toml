@@ -25,3 +25,30 @@ codegen-units = 1
 # статически слинкованным libwebrtc не раздувается до ~0.5 ГБ.
 [profile.dev]
 debug = "line-tables-only"
+
+# Отладочная сборка без оптимизации проваливает кадры DFN (3,5 мс на кадр — спека A9,
+# раздел 6). С этими профилями кадр укладывается в 0,8 мс, создание модели — 0,35–0,46 с.
+[profile.dev.package.deep_filter]
+opt-level = 3
+[profile.dev.package.tract-core]
+opt-level = 3
+[profile.dev.package.tract-data]
+opt-level = 3
+[profile.dev.package.tract-hir]
+opt-level = 3
+[profile.dev.package.tract-linalg]
+opt-level = 3
+[profile.dev.package.tract-nnef]
+opt-level = 3
+[profile.dev.package.tract-onnx]
+opt-level = 3
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3
+[profile.dev.package.tract-pulse]
+opt-level = 3
+[profile.dev.package.tract-pulse-opl]
+opt-level = 3
+[profile.dev.package.ndarray]
+opt-level = 3
+[profile.dev.package.matrixmultiply]
+opt-level = 3

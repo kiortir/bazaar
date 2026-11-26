@@ -23,6 +23,7 @@ use crate::{
     recording_indicator::{self, Recorders, Signal},
     recorder::Recorder,
     screen_capture::{self, CaptureTarget, NOT_CONNECTED, ScreenShare},
+    screen_cursor::{self, CursorState},
     screen_view::{LatestFrame, ScreenTarget, Viewer, Watch},
 };
 
@@ -39,6 +40,8 @@ const CHOICE_GRACE: Duration = Duration::from_secs(3);
 /// Столько зритель живого показа ждёт кадры, прежде чем журнал предупредит: подписка
 /// держится, поэтому пауза — это сеть или сервер, приём восстанавливается сам.
 const WATCH_STALL: Duration = Duration::from_secs(10);
+/// Ритм перерисовки окна, пока курсор показа едет: ~60 кадров в секунду.
+const CURSOR_REPAINT: Duration = Duration::from_millis(16);
 /// Подписочные сообщения SDK шлёт из отдельных задач, поэтому два встречных запроса подряд
 /// доходят до сервера в произвольном порядке и побеждает последний (шаг 5: так терялся выбор;
 /// 2026-11-24: так сторож сам рвал подписку true/false в одном тике). Развороты разводим по
@@ -79,6 +82,8 @@ pub struct SessionSink {
     pub frame: Arc<LatestFrame>,
     /// Цель уменьшения кадров показа; окно пишет её, задача приёма читает.
     pub screen: Arc<ScreenTarget>,
+    /// Последние образцы курсора по отправителям; окно читает при отрисовке.
+    pub cursor: Arc<CursorState>,
 }
 
 /// Команда сессии. Окно отправляет её после `UiEvent::Connected`.
@@ -92,6 +97,8 @@ pub enum SessionCommand {
     SelectOutput(String),
     /// Включает или выключает RNNoise в тракте микрофона.
     SetNoiseSuppression(bool),
+    /// Включает или выключает улучшенное шумоподавление (DeepFilterNet 3) в тракте.
+    SetEnhancedNoiseSuppression(bool),
     /// Начинает запись встречи в новую папку внутри `parent`.
     StartRecording { parent: PathBuf },
     /// Заканчивает запись.
@@ -174,6 +181,9 @@ pub enum UiEvent {
     Watching(Option<String>),
     /// Сообщение во встрече, не мешающее её продолжать: микрофон недоступен, устройство не переключилось.
     Notice(String),
+    /// Фактическое состояние улучшенного шумоподавления от тракта: недоступно — галочка
+    /// в окне выключается (спека A9, раздел 4).
+    EnhancedNoiseSuppression(bool),
     /// Встреча закончилась: участник вышел сам (`notice` пуста) или соединение оборвалось.
     Left { notice: String },
     /// Войти не удалось. При `retryable` окно показывает кнопку «Повторить».
@@ -186,12 +196,13 @@ pub fn spawn(
     name: String,
     microphone_on: bool,
     noise_suppression_on: bool,
+    enhanced_noise_suppression_on: bool,
     sink: SessionSink,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
     rt: &tokio::runtime::Handle,
 ) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
-        let SessionSink { events, repaint, frame, screen } = sink;
+        let SessionSink { events, repaint, frame, screen, cursor } = sink;
         let tx = events.clone();
         let failed = |text: String, retryable: bool| {
             let _ = tx.send(UiEvent::Failed { text, retryable });
@@ -207,8 +218,11 @@ pub fn spawn(
 
         // Ключ шифрования берётся из ответа и живёт, пока живёт сессия.
         let params = JoinParams { url: fetched.url, token: fetched.token, key: fetched.key.to_vec() };
-        let sink = SessionSink { events, repaint, frame, screen };
-        if let Err(error) = run(params, &target, microphone_on, noise_suppression_on, sink, commands).await {
+        let sink = SessionSink { events, repaint, frame, screen, cursor };
+        if let Err(error) =
+            run(params, &target, microphone_on, noise_suppression_on, enhanced_noise_suppression_on, sink, commands)
+                .await
+        {
             let (text, retryable) = join_failure(&format!("{error:#}"));
             failed(text, retryable);
         }
@@ -221,10 +235,11 @@ async fn run(
     target: &Target,
     microphone_on: bool,
     noise_suppression_on: bool,
+    enhanced_noise_suppression_on: bool,
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
 ) -> anyhow::Result<()> {
-    let SessionSink { events: tx, repaint, frame, screen } = sink;
+    let SessionSink { events: tx, repaint, frame, screen, cursor } = sink;
     let key_provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), params.key);
     let mut options = RoomOptions::default();
     // Режим одного peer connection (дефолт SDK 0.12) портит переговоры: SDK подмешивает
@@ -264,10 +279,13 @@ async fn run(
     let mut microphone: Option<String> = None;
     let mut tract: Option<MicTract> = None;
     let mut noise_suppression = noise_suppression_on;
+    let mut enhanced_noise_suppression = enhanced_noise_suppression_on;
     // Ошибки тракта приходят из его задачи: захват не открылся, устройство исчезло на ходу.
     let (tract_failed_tx, mut tract_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    // Ошибки улучшенного шумоподавления: тракт продолжает работать на RNNoise.
+    let (enhanced_failed_tx, mut enhanced_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     if microphone_on {
-        if let Err(error) = set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, &tract_failed_tx, &mut published, true).await {
+        if let Err(error) = set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, true).await {
             log::warn!("микрофон: {error}");
             notices.push(format!("Не удалось включить микрофон: {error}"));
         }
@@ -352,6 +370,7 @@ async fn run(
             drop(viewer.take());
             frame.clear();
             screen.set(None);
+            cursor.clear();
             let _ = tx.send(UiEvent::Watching(watch.identity().map(str::to_string)));
         };
     }
@@ -360,6 +379,9 @@ async fn run(
     macro_rules! detach_viewing {
         () => {
             drop(viewer.take());
+            if let Some(identity) = watch.identity() {
+                cursor.forget(identity);
+            }
         };
     }
     // Смена выбора: кадр прежнего экрана не должен остаться на месте нового.
@@ -435,6 +457,8 @@ async fn run(
                         // Показывающий вышел: приём сбрасывается, выбор и последний кадр остаются.
                         if watch.identity() == Some(identity.as_str()) {
                             detach_viewing!();
+                            // Показывающий вышел: образцы его курсора больше не нужны.
+                            cursor.forget(&identity);
                         }
                         remote_rows.retain(|row| row.identity != identity);
                         speaking.remove(&identity);
@@ -459,6 +483,9 @@ async fn run(
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
                         note_screen(&mut remote_rows, &identity, &publication);
                         if publication.source() == TrackSource::Screenshare {
+                            // Новая публикация — новое поколение курсора: образцы прежнего
+                            // показа с их seq не должны блокировать пакеты нового.
+                            cursor.forget(&identity);
                             if watch.identity() == Some(identity.as_str()) {
                                 // Зритель смотрел этот экран до переподключения или рестарта
                                 // показа: подписка возобновляется сразу.
@@ -601,10 +628,19 @@ async fn run(
                         }
                     }
                     RoomEvent::DataReceived { payload, topic, participant: Some(participant), .. } => {
-                        if let Some((signal, name)) =
+                        let identity = participant.identity().to_string();
+                        // Курсор показа: Lossy-пакет, устаревшие отбрасываются по seq.
+                        if topic.as_deref() == Some(screen_cursor::TOPIC) {
+                            if let Some(sample) = screen_cursor::parse(&payload) {
+                                if cursor.update(&identity, sample, Instant::now())
+                                    && watch.identity() == Some(identity.as_str())
+                                {
+                                    repaint.request_repaint_after(CURSOR_REPAINT);
+                                }
+                            }
+                        } else if let Some((signal, name)) =
                             recording_indicator::parse(topic.as_deref(), &payload, &participant.name())
                         {
-                            let identity = participant.identity().to_string();
                             match signal {
                                 Signal::Started => recorders.started(&identity, &name),
                                 Signal::Stopped => recorders.stopped(&identity),
@@ -630,7 +666,7 @@ async fn run(
                         if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
                             let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
                         } else if let Err(error) =
-                            set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, &tract_failed_tx, &mut published, on).await
+                            set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, on).await
                         {
                             log::warn!("микрофон: {error}");
                             let verb = if on { "включить" } else { "выключить" };
@@ -652,6 +688,12 @@ async fn run(
                         noise_suppression = on;
                         if let Some(tract) = &tract {
                             tract.set_noise_suppression(on);
+                        }
+                    }
+                    SessionCommand::SetEnhancedNoiseSuppression(on) => {
+                        enhanced_noise_suppression = on;
+                        if let Some(tract) = &tract {
+                            tract.set_enhanced_noise_suppression(on);
                         }
                     }
                     SessionCommand::SelectOutput(id) => {
@@ -765,6 +807,17 @@ async fn run(
                 tract = None;
                 let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
                 send_participants!();
+            }
+            error = enhanced_failed_rx.recv() => {
+                // Тракт продолжает работать на RNNoise; галочка выключается вместе с сообщением.
+                // Канал не закрывается: передатчик живёт до конца сессии.
+                let Some(error) = error else { continue };
+                log::warn!("улучшенное шумоподавление: {error}");
+                // DFN упал: локальный тумблер сбрасывается, как в обработчике команды, —
+                // иначе включение микрофона в этой же встрече поднимет тракт со старым true.
+                enhanced_noise_suppression = false;
+                let _ = tx.send(UiEvent::Notice(format!("Улучшенное шумоподавление недоступно: {error}")));
+                let _ = tx.send(UiEvent::EnhancedNoiseSuppression(false));
             }
             // Захват остановился сам: показываемый монитор или окно исчезли.
             failed = capture_failed_rx.recv() => {
@@ -1138,13 +1191,21 @@ async fn set_microphone(
     tract: &mut Option<MicTract>,
     device: Option<String>,
     noise_suppression: bool,
+    enhanced_noise_suppression: bool,
     failures: &tokio::sync::mpsc::UnboundedSender<String>,
+    enhanced_failures: &tokio::sync::mpsc::UnboundedSender<String>,
     published: &mut Option<TrackSid>,
     on: bool,
 ) -> Result<(), String> {
     match (on, published.clone()) {
         (true, None) => {
-            let new_tract = MicTract::start(device, noise_suppression, failures.clone())?;
+            let new_tract = MicTract::start(
+                device,
+                noise_suppression,
+                enhanced_noise_suppression,
+                failures.clone(),
+                enhanced_failures.clone(),
+            )?;
             let track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
             let publication = match room
                 .local_participant()

@@ -39,6 +39,9 @@ pub struct Settings {
     pub noise_suppression_on: bool,
     /// Запомненные серверы. Первый — последний открытый; уникальны по `id`.
     pub servers: Vec<RememberedServer>,
+    /// Улучшенное шумоподавление микрофона (DeepFilterNet 3, шаг 12). Запоминается при
+    /// переключении во время встречи; действует только при включённом шумоподавлении.
+    pub enhanced_noise_suppression_on: bool,
 }
 
 impl Default for Settings {
@@ -53,6 +56,9 @@ impl Default for Settings {
             microphone_on: true,
             noise_suppression_on: true,
             servers: Vec::new(),
+            // Улучшенное шумоподавление выключено: стоит 4,5 % ядра и 30 мс задержки
+            // (спека A9); старый файл без ключа тоже читается как выключенное.
+            enhanced_noise_suppression_on: false,
         }
     }
 }
@@ -166,6 +172,7 @@ mod tests {
             microphone_on: false,
             noise_suppression_on: true,
             servers: Vec::new(),
+            enhanced_noise_suppression_on: false,
         };
         assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
     }
@@ -209,6 +216,18 @@ mod tests {
     #[test]
     fn noise_suppression_in_old_file_without_the_key_is_on() {
         assert!(Settings::parse("name = \"Борис\"\n").unwrap().noise_suppression_on);
+    }
+
+    #[test]
+    fn enhanced_noise_suppression_is_off_by_default_and_survives_round_trip() {
+        assert!(!Settings::default().enhanced_noise_suppression_on, "по умолчанию улучшенное выключено");
+        let settings = Settings { enhanced_noise_suppression_on: true, ..Default::default() };
+        assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
+    }
+
+    #[test]
+    fn enhanced_noise_suppression_in_old_file_without_the_key_is_off() {
+        assert!(!Settings::parse("name = \"Борис\"\n").unwrap().enhanced_noise_suppression_on);
     }
 
     #[test]

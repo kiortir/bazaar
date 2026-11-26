@@ -1,8 +1,11 @@
 //! Окно встречи: верхняя панель, «Смотрю», список участников и основная область с экраном.
 
+use std::time::Instant;
+
 use kiotalk_core::screen;
 
 use crate::screen_capture::{CaptureKind, CaptureTarget};
+use crate::screen_cursor::{CursorState, CursorView};
 use crate::screen_view::{LatestFrame, ScreenTarget};
 use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingState, Sharing};
 
@@ -12,6 +15,8 @@ pub enum RoomAction {
     ToggleMicrophone,
     /// Переключает RNNoise в тракте микрофона.
     ToggleNoiseSuppression,
+    /// Переключает улучшенное шумоподавление (DeepFilterNet 3) в тракте микрофона.
+    ToggleEnhancedNoiseSuppression,
     /// Аргумент — идентификатор устройства, `Device::id`.
     SelectMicrophone(String),
     SelectOutput(String),
@@ -65,6 +70,8 @@ pub struct RoomState<'a> {
     pub output: Option<&'a str>,
     /// Включён ли RNNoise в тракте микрофона.
     pub noise_suppression: bool,
+    /// Включено ли улучшенное шумоподавление (DeepFilterNet 3, спека A9).
+    pub enhanced_noise_suppression: bool,
     /// Запись на этом компьютере.
     pub recording: &'a RecordingState,
     /// Показ своего экрана.
@@ -78,6 +85,22 @@ pub struct RoomState<'a> {
 
 const DEFAULT_DEVICE: &str = "По умолчанию";
 
+/// Галочка улучшенного шумоподавления активна, когда включены микрофон и «Шумоподавление»
+/// (спека A9, раздел 5).
+fn enhanced_enabled(microphone_on: bool, noise_suppression: bool) -> bool {
+    microphone_on && noise_suppression
+}
+
+/// Подсказка индикатора «ШП» называет работающий фильтр (спека A9, раздел 5): без
+/// «Шумоподавления» улучшенное не действует, даже если галочка включена.
+fn suppression_hint(noise_suppression: bool, enhanced: bool) -> &'static str {
+    if noise_suppression && enhanced {
+        "Шумоподавление микрофона (DeepFilterNet 3): клавиатура и фон чистятся глубже; шёпот может ослаблять, задержка +30 мс"
+    } else {
+        "Шумоподавление микрофона (RNNoise): клавиатура и фон; шёпот может ослаблять"
+    }
+}
+
 /// Рисует окно встречи и возвращает действия пользователя за этот кадр.
 pub fn show(
     ui: &mut egui::Ui,
@@ -85,6 +108,8 @@ pub fn show(
     picker: &mut SourcePicker,
     screen: &ScreenTexture,
     screen_target: &ScreenTarget,
+    cursor_state: &CursorState,
+    cursor_view: &mut CursorView,
 ) -> Vec<RoomAction> {
     let mut actions = Vec::new();
     let reconnecting = state.connection != CONNECTION_CONNECTED;
@@ -103,9 +128,15 @@ pub fn show(
                 .and_then(|id| state.microphones.iter().find(|device| device.id == id))
                 .map_or(DEFAULT_DEVICE, |device| device.name.as_str());
             let mut noise_suppression = state.noise_suppression;
+            let mut enhanced_noise_suppression = state.enhanced_noise_suppression;
             let mut mic_choice = None;
             egui::ComboBox::from_id_salt("microphone").selected_text(mic_caption).show_ui(ui, |ui| {
                 ui.add_enabled(microphone_on, egui::Checkbox::new(&mut noise_suppression, "Шумоподавление"));
+                ui.add_enabled(
+                    enhanced_enabled(microphone_on, noise_suppression),
+                    egui::Checkbox::new(&mut enhanced_noise_suppression, "Улучшенное шумоподавление"),
+                )
+                .on_disabled_hover_text("Сначала включите «Шумоподавление»");
                 ui.separator();
                 for device in state.microphones {
                     if ui
@@ -119,6 +150,9 @@ pub fn show(
             if noise_suppression != state.noise_suppression {
                 actions.push(RoomAction::ToggleNoiseSuppression);
             }
+            if enhanced_noise_suppression != state.enhanced_noise_suppression {
+                actions.push(RoomAction::ToggleEnhancedNoiseSuppression);
+            }
             if let Some(id) = mic_choice {
                 actions.push(RoomAction::SelectMicrophone(id));
             }
@@ -126,7 +160,7 @@ pub fn show(
             // Индикатор — состояние переключателя RNNoise, а не встроенной обработки SDK:
             // встроенной у тракта микрофона больше нет.
             ui.label(if state.noise_suppression { "ШП Вкл" } else { "ШП Выкл" })
-                .on_hover_text("Шумоподавление микрофона (RNNoise): клавиатура и фон; шёпот может ослаблять");
+                .on_hover_text(suppression_hint(state.noise_suppression, state.enhanced_noise_suppression));
             if reconnecting {
                 ui.colored_label(egui::Color32::YELLOW, "Переподключение…");
             }
@@ -221,13 +255,27 @@ pub fn show(
                 // Выбор переживает конец показа: пока показывающий не показывает, в области стоит последний кадр.
                 let ended = (!row.screen_on).then_some(" (последний кадр)").unwrap_or_default();
                 ui.label(format!("Экран: {}, {height}p{codec}{ended}", row.name));
-                screen.show(ui, ui.available_rect_before_wrap(), screen_target);
+                let rect = screen.show(ui, ui.available_rect_before_wrap(), screen_target);
+                if let Some(rect) = rect {
+                    cursor_view.observe(state.watching, cursor_state);
+                    if let Some((x, y)) = cursor_view.tick(Instant::now()) {
+                        let pp = ui.ctx().pixels_per_point();
+                        paint_cursor(ui, egui::pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height()), pp);
+                    }
+                }
             }
             // Выбран, но первый кадр ещё не пришёл.
             Some(row) => placeholder(ui, format!("Ждём экран: {}", row.name)),
             // Показывающий вышел: последний кадр остаётся до смены выбора, имени уже нет.
             None if state.watching.is_some() && screen.size().is_some() => {
-                screen.show(ui, ui.available_rect_before_wrap(), screen_target);
+                let rect = screen.show(ui, ui.available_rect_before_wrap(), screen_target);
+                if let Some(rect) = rect {
+                    cursor_view.observe(state.watching, cursor_state);
+                    if let Some((x, y)) = cursor_view.tick(Instant::now()) {
+                        let pp = ui.ctx().pixels_per_point();
+                        paint_cursor(ui, egui::pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height()), pp);
+                    }
+                }
             }
             // Выбран, но показывающего нет в списке: зритель переподключается и ждёт его возвращения.
             None if state.watching.is_some() => placeholder(ui, "Ждём экран…".to_string()),
@@ -377,20 +425,21 @@ impl ScreenTexture {
         self.source = None;
     }
 
-    /// Рисует кадр по пиксельной сетке: помещающийся — в натуральном размере, по центру;
-    /// прямоугольник показа уходит задаче приёма целью уменьшения.
-    fn show(&self, ui: &egui::Ui, area: egui::Rect, target: &ScreenTarget) {
+    /// Рисует кадр по пиксельной сетке и возвращает его прямоугольник в поинтах —
+    /// по нему ложится курсор отдельным слоем. `None` — текстуры нет.
+    fn show(&self, ui: &egui::Ui, area: egui::Rect, target: &ScreenTarget) -> Option<egui::Rect> {
         let Some(texture) = &self.texture else {
-            return;
+            return None;
         };
         let Some(source) = self.source else {
-            return;
+            return None;
         };
         let (rect, target_size) =
             screen_rect(area, (source.0 as u32, source.1 as u32), ui.ctx().pixels_per_point());
         target.set(Some(target_size));
         let size = texture.size_vec2();
         egui::Image::from_texture(egui::load::SizedTexture::new(texture, size)).paint_at(ui, rect);
+        Some(rect)
     }
 }
 
@@ -411,6 +460,36 @@ fn screen_rect(area: egui::Rect, source: (u32, u32), pixels_per_point: f32) -> (
         egui::vec2(fit.width as f32 / pixels_per_point, fit.height as f32 / pixels_per_point),
     );
     (rect, (fit.width, fit.height))
+}
+
+/// Классический указатель: белый с чёрной обводкой, кончик — точка курсора.
+/// Координаты контура — в физических пикселях устройства, как у системного курсора.
+/// Порядок точек — по часовой на экране (ось y вниз): тесселлятор epaint требует
+/// «preferred winding order is clockwise», иначе реверсирует путь, и веер заливки
+/// растёт уже не из кончика — заливка лезет за контур по вогнутой выемке.
+const ARROW_OUTLINE: &[(f32, f32)] = &[
+    (0.0, 0.0),
+    (10.0, 11.5),
+    (5.5, 11.5),
+    (8.0, 17.0),
+    (6.0, 18.0),
+    (3.5, 12.5),
+    (0.0, 16.0),
+];
+
+fn paint_cursor(ui: &egui::Ui, tip: egui::Pos2, pixels_per_point: f32) {
+    let points = ARROW_OUTLINE
+        .iter()
+        .map(|(dx, dy)| tip + egui::vec2(dx * pixels_per_point, dy * pixels_per_point))
+        .collect();
+    // В epaint 0.37 конструктора `PathShape::new` нет: та же структура задаётся литералом
+    // (замкнутый заполненный контур; веер триангуляции растёт из кончика — первой точки).
+    ui.painter().add(egui::Shape::Path(egui::epaint::PathShape {
+        points,
+        closed: true,
+        fill: egui::Color32::WHITE,
+        stroke: egui::Stroke::new(1.0, egui::Color32::BLACK).into(),
+    }));
 }
 
 /// Кнопка «Запись», а пока идёт запись — индикатор и кнопка «Остановить запись».
@@ -467,6 +546,7 @@ fn device_picker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen_cursor;
 
     #[test]
     fn screen_rect_maps_the_area_to_whole_device_pixels() {
@@ -525,6 +605,7 @@ mod tests {
             microphone: None,
             output: None,
             noise_suppression: false,
+            enhanced_noise_suppression: false,
             recording: &IDLE,
             sharing,
             watching,
@@ -549,14 +630,15 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
             ..Default::default()
         };
+        let mut cursor_view = CursorView::default();
         // Первым кадром верхняя панель узнаёт свою высоту и обрезает нижние ряды; смотрим второй.
         ctx.run_ui(input.clone(), |ui| {
-            show(ui, state, picker, screen, &ScreenTarget::default());
+            show(ui, state, picker, screen, &ScreenTarget::default(), &CursorState::default(), &mut cursor_view);
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
         let mut output =
-            ctx.run_ui(input, |ui| actions = show(ui, state, picker, screen, &ScreenTarget::default()));
+            ctx.run_ui(input, |ui| actions = show(ui, state, picker, screen, &ScreenTarget::default(), &CursorState::default(), &mut cursor_view));
         let shapes: Vec<egui::epaint::ClippedShape> = output.shapes.drain(..).collect();
         output.drop_without_applying_deltas();
         let texts = shapes
@@ -602,6 +684,20 @@ mod tests {
         assert_eq!(recorders_line(&[]), "Пишут: —");
         let names = ["Анна".to_string(), "Борис".to_string()];
         assert_eq!(recorders_line(&names), "Пишут: Анна, Борис");
+    }
+
+    #[test]
+    fn enhanced_checkbox_is_enabled_only_with_suppression() {
+        assert!(enhanced_enabled(true, true));
+        assert!(!enhanced_enabled(true, false), "при выключенном «Шумоподавлении» галочка неактивна");
+        assert!(!enhanced_enabled(false, true), "при выключенном микрофоне галочка неактивна");
+    }
+
+    #[test]
+    fn suppression_hint_names_the_working_filter() {
+        assert!(suppression_hint(true, true).contains("DeepFilterNet 3"));
+        assert!(suppression_hint(true, false).contains("RNNoise"));
+        assert!(suppression_hint(false, true).contains("RNNoise"), "без шумоподавления DFN не работает");
     }
 
     #[test]
@@ -706,6 +802,57 @@ mod tests {
         let center = image.center();
         assert!((center.x - 500.0).abs() < 15.0, "по центру области: {image:?}");
         assert!(image.left() >= 0.0 && image.right() <= 1000.0, "не заезжает на правую панель: {image:?}");
+    }
+
+    #[test]
+    fn cursor_is_painted_over_the_frame_rect() {
+        // Курсор в центре кадра 400×300 в области 800×600: рисуется внутри прямоугольника кадра.
+        let ctx = egui::Context::default();
+        let mut anna = row("a", "Анна");
+        anna.screen_on = true;
+        let participants = [row("me", "Я"), anna];
+        let base = state(&participants, &Sharing::Idle, Some("a"));
+        let screen = loaded_screen(&ctx);
+        let mut cursor_view = CursorView::default();
+        let samples = CursorState::default();
+        samples.update("a", screen_cursor::Sample { seq: 1, visible: true, x: 0.5, y: 0.5 }, Instant::now());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input.clone(), |ui| {
+            show(ui, base, &mut SourcePicker::Closed, &screen, &ScreenTarget::default(), &samples, &mut cursor_view);
+        })
+        .drop_without_applying_deltas();
+        let output = ctx.run_ui(input, |ui| {
+            show(ui, base, &mut SourcePicker::Closed, &screen, &ScreenTarget::default(), &samples, &mut cursor_view);
+        });
+        let arrow = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Path(path) if path.closed && path.fill == egui::Color32::WHITE => {
+                Some(egui::Rect::from_points(&path.points))
+            }
+            _ => None,
+        });
+        let arrow = arrow.expect("стрелка курсора нарисована");
+        let frame = image_rect(&output.shapes).expect("кадр нарисован");
+        assert!(arrow.intersects(frame), "курсор внутри кадра: {arrow:?} против {frame:?}");
+        let center = frame.center();
+        assert!((arrow.center().x - center.x).abs() < 20.0, "кончик у центра кадра: {arrow:?}");
+    }
+
+    #[test]
+    fn arrow_outline_is_clockwise_on_screen() {
+        // Тесселлятор epaint реверсирует путь с отрицательной shoelace-площадью — и веер
+        // заливки растёт уже не из кончика, а из первой точки после реверса: белая заливка
+        // лезет за контур по вогнутой выемке. Контракт: точки идут по часовой на экране,
+        // где ось y смотрит вниз, — сумма (x_i·y_{i+1} − x_{i+1}·y_i) по кольцу положительна.
+        let mut area = 0.0;
+        for i in 0..ARROW_OUTLINE.len() {
+            let (x0, y0) = ARROW_OUTLINE[i];
+            let (x1, y1) = ARROW_OUTLINE[(i + 1) % ARROW_OUTLINE.len()];
+            area += x0 * y1 - x1 * y0;
+        }
+        assert!(area > 0.0, "контур стрелки по часовой (y вниз): площадь {area}");
     }
 
     #[test]

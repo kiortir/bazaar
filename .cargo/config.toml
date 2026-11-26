@@ -1,3 +1,13 @@
 # libwebrtc для MSVC собран со статическим CRT: без этого флага линковка под Windows падает (README rust-sdks).
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Локальный пребилд libwebrtc: webrtc-sys-build читает LK_CUSTOM_WEBRTC и берёт
+# каталог как есть (include/ + lib/), иначе скачивает пребилд из сети в scratch.
+# relative = true — путь резолвится от корня воркспейса, поэтому привязки к
+# абсолютному пути машины нет: проект можно переместить, и сборка не сломается.
+#
+# Переменную из этого файла можно перекрыть из окружения (export в shell имеет
+# приоритет) — например, для Linux-сборки указать там linux-пребилд.
+[env]
+LK_CUSTOM_WEBRTC = { value = "webrtc-prebuilt/win-x64-release", relative = true }

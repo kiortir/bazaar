@@ -28,6 +28,8 @@ use livekit::{
 };
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
+use crate::cursor_sender::CursorSender;
+
 const UNAVAILABLE: &str = "захват экрана недоступен на этой системе";
 const NO_FRAME: &str = "захват не отдал ни одного кадра";
 const SOURCE_GONE: &str = "показанный монитор или окно больше не существуют";
@@ -140,8 +142,10 @@ fn prepare_thread() {}
 
 /// Показ своего экрана: захват и опубликованный трек.
 pub struct ScreenShare {
-    /// Поля перечислены в порядке удаления: первым останавливается захват, затем трек.
+    /// Поля capture, cursor, track: `stop` гасит capture → track → cursor до unpublish.
     capture: Capture,
+    /// Отправитель курсора отдельным слоем; гаснет вместе с показом.
+    cursor: CursorSender,
     /// Номер захвата: им сессия узнаёт сообщение потока захвата этого показа.
     id: u64,
     /// Живёт, пока опубликован трек.
@@ -186,8 +190,10 @@ impl ScreenShare {
         .map_err(|error| error.to_string())?;
         // Трек опубликован: с этого момента кадры захвата уходят в него.
         let _ = slot.set(source);
+        // Отправитель курсора: размер кадра без потолка 2560 — по нему опознаётся источник.
+        let cursor = CursorSender::start(local.clone(), target.clone(), size);
         let id = capture.id;
-        Ok(Self { capture, id, track, sid: publication.sid(), label: target.label })
+        Ok(Self { capture, cursor, id, track, sid: publication.sid(), label: target.label })
     }
 
     /// Номер захвата: им сессия узнаёт сообщение потока захвата этого показа.
@@ -200,6 +206,7 @@ impl ScreenShare {
         let sid = self.sid.clone();
         drop(self.capture);
         drop(self.track);
+        drop(self.cursor);
         room.local_participant().unpublish_track(&sid).await.map(|_| ()).map_err(|error| error.to_string())
     }
 }
@@ -329,9 +336,9 @@ fn capturer(kind: CaptureKind) -> Option<DesktopCapturer> {
         CaptureKind::Screen => DesktopCaptureSourceType::Screen,
         CaptureKind::Window => DesktopCaptureSourceType::Window,
     };
-    // Курсор включается в кадр: показывающий указывает им место в документе.
+    // Курсор идёт отдельным слоем: в кадре его нет, позицию и видимость шлёт `cursor_sender`.
     let mut options = DesktopCapturerOptions::new(source_type);
-    options.set_include_cursor(true);
+    options.set_include_cursor(false);
     DesktopCapturer::new(options)
 }
 
