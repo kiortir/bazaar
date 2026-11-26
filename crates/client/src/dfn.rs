@@ -6,6 +6,12 @@
 //! кадры за интерфейс `EnhancedStage`, машина состояний `DfnFilter` ведёт прогрев,
 //! задержку выхода и переходы без щелчков (спека A9, раздел 4).
 
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+
 use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::Array2;
 
@@ -66,6 +72,176 @@ impl DfEngine {
     }
 }
 
+/// Готовность нити к приёму кадров.
+#[derive(Debug)]
+pub(crate) enum StagePoll {
+    /// Модель ещё создаётся: кадры нити не отдавать (спека A9, таблица состояний).
+    Building,
+    /// Модель готова: кадры можно подавать.
+    Ready,
+    /// Нить сообщила об ошибке или умерла.
+    Failed(String),
+}
+
+/// Ответ нити на поданный кадр.
+#[derive(Debug)]
+pub(crate) enum StageReply {
+    /// Выход фильтра для кадра, поданного тремя вызовами раньше.
+    Frame([i16; FRAME]),
+    /// Нить сообщила об ошибке или умерла.
+    Failed(String),
+}
+
+/// Нить улучшенного шумоподавления за интерфейсом: рабочая (с моделью) или подмена в тестах.
+pub(crate) trait EnhancedStage {
+    /// Спрашивает о готовности модели: состояние «Создание модели» → «Прогрев».
+    fn poll(&mut self) -> StagePoll;
+    /// Подаёт кадр на вход нити, ничего не ожидая.
+    fn feed(&mut self, frame: &[i16; FRAME]);
+    /// Дожидается выхода для кадра, поданного тремя вызовами раньше. Блокировка — на время
+    /// обработки кадра нитью (0,43–0,53 мс, максимум 2,7 мс в release), меньше такта захвата.
+    fn take(&mut self) -> StageReply;
+    /// Останавливает нить: память модели освобождается (спека A9, раздел 4).
+    fn shutdown(self: Box<Self>);
+}
+
+/// Рабочая нить: модель создаётся в ней самой и живёт, пока нить не остановлена.
+/// Первые 103 выхода выбрасываются: 100 кадров прогрева и 3 кадра отставания выхода.
+pub(crate) struct ThreadStage {
+    input: std::sync::mpsc::Sender<[i16; FRAME]>,
+    output: std::sync::mpsc::Receiver<[i16; FRAME]>,
+    ready: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl ThreadStage {
+    /// Запускает нить и сразу возвращается: модель создаётся в нити (0,11–0,19 с в release).
+    pub(crate) fn spawn() -> Box<dyn EnhancedStage> {
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        let (output_tx, output_rx) = std::sync::mpsc::channel();
+        let ready = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None));
+        // Клоны уходят в нить: оригиналы остаются в `ThreadStage` (`move`-замыкание
+        // забрало бы их целиком, и структура не собралась бы).
+        let (thread_ready, thread_error) = (ready.clone(), error.clone());
+        std::thread::Builder::new()
+            .name("dfn".to_string())
+            .spawn(move || thread_body(input_rx, output_tx, thread_ready, thread_error))
+            .expect("нить DFN запускается");
+        Box::new(Self { input: input_tx, output: output_rx, ready, error })
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.error.lock().expect("мьютекс ошибки не отравлен").take()
+    }
+}
+
+/// Тело нити: ничего, кроме модели. Умирает вместе с каналом кадров (`shutdown`).
+fn thread_body(
+    input: std::sync::mpsc::Receiver<[i16; FRAME]>,
+    output: std::sync::mpsc::Sender<[i16; FRAME]>,
+    ready: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+) {
+    let mut engine = match DfEngine::new() {
+        Ok(engine) => engine,
+        Err(message) => {
+            *error.lock().expect("мьютекс ошибки не отравлен") = Some(message);
+            return;
+        }
+    };
+    ready.store(true, Ordering::Relaxed);
+    let mut received = 0usize;
+    while let Ok(frame) = input.recv() {
+        match engine.process(&frame) {
+            Ok(enhanced) => {
+                received += 1;
+                // Прогрев (100 кадров) и отставание выхода (3 кадра): выход подачи N
+                // уходит на вызове N + 3, выходы прогрева выбрасываются.
+                if received > WARMUP_FRAMES + LAG_FRAMES {
+                    let _ = output.send(enhanced);
+                }
+            }
+            Err(message) => {
+                *error.lock().expect("мьютекс ошибки не отравлен") = Some(message);
+                return;
+            }
+        }
+    }
+}
+
+impl EnhancedStage for ThreadStage {
+    fn poll(&mut self) -> StagePoll {
+        if let Some(message) = self.take_error() {
+            return StagePoll::Failed(message);
+        }
+        if self.ready.load(Ordering::Relaxed) {
+            StagePoll::Ready
+        } else {
+            StagePoll::Building
+        }
+    }
+
+    fn feed(&mut self, frame: &[i16; FRAME]) {
+        // Ошибка отправки означает мёртвую нить — её увидит `poll` или `take`.
+        let _ = self.input.send(*frame);
+    }
+
+    fn take(&mut self) -> StageReply {
+        if let Some(message) = self.take_error() {
+            return StageReply::Failed(message);
+        }
+        match self.output.recv_timeout(Duration::from_secs(2)) {
+            Ok(enhanced) => StageReply::Frame(enhanced),
+            // Нить умерла (в том числе паника модели) или перестала отвечать: тракт
+            // вернётся на RNNoise, а не зависнет.
+            Err(_) => StageReply::Failed(
+                self.take_error()
+                    .unwrap_or_else(|| "нить улучшенного шумоподавления не отвечает".to_string()),
+            ),
+        }
+    }
+
+    fn shutdown(self: Box<Self>) {
+        // Падение отправителя завершает `recv` нити, модель роняется вместе с ней.
+    }
+}
+
+/// Подмена для тестов: выполняет контракт стадии без нити и модели — очередь, первые
+/// 100 выходов выброшены, выход отстаёт на 3 подачи. Выход — тот же поданный кадр,
+/// поэтому тесты машин состояний идут на предсказуемом материале (спека A9, раздел 9).
+#[cfg(test)]
+pub(crate) struct FakeStage {
+    queue: std::collections::VecDeque<[i16; FRAME]>,
+    fed: usize,
+}
+
+#[cfg(test)]
+impl FakeStage {
+    pub(crate) fn new() -> Box<dyn EnhancedStage> {
+        Box::new(Self { queue: std::collections::VecDeque::new(), fed: 0 })
+    }
+}
+
+#[cfg(test)]
+impl EnhancedStage for FakeStage {
+    fn poll(&mut self) -> StagePoll {
+        StagePoll::Ready
+    }
+
+    fn feed(&mut self, frame: &[i16; FRAME]) {
+        self.queue.push_back(*frame);
+        self.fed += 1;
+    }
+
+    fn take(&mut self) -> StageReply {
+        debug_assert!(self.fed > WARMUP_FRAMES, "машина не должна забирать выходы прогрева");
+        StageReply::Frame(self.queue.pop_front().expect("выход после прогрева есть"))
+    }
+
+    fn shutdown(self: Box<Self>) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +280,32 @@ mod tests {
         let frame: [i16; FRAME] = std::array::from_fn(|i| ((i % 100) * 300) as i16 - 15_000);
         let enhanced = engine.process(&frame).expect("кадр обработался");
         assert_eq!(enhanced.len(), FRAME);
+    }
+
+    #[test]
+    fn thread_stage_answers_frame_per_frame_after_warmup() {
+        use std::thread::sleep;
+        let mut stage = ThreadStage::spawn();
+        // Модель создаётся в нити: poll показывает «Building», затем «Ready».
+        let mut polls = 0;
+        while matches!(stage.poll(), StagePoll::Building) {
+            polls += 1;
+            assert!(polls < 2000, "модель не создалась за {polls} опросов");
+            sleep(Duration::from_millis(10));
+        }
+        // 106 подач: выходы идут кадр на кадр, начиная с подачи 103 (прогрев + отставание),
+        // то есть ровно 106 − 103 = 3 выхода. Содержимое проверяет живая приёмка — модель
+        // маскирует синтетические маркеры.
+        let frame = [16_000i16; FRAME];
+        for _ in 0..106 {
+            stage.feed(&frame);
+        }
+        for _ in 0..3 {
+            match stage.take() {
+                StageReply::Frame(_) => {}
+                StageReply::Failed(message) => panic!("нить сообщила об ошибке: {message}"),
+            }
+        }
+        stage.shutdown();
     }
 }
