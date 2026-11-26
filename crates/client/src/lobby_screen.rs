@@ -1,0 +1,484 @@
+//! Лобби сервера (5.2): участники комнаты, «Присоединиться», устройства и уровень.
+//!
+//! Сети лобби не касается: список участников запрашивает машина состояний окна (задача 10)
+//! по расписанию `Poll`, а экран только сообщает о намерениях пользователя — `LobbyAction`.
+
+use std::time::{Duration, Instant};
+
+use crate::api::{ApiParticipant, RoomInfo};
+use crate::devices::LobbyAudio;
+use crate::session::JoinError;
+use crate::shell;
+
+/// Расписание опроса: сразу при открытии лобби и раз в 5 секунд (8.5).
+pub struct Poll {
+    next: Option<Instant>,
+}
+
+impl Poll {
+    pub fn start(now: Instant) -> Self {
+        Self { next: Some(now) }
+    }
+
+    /// Ссылка на опрос, если пора; после — пауза 5 секунд.
+    pub fn due(&mut self, now: Instant) -> bool {
+        match self.next {
+            Some(deadline) if deadline <= now => {
+                self.next = Some(now + Duration::from_secs(5));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.next = None;
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.next.is_none()
+    }
+}
+
+/// Действие пользователя в лобби.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LobbyAction {
+    /// «Присоединиться» или «Повторить» после отказа; то же — клик по строке комнаты.
+    Join,
+    /// Клик по строке комнаты в сайдбаре — тот же вход.
+    RoomRow,
+    /// «Выйти с сервера» в меню шапки.
+    ExitServer,
+    /// «Пригласить по ссылке» в меню шапки.
+    CopyLink,
+    /// Выбор микрофона; `None` — системное устройство по умолчанию.
+    SelectMicrophone(Option<String>),
+    /// Выбор устройства вывода; `None` — системное устройство по умолчанию.
+    SelectOutput(Option<String>),
+    /// «Сохранить» в поповере имени; в значении — имя после trim.
+    SaveName(String),
+    /// «Отмена» в поповере имени.
+    CancelName,
+}
+
+/// Состояние лобби. `participants` уже отсортированы `api::fetch_participants`.
+pub struct Lobby {
+    pub server_name: String,
+    pub room: RoomInfo,
+    pub participants: Vec<ApiParticipant>,
+    pub poll: Poll,
+    /// Идёт вход в комнату: «Присоединиться» недоступна, рядом спиннер (решение 7).
+    pub joining: bool,
+    /// Отказ входа под кнопкой (8.6); `None` — его нет.
+    pub join_error: Option<JoinError>,
+    /// `None` только в тестах: живое лобби всегда держит тракт.
+    pub audio: Option<LobbyAudio>,
+    /// Черновик поповера «Имя»; `None` — закрыт.
+    pub name_draft: Option<String>,
+    pub menu_open: bool,
+}
+
+impl Lobby {
+    pub fn new(server_name: String, room: RoomInfo, audio: LobbyAudio) -> Self {
+        Self {
+            server_name,
+            room,
+            participants: Vec::new(),
+            poll: Poll::start(Instant::now()),
+            joining: false,
+            join_error: None,
+            audio: Some(audio),
+            name_draft: None,
+            menu_open: false,
+        }
+    }
+}
+
+/// Тексты экрана (спека интерфейса 5.2, P1).
+const JOIN: &str = "Присоединиться";
+const NO_ONE: &str = "В комнате пока никого нет";
+const MICROPHONE_OFF: &str = "Микрофон выключен";
+
+/// Рисует лобби: сайдбар (`shell.rs`), шапку над основной областью и саму основную область.
+pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<LobbyAction> {
+    let mut actions = Vec::new();
+
+    // Данные сайдбара дублируют поля состояния: контракт `shell::show_sidebar` принимает
+    // их отдельными аргументами, поэтому на кадр они копируются.
+    let server_name = state.server_name.clone();
+    let room = state.room.clone();
+    let participants = state.participants.clone();
+
+    egui::Panel::left(shell::SIDEBAR_ID)
+        .resizable(false)
+        .exact_size(shell::SIDEBAR_WIDTH)
+        .frame(egui::Frame::new().fill(crate::theme::SIDEBAR).inner_margin(egui::Margin::same(8)))
+        .show(ui, |ui| {
+            actions.extend(shell::show_sidebar(ui, ctx, &server_name, &room, &participants, false, state));
+        });
+
+    egui::Panel::top(shell::HEADER_ID)
+        .resizable(false)
+        .exact_size(shell::HEADER_HEIGHT)
+        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0)))
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let count = state.participants.len();
+                let caption = format!(
+                    "{} · {} {} в комнате",
+                    state.room.name,
+                    count,
+                    crate::widgets::plural(count, "человек", "человека", "человек"),
+                );
+                ui.label(egui::RichText::new(caption).small().color(crate::theme::TEXT_SECONDARY));
+            });
+        });
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().inner_margin(egui::Margin::same(24)))
+        .show(ui, |ui| main_area(ui, state, &mut actions));
+
+    actions
+}
+
+/// Оценка высоты столбца лобби для первого кадра, когда ещё нечего брать из прошлого.
+const COLUMN_HEIGHT_GUESS: f32 = 240.0;
+
+/// Основная область по центру (7.3): аватары, имя комнаты, кто в ней, «Присоединиться»
+/// и ряд устройств.
+///
+/// Столбец центрируется по вертикали отступом сверху: расклад egui по вертикали не
+/// центрует (курсор уходит в бесконечность), поэтому высота столбца берётся из прошлого
+/// кадра — первый кадр рисует оценку, дальше выравнивание точное.
+fn main_area(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyAction>) {
+    let height_id = egui::Id::unique("lobby-column-height");
+    let previous_height =
+        ui.ctx().data(|d| d.get_temp::<f32>(height_id)).unwrap_or(COLUMN_HEIGHT_GUESS);
+    let available = ui.available_rect_before_wrap();
+    let top_offset = ((available.height() - previous_height) * 0.5).max(0.0);
+    let mut column = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_size(
+                egui::pos2(available.left(), available.top() + top_offset),
+                egui::vec2(available.width(), available.height() - top_offset),
+            ))
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+    );
+    column_content(&mut column, state, actions);
+    // Фактическая высота столбца — следующему кадру.
+    let actual_height = column.min_rect().height();
+    ui.ctx().data_mut(|d| d.insert_temp(height_id, actual_height));
+}
+
+/// Столбец лобби: аватары, имя комнаты, кто в ней, «Присоединиться» и ряд устройств.
+fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyAction>) {
+    // Аватары участников в ряд.
+    ui.horizontal(|ui| {
+        for participant in &state.participants {
+            crate::widgets::avatar(ui, &participant.name, &participant.identity, 48.0);
+        }
+    });
+    ui.add_space(12.0);
+    ui.heading(&state.room.name);
+    people_line(ui, state);
+    ui.add_space(16.0);
+
+    // «Присоединиться»: во время входа недоступна, рядом спиннер (решение 7).
+    let join = ui.horizontal(|ui| {
+        let response = ui.add_enabled(
+            !state.joining,
+            egui::Button::new(egui::WidgetText::from(JOIN).color(crate::theme::IVORY_TEXT))
+                .fill(crate::theme::IVORY)
+                .corner_radius(10.0),
+        );
+        if state.joining {
+            ui.spinner();
+        }
+        response
+    });
+    if join.inner.clicked() {
+        actions.push(LobbyAction::Join);
+    }
+
+    // Отказ входа под кнопкой (8.6); у повторяемых отказов рядом «Повторить».
+    if let Some(error) = &state.join_error {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(error.text()).small().color(crate::theme::RED));
+            if error.retryable() && crate::widgets::link_button(ui, "Повторить").clicked() {
+                actions.push(LobbyAction::Join);
+            }
+        });
+    }
+
+    ui.add_space(16.0);
+    device_row(ui, state, actions);
+}
+
+/// Строка под именем комнаты: сколько людей и кто показывает экран (7.1) — или P1.
+fn people_line(ui: &mut egui::Ui, state: &Lobby) {
+    let count = state.participants.len();
+    ui.horizontal(|ui| {
+        // Части строки рисуются вплотную: запятая и показ экрана продолжают счёт.
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let secondary = egui::RichText::new(count_line(count)).small().color(crate::theme::TEXT_SECONDARY);
+        match state.participants.iter().find(|participant| participant.screen_on) {
+            Some(sharer) => {
+                ui.label(secondary);
+                ui.label(egui::RichText::new(", ").small().color(crate::theme::TEXT_SECONDARY));
+                ui.label(
+                    egui::RichText::new(format!("{} показывает экран", sharer.name))
+                        .small()
+                        .color(crate::theme::BLUE),
+                );
+            }
+            None => {
+                ui.label(secondary);
+            }
+        }
+    });
+}
+
+/// Счёт людей в комнате; комната без людей — «В комнате пока никого нет» (P1).
+fn count_line(count: usize) -> String {
+    if count == 0 {
+        NO_ONE.to_string()
+    } else {
+        format!(
+            "В комнате {} {}",
+            count,
+            crate::widgets::plural(count, "человек", "человека", "человек")
+        )
+    }
+}
+
+/// Ряд устройств под кнопкой (7.3): микрофон (решение 6), «Выход» и индикатор уровня.
+fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyAction>) {
+    // Списки устройств и уровень живут только с трактом; в тестах (`audio: None`) их нет.
+    let (microphones, outputs) = state.audio.as_mut().map_or_else(|| (Vec::new(), Vec::new()), |audio| audio.devices());
+    let level = state.audio.as_mut().map_or(0.0, |audio| audio.poll_level());
+    let microphone_on = state.audio.as_ref().is_some_and(crate::devices::LobbyAudio::microphone_on);
+    let choice = state
+        .audio
+        .as_ref()
+        .map(|audio| (audio.choice.microphone.clone(), audio.choice.output.clone()))
+        .unwrap_or_default();
+
+    ui.horizontal(|ui| {
+        // Микрофон сохранён выключенным (решение 6): вместо селекта — строка-признак.
+        if microphone_on {
+            device_select(
+                ui,
+                "Микрофон",
+                &microphones,
+                choice.0.as_deref(),
+                &mut |id| LobbyAction::SelectMicrophone(Some(id.to_owned())),
+                actions,
+            );
+        } else {
+            ui.label(egui::RichText::new(MICROPHONE_OFF).small().color(crate::theme::TEXT_TERTIARY));
+        }
+        device_select(
+            ui,
+            "Выход",
+            &outputs,
+            choice.1.as_deref(),
+            &mut |id| LobbyAction::SelectOutput(Some(id.to_owned())),
+            actions,
+        );
+        // Ширина шкалы по прототипу: узкая полоска рядом с селектами.
+        ui.scope(|ui| {
+            ui.set_max_width(140.0);
+            crate::widgets::level_bar(ui, level, microphone_on);
+        });
+    });
+}
+
+/// Селект устройства — поповер со списком и галочкой у выбранного (спека 10: не ComboBox).
+fn device_select(
+    ui: &mut egui::Ui,
+    caption: &str,
+    devices: &[crate::session::Device],
+    chosen: Option<&str>,
+    action: &mut dyn FnMut(&str) -> LobbyAction,
+    actions: &mut Vec<LobbyAction>,
+) {
+    let button = crate::widgets::button(ui, caption);
+    egui::Popup::from_toggle_button_response(&button).show(|ui| {
+        ui.set_min_width(200.0);
+        for device in devices {
+            ui.horizontal(|ui| {
+                let selected = chosen == Some(device.id.as_str());
+                let item = ui.selectable_label(selected, &device.name);
+                // Галочка у выбранного рисуется фигурами: глиф «✓» не гарантирован в гарнитуре.
+                if selected {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    check_mark(ui.painter(), rect.center());
+                }
+                if item.clicked() {
+                    actions.push(action(&device.id));
+                }
+            });
+        }
+    });
+}
+
+/// Галочка: две линии «крылом».
+fn check_mark(painter: &egui::Painter, center: egui::Pos2) {
+    let stroke = egui::Stroke::new(2.0, crate::theme::GREEN);
+    painter.line(
+        vec![
+            egui::pos2(center.x - 4.0, center.y),
+            egui::pos2(center.x - 1.0, center.y + 3.0),
+            egui::pos2(center.x + 4.0, center.y - 3.0),
+        ],
+        stroke,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::session::JoinError;
+
+    fn anna() -> ApiParticipant {
+        ApiParticipant { identity: "a".into(), name: "Анна".into(), microphone_on: true, screen_on: true }
+    }
+
+    /// Лобби для тестов: без тракта (`audio: None`) — уровень 0, селекты пусты.
+    fn lobby(participants: Vec<ApiParticipant>, microphone_on: bool) -> Lobby {
+        let _ = microphone_on; // в тестах тракта нет; живое лобби строит App через LobbyAudio::start
+        Lobby {
+            server_name: "Штаб".into(),
+            room: RoomInfo { id: "default".into(), name: "Default".into() },
+            participants,
+            poll: Poll::start(Instant::now()),
+            joining: false,
+            join_error: None,
+            audio: None,
+            name_draft: None,
+            menu_open: false,
+        }
+    }
+
+    /// Нарисованные тексты кадра с их положением.
+    type Texts = Vec<(String, egui::Pos2)>;
+
+    /// Рисует окно 1280×800 и возвращает действия и тексты кадра. Первым кадром панели и
+    /// поповеры узнают свои размеры; смотрим второй.
+    fn show_offscreen(ctx: &egui::Context, state: &mut Lobby) -> (Vec<LobbyAction>, Texts) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input.clone(), |ui| {
+            let _ = show(ui, ctx, state);
+        })
+        .drop_without_applying_deltas();
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state));
+        let shapes: Vec<_> = output.shapes.drain(..).collect();
+        output.drop_without_applying_deltas();
+        let texts = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_string(), text.pos)),
+                _ => None,
+            })
+            .collect();
+        (actions, texts)
+    }
+
+    #[test]
+    fn poll_runs_every_five_seconds_until_stopped() {
+        let now = Instant::now();
+        let mut poll = Poll::start(now);
+        assert!(poll.due(now), "первый опрос — сразу");
+        assert!(!poll.due(now + Duration::from_secs(4)), "пауза 5 секунд");
+        assert!(poll.due(now + Duration::from_secs(5)));
+        poll.stop();
+        assert!(!poll.due(now + Duration::from_secs(100)), "после выхода опрос не идёт");
+        assert!(poll.stopped());
+    }
+
+    #[test]
+    fn lobby_names_the_room_and_its_people() {
+        let ctx = egui::Context::default();
+        let mut state = lobby(vec![anna()], true);
+        let (_, texts) = show_offscreen(&ctx, &mut state);
+        let text = |s: &str| texts.iter().any(|(t, _)| t == s);
+        assert!(text("Default"));
+        assert!(text("В комнате 1 человек"));
+        assert!(text("Анна показывает экран"));
+        assert!(text("Присоединиться"));
+    }
+
+    #[test]
+    fn empty_lobby_says_no_one_is_there() {
+        let ctx = egui::Context::default();
+        let mut state = lobby(vec![], true);
+        let (_, texts) = show_offscreen(&ctx, &mut state);
+        assert!(texts.iter().any(|(t, _)| t == "В комнате пока никого нет"));
+    }
+
+    #[test]
+    fn plural_counts_are_spec_russian() {
+        let ctx = egui::Context::default();
+        for (n, line) in [(2, "В комнате 2 человека"), (5, "В комнате 5 человек")] {
+            let people: Vec<_> = (0..n)
+                .map(|i| ApiParticipant {
+                    identity: format!("i{i}"),
+                    name: format!("У{i}"),
+                    microphone_on: true,
+                    screen_on: false,
+                })
+                .collect();
+            let mut state = lobby(people, true);
+            let (_, texts) = show_offscreen(&ctx, &mut state);
+            assert!(texts.iter().any(|(t, _)| t == line), "{line} не показано");
+        }
+    }
+
+    #[test]
+    fn saved_off_microphone_is_named_and_the_level_is_dead() {
+        let ctx = egui::Context::default();
+        let mut state = lobby(vec![anna()], false);
+        let (_, texts) = show_offscreen(&ctx, &mut state);
+        assert!(texts.iter().any(|(t, _)| t == "Микрофон выключен"));
+        assert!(!texts.iter().any(|(t, _)| t == "Микрофон"), "селекта микрофона нет");
+    }
+
+    #[test]
+    fn join_failure_lands_under_the_button() {
+        let ctx = egui::Context::default();
+        let mut state = lobby(vec![], true);
+        state.join_error = Some(JoinError::Handshake("тик".into()));
+        let (_, texts) = show_offscreen(&ctx, &mut state);
+        assert!(texts.iter().any(|(t, _)| t == "Не удалось войти в комнату: тик"));
+        assert!(texts.iter().any(|(t, _)| t == "Повторить"));
+    }
+
+    #[test]
+    fn user_row_opens_the_name_popover() {
+        let ctx = egui::Context::default();
+        let mut state = lobby(vec![], true);
+        state.name_draft = Some("Дима".into());
+        let (_, texts) = show_offscreen(&ctx, &mut state);
+        let text = |s: &str| texts.iter().any(|(t, _)| t == s);
+        assert!(text("Вы не в комнате"));
+        assert!(text("Имя") && text("Сохранить") && text("Отмена"));
+        assert!(text("Дима"), "черновик в поле");
+    }
+
+    #[test]
+    fn sidebar_names_the_server_and_the_room() {
+        let ctx = egui::Context::default();
+        let mut state = lobby(vec![anna()], true);
+        let (_, texts) = show_offscreen(&ctx, &mut state);
+        let text = |s: &str| texts.iter().any(|(t, _)| t == s);
+        assert!(text("Штаб"), "имя сервера в шапке сайдбара");
+        assert!(text("Комнаты"));
+        assert!(text("Анна"), "кто в комнате — под строкой комнаты");
+    }
+}

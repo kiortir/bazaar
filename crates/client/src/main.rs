@@ -12,6 +12,9 @@ mod dfn;
 // Временно, до задачи 10: экран «Добавить сервер» ещё не подключён.
 #[allow(dead_code)]
 mod link_check;
+// Временно, до задачи 10: лобби ещё не подключено.
+#[allow(dead_code)]
+mod lobby_screen;
 mod mic_tract;
 mod audio_stats;
 mod recording_indicator;
@@ -24,6 +27,9 @@ mod session;
 // Временно, до задачи 10: экран «Ваши серверы» ещё не подключён.
 #[allow(dead_code)]
 mod servers_screen;
+// Временно, до задачи 10: лобби ещё не подключено.
+#[allow(dead_code)]
+mod shell;
 mod start_screen;
 // Временно, до задачи 10: тема и виджеты ещё не подключены к экранам.
 #[allow(dead_code)]
