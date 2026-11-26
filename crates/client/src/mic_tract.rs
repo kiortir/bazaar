@@ -136,6 +136,7 @@ async fn run_tract(
     failures: UnboundedSender<String>,
 ) {
     let mut denoise = DenoiseState::new();
+    let mut autogain = AutoGain::new();
     let mut assembler = FrameAssembler::default();
     loop {
         tokio::select! {
@@ -168,7 +169,8 @@ async fn run_tract(
                 Some(samples) => {
                     assembler.push(&samples);
                     while let Some(frame) = assembler.next_frame() {
-                        let processed = process_frame(&frame, noise_suppression, &mut denoise);
+                        let mut processed = process_frame(&frame, noise_suppression, &mut denoise);
+                        autogain.process(&mut processed);
                         let audio = AudioFrame {
                             data: processed.clone().into(),
                             sample_rate: RATE,
@@ -242,6 +244,60 @@ pub(crate) fn process_frame(frame: &[i16; 480], enabled: bool, denoise: &mut Den
     output.iter().map(|&sample| pcm_i16(sample)).collect()
 }
 
+/// Целевой уровень речи, RMS в масштабе 16-бит PCM (≈ −26 dBFS).
+const TARGET_RMS: f32 = 1600.0;
+/// Потолок усиления (+24 дБ); ослабления нет, кроме защиты от клиппинга.
+const MAX_GAIN: f32 = 16.0;
+/// Пол усиления: тише цели речь не ослабляется.
+const MIN_GAIN: f32 = 1.0;
+/// Скорость сглаживания RMS речи (≈330 мс) — экспоненциальное среднее по речевым кадрам.
+const RMS_ALPHA: f32 = 0.03;
+/// Порог речевого кадра, RMS (≈ −58 dBFS): тише — пауза, состояние не меняется.
+const SILENCE_RMS: f32 = 40.0;
+/// Максимальное движение усиления за кадр 10 мс (±0,26 дБ) — без скачков внутри слова.
+const GAIN_STEP: f32 = 1.03;
+/// Потолок пика кадра: усиление ограничивается так, чтобы пик не превысил это значение.
+const DE_CLIP_PEAK: f32 = 30000.0;
+
+/// Стадия автогейна тракта микрофона: заменяет выключенный AGC SDK для тихих
+/// микрофонов. Работает всегда (без переключателя): речевые кадры экспоненциально
+/// сглаживаются в `speech_rms`, усиление подтягивает речь к `TARGET_RMS`, движение
+/// усиления ограничено, громкие кадры дополнительно ограничены защитой от клиппинга.
+pub(crate) struct AutoGain {
+    /// Текущее усиление (применяется с поправкой на пик кадра).
+    gain: f32,
+    /// Сглаженный RMS речи; 0 — речевых кадров ещё не было.
+    speech_rms: f32,
+}
+
+impl AutoGain {
+    pub(crate) fn new() -> Self {
+        Self { gain: 1.0, speech_rms: 0.0 }
+    }
+
+    /// Обрабатывает кадр на месте: обновляет оценку речи и усиление, применяет усиление.
+    pub(crate) fn process(&mut self, frame: &mut [i16]) {
+        let rms = (frame.iter().map(|&s| (s as f32).powi(2)).sum::<f32>() / frame.len() as f32).sqrt();
+        if rms > SILENCE_RMS {
+            // Первый речевой кадр инициализирует оценку, чтобы не тянуть её от нуля.
+            self.speech_rms = if self.speech_rms == 0.0 { rms } else { self.speech_rms + (rms - self.speech_rms) * RMS_ALPHA };
+            let desired = (TARGET_RMS / self.speech_rms).clamp(MIN_GAIN, MAX_GAIN);
+            // Усиление движется к желаемому не быстрее GAIN_STEP раз за кадр, в обе стороны.
+            self.gain = if desired > self.gain {
+                (self.gain * GAIN_STEP).min(desired)
+            } else {
+                (self.gain / GAIN_STEP).max(desired)
+            };
+        }
+        // Тише порога — пауза: оценка речи и усиление не меняются.
+        let peak = frame.iter().map(|&s| f32::from(s).abs()).fold(1.0f32, f32::max);
+        let applied = self.gain.min(DE_CLIP_PEAK / peak);
+        for sample in frame.iter_mut() {
+            *sample = pcm_i16(f32::from(*sample) * applied);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +346,107 @@ mod tests {
         let frame = [0i16; 480];
         let mut denoise = DenoiseState::new();
         assert!(process_frame(&frame, true, &mut denoise).iter().all(|&sample| sample == 0));
+    }
+
+    /// Синусоида 440 Гц с заданной амплитудой — кадр на 480 отсчётов (10 мс при 48 кГц).
+    fn sine_frame(amp: f64) -> [i16; 480] {
+        std::array::from_fn(|i| (amp * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48000.0).sin()) as i16)
+    }
+
+    /// Среднеквадратичный уровень кадра.
+    fn rms(frame: &[i16]) -> f32 {
+        (frame.iter().map(|&s| (s as f32).powi(2)).sum::<f32>() / frame.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn quiet_speech_is_brought_toward_target() {
+        // Синтетическая «тихая речь» RMS ≈ 200: автогейн должен подтянуть её к цели 1600.
+        let mut autogain = AutoGain::new();
+        let frame = sine_frame(283.0);
+        let mut out_rms = 0.0f32;
+        for step in 0..400 {
+            let mut out = frame.to_vec();
+            autogain.process(&mut out);
+            if step >= 300 {
+                out_rms += rms(&out);
+            }
+        }
+        out_rms /= 100.0;
+        assert!((800.0..=2400.0).contains(&out_rms), "RMS выхода {out_rms} вне 800…2400");
+    }
+
+    #[test]
+    fn loud_speech_is_not_amplified_and_not_clipped() {
+        // Громкая речь RMS ≈ 3000: усиление остаётся ≈ 1, клиппинга нет.
+        let mut autogain = AutoGain::new();
+        let frame = sine_frame(4243.0);
+        let mut out_rms = 0.0f32;
+        let mut peak = 0i32;
+        for _ in 0..200 {
+            let mut out = frame.to_vec();
+            autogain.process(&mut out);
+            out_rms += rms(&out);
+            peak = peak.max(out.iter().map(|&s| s as i32).max().unwrap_or(0));
+        }
+        out_rms /= 200.0;
+        assert!(peak <= 32767, "пик выхода {peak} превысил диапазон");
+        assert!((2800.0..=3400.0).contains(&out_rms), "RMS выхода {out_rms} вне 2800…3400");
+    }
+
+    #[test]
+    fn silence_does_not_move_the_gain() {
+        // 100 кадров тишины: усиление не поднимается, выход — нули; затем речевой кадр
+        // проходит почти без усиления (тишина усиление не подняла).
+        let mut autogain = AutoGain::new();
+        let silence = [0i16; 480];
+        for _ in 0..100 {
+            let mut out = silence.to_vec();
+            autogain.process(&mut out);
+            assert!(out.iter().all(|&s| s == 0), "тишина должна остаться тишиной");
+        }
+        assert!(autogain.gain < 1.01, "тишина подняла усиление до {}", autogain.gain);
+        let speech = sine_frame(1600.0 * std::f32::consts::SQRT_2 as f64); // RMS ≈ 1600
+        let mut out = speech.to_vec();
+        autogain.process(&mut out);
+        let gain_applied = rms(&out) / rms(&speech);
+        assert!(gain_applied < 1.05, "усиление речевого кадра {gain_applied} заметно больше 1");
+    }
+
+    #[test]
+    fn de_clip_limits_the_gain_on_loud_frames() {
+        // Прогрев на тихой речи поднимает усиление; затем кадр с пиком 31000 — защита
+        // от клиппинга ограничивает усиление, выход не задвоен и не порезан в ноль.
+        let mut autogain = AutoGain::new();
+        let quiet = sine_frame(283.0);
+        for _ in 0..200 {
+            let mut out = quiet.to_vec();
+            autogain.process(&mut out);
+        }
+        assert!(autogain.gain > 1.5, "прогрев не поднял усиление ({})", autogain.gain);
+        let loud = sine_frame(31000.0); // пик ≈ 31000
+        let mut out = loud.to_vec();
+        autogain.process(&mut out);
+        let peak = out.iter().map(|&s| s as i32).max().unwrap_or(0);
+        assert!(peak <= 32767, "пик выхода {peak} превысил диапазон");
+        assert!(peak >= 28000, "пик выхода {peak} порезан в ноль");
+    }
+
+    #[test]
+    fn gain_is_capped_at_the_ceiling() {
+        // Очень тихая речь RMS ≈ 60: усиление упирается в потолок 16.0, выше не растёт.
+        let mut autogain = AutoGain::new();
+        let frame = sine_frame(85.0);
+        let mut out_rms = 0.0f32;
+        for step in 0..400 {
+            let mut out = frame.to_vec();
+            autogain.process(&mut out);
+            if step >= 300 {
+                out_rms += rms(&out);
+            }
+        }
+        out_rms /= 100.0;
+        assert_eq!(autogain.gain, 16.0, "усиление {} не упёрлось в потолок", autogain.gain);
+        assert!((800.0..=1100.0).contains(&out_rms), "RMS выхода {out_rms} вне 800…1100");
     }
 
     #[test]
