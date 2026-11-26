@@ -65,6 +65,9 @@ pub enum LobbyAction {
 pub struct Lobby {
     pub server_name: String,
     pub room: RoomInfo,
+    /// Имя пользователя: строка пользователя сайдбара и черновик поповера «Имя»
+    /// стартуют с него.
+    pub user_name: String,
     pub participants: Vec<ApiParticipant>,
     pub poll: Poll,
     /// Идёт вход в комнату: «Присоединиться» недоступна, рядом спиннер (решение 7).
@@ -79,10 +82,13 @@ pub struct Lobby {
 }
 
 impl Lobby {
-    pub fn new(server_name: String, room: RoomInfo, audio: LobbyAudio) -> Self {
+    /// Живое лобби строит машина состояний (задача 10): `Lobby::new(server_name, room,
+    /// audio, user_name)`.
+    pub fn new(server_name: String, room: RoomInfo, audio: LobbyAudio, user_name: String) -> Self {
         Self {
             server_name,
             room,
+            user_name,
             participants: Vec::new(),
             poll: Poll::start(Instant::now()),
             joining: false,
@@ -135,7 +141,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
         });
 
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().inner_margin(egui::Margin::same(24)))
+        .frame(egui::Frame::new().fill(crate::theme::MAIN).inner_margin(egui::Margin::same(24)))
         .show(ui, |ui| main_area(ui, state, &mut actions));
 
     actions
@@ -352,6 +358,7 @@ mod tests {
         Lobby {
             server_name: "Штаб".into(),
             room: RoomInfo { id: "default".into(), name: "Default".into() },
+            user_name: "Дима".into(),
             participants,
             poll: Poll::start(Instant::now()),
             joining: false,

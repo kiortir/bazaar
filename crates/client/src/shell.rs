@@ -24,6 +24,7 @@ const USER_ROW: f32 = 44.0;
 
 /// Тексты сайдбара (спека интерфейса 5.3, P2).
 const ROOMS: &str = "Комнаты";
+const ADD_ROOM_HINT: &str = "В первой версии одна комната";
 const NOT_IN_ROOM: &str = "Вы не в комнате";
 const INVITE_LINK: &str = "Пригласить по ссылке";
 const EXIT_SERVER: &str = "Выйти с сервера";
@@ -53,8 +54,18 @@ pub fn show_sidebar(
         actions.extend(show_server_menu(&header, lobby));
 
         ui.add_space(14.0);
-        // Раздел «Комнаты» подписью строчными 13 px.
-        ui.label(egui::RichText::new(ROOMS).small().color(theme::TEXT_TERTIARY));
+        // Раздел «Комнаты» подписью строчными 13 px; справа — неактивный «+» (5.3).
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(ROOMS).small().color(theme::TEXT_TERTIARY));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Круглая малая кнопка-значок: в первой версии комната одна.
+                let plus = egui::Button::new(egui::WidgetText::from("+").small().color(theme::TEXT_TERTIARY))
+                    .fill(theme::SURFACE)
+                    .corner_radius(9.0)
+                    .min_size(egui::vec2(18.0, 18.0));
+                ui.add_enabled(false, plus).on_disabled_hover_text(ADD_ROOM_HINT);
+            });
+        });
         ui.add_space(4.0);
 
         // Строка комнаты: имя, синяя точка показа экрана; под ней — кто в комнате.
@@ -166,8 +177,8 @@ fn user_row(ui: &mut egui::Ui, room: &RoomInfo, in_room: bool, lobby: &mut Lobby
     if let Some(previous) = ui.ctx().read_response(id) && previous.hovered() {
         ui.painter().rect_filled(previous.rect, 8.0, theme::SURFACE);
     }
-    // Имя в строке — черновик: живое имя приложению (машина состояний) виднее.
-    let name = lobby.name_draft.clone().unwrap_or_default();
+    // Имя в строке — сохранённое имя пользователя; правки живут в черновике поповера.
+    let name = lobby.user_name.clone();
     let mut row = ui.new_child(
         egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
@@ -182,7 +193,7 @@ fn user_row(ui: &mut egui::Ui, room: &RoomInfo, in_room: bool, lobby: &mut Lobby
         ui.label(egui::RichText::new(status).size(12.0).color(theme::TEXT_TERTIARY));
     });
     if response.clicked() {
-        lobby.name_draft = Some(lobby.name_draft.clone().unwrap_or_default());
+        lobby.name_draft = Some(lobby.user_name.clone());
     }
     response
 }

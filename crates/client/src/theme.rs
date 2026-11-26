@@ -8,6 +8,8 @@ const GOLOS_TEXT: &[u8] = include_bytes!("../assets/fonts/GolosText[wght].ttf");
 
 pub const WINDOW: Color32 = Color32::from_rgb(0x11, 0x12, 0x14);
 pub const SIDEBAR: Color32 = Color32::from_rgb(0x17, 0x18, 0x1B);
+/// Основная область
+pub const MAIN: Color32 = Color32::from_rgba_premultiplied(0x1B, 0x1D, 0x21, 0xFF);
 pub const SURFACE: Color32 = Color32::from_rgb(0x24, 0x26, 0x2B);
 pub const RAISED: Color32 = Color32::from_rgb(0x2B, 0x2E, 0x34);
 /// Фон полей ввода — «темнее» из 7.1.
@@ -139,6 +141,7 @@ mod tests {
     fn palette_tokens_match_the_specification() {
         assert_eq!(WINDOW, Color32::from_rgb(0x11, 0x12, 0x14));
         assert_eq!(SIDEBAR, Color32::from_rgb(0x17, 0x18, 0x1B));
+        assert_eq!(MAIN, Color32::from_rgba_premultiplied(0x1B, 0x1D, 0x21, 0xFF));
         assert_eq!(SURFACE, Color32::from_rgb(0x24, 0x26, 0x2B));
         assert_eq!(RAISED, Color32::from_rgb(0x2B, 0x2E, 0x34));
         assert_eq!(IVORY, Color32::from_rgb(0xF2, 0xF0, 0xEB));
