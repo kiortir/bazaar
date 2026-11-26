@@ -136,6 +136,7 @@ async fn run_tract(
     failures: UnboundedSender<String>,
 ) {
     let mut denoise = DenoiseState::new();
+    let mut gate = SpeechGate::new();
     let mut autogain = AutoGain::new();
     let mut assembler = FrameAssembler::default();
     loop {
@@ -169,7 +170,14 @@ async fn run_tract(
                 Some(samples) => {
                     assembler.push(&samples);
                     while let Some(frame) = assembler.next_frame() {
-                        let mut processed = process_frame(&frame, noise_suppression, &mut denoise);
+                        let (mut processed, prob) = process_frame(&frame, noise_suppression, &mut denoise);
+                        // Гейт до автогейна: автогейн измеряет и усиливает только речь;
+                        // погашенные кадры остаются нулями при любом усилении. Без
+                        // шумоподавления детектора нет — гейт пропускается целиком.
+                        if noise_suppression {
+                            let factor = gate.process(prob);
+                            apply_factor(&mut processed, factor);
+                        }
                         autogain.process(&mut processed);
                         let audio = AudioFrame {
                             data: processed.clone().into(),
@@ -232,16 +240,63 @@ impl FrameAssembler {
     }
 }
 
-/// Кадр через RNNoise; выключено — вход проходит без изменений. Вероятность речи,
-/// которую возвращает фильтр, не используется (гейт A5 отложен).
-pub(crate) fn process_frame(frame: &[i16; 480], enabled: bool, denoise: &mut DenoiseState<'static>) -> Vec<i16> {
+/// Порог открытия гейта: prob от этого значения и выше — речь, цель фактора 1.0.
+const GATE_OPEN_PROB: f32 = 0.5;
+/// Порог закрытия гейта: prob ниже — не-речь, цель фактора 0.0; между порогами
+/// текущее состояние держится (гистерезис).
+const GATE_CLOSE_PROB: f32 = 0.3;
+/// Шаг роста фактора за кадр: полное открытие за 2 кадра (20 мс) — начало фразы не режется.
+const GATE_ATTACK_STEP: f32 = 0.5;
+/// Число кадров закрытия (400 мс): шаг падения 1.0 / GATE_RELEASE_FRAMES за кадр.
+const GATE_RELEASE_FRAMES: f32 = 40.0;
+
+/// Кадр через RNNoise; выключено — вход проходит без изменений, вероятности речи нет
+/// (гейт не действует). Второй элемент — вероятность речи от фильтра для гейта A5.
+pub(crate) fn process_frame(frame: &[i16; 480], enabled: bool, denoise: &mut DenoiseState<'static>) -> (Vec<i16>, f32) {
     if !enabled {
-        return frame.to_vec();
+        return (frame.to_vec(), 0.0);
     }
     let input: [f32; 480] = frame.map(pcm_f32);
     let mut output = [0f32; 480];
-    denoise.process_frame(&mut output, &input);
-    output.iter().map(|&sample| pcm_i16(sample)).collect()
+    let prob = denoise.process_frame(&mut output, &input);
+    (output.iter().map(|&sample| pcm_i16(sample)).collect(), prob)
+}
+
+/// Гейт по детектору речи (A5): гасит не-речь ДО автогейна, чтобы усиление не поднимало
+/// остатки шума в паузах. Детектор — сам RNNoise: работает только при включённом
+/// шумоподавлении. Открытие быстрое (20 мс), закрытие медленное (400 мс).
+pub(crate) struct SpeechGate {
+    /// Текущий фактор кадра: 1.0 — речь, 0.0 — пауза (цифровой ноль).
+    factor: f32,
+}
+
+impl SpeechGate {
+    pub(crate) fn new() -> Self {
+        // До первой речи гейт закрыт: пауза до начала фразы — тишина.
+        Self { factor: 0.0 }
+    }
+
+    /// Обновляет фактор по вероятности речи кадра и возвращает его.
+    pub(crate) fn process(&mut self, prob: f32) -> f32 {
+        let target = if prob >= GATE_OPEN_PROB {
+            1.0
+        } else if prob < GATE_CLOSE_PROB {
+            0.0
+        } else {
+            self.factor // гистерезис: между порогами цель не меняется
+        };
+        let step = if target > self.factor { GATE_ATTACK_STEP } else { -1.0 / GATE_RELEASE_FRAMES };
+        // До цели остался не больше шага — ставим цель точно (без накопления ошибки f32).
+        self.factor = if (target - self.factor).abs() <= step.abs() + 1e-6 { target } else { self.factor + step };
+        self.factor
+    }
+}
+
+/// Гасит кадр множителем фактора гейта с округлением и клампом в i16.
+fn apply_factor(frame: &mut [i16], factor: f32) {
+    for sample in frame.iter_mut() {
+        *sample = pcm_i16(f32::from(*sample) * factor);
+    }
 }
 
 /// Целевой уровень речи, RMS в масштабе 16-бит PCM (≈ −26 dBFS).
@@ -338,14 +393,17 @@ mod tests {
     fn bypass_returns_input_unchanged() {
         let frame: [i16; 480] = std::array::from_fn(|i| (i % 100) as i16 * 100 - 5000);
         let mut denoise = DenoiseState::new();
-        assert_eq!(process_frame(&frame, false, &mut denoise), frame.to_vec());
+        let (out, prob) = process_frame(&frame, false, &mut denoise);
+        assert_eq!(out, frame.to_vec());
+        assert_eq!(prob, 0.0, "в bypass вероятности речи нет — гейт не действует");
     }
 
     #[test]
     fn silence_stays_silence() {
         let frame = [0i16; 480];
         let mut denoise = DenoiseState::new();
-        assert!(process_frame(&frame, true, &mut denoise).iter().all(|&sample| sample == 0));
+        let (out, _) = process_frame(&frame, true, &mut denoise);
+        assert!(out.iter().all(|&sample| sample == 0));
     }
 
     /// Синусоида 440 Гц с заданной амплитудой — кадр на 480 отсчётов (10 мс при 48 кГц).
@@ -460,7 +518,7 @@ mod tests {
         let mut power_out = 0.0f64;
         let mut count = 0usize;
         for step in 0..30 {
-            let out = process_frame(&frame, true, &mut denoise);
+            let (out, _) = process_frame(&frame, true, &mut denoise);
             if step >= 10 {
                 power_in += frame.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
                 power_out += out.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
@@ -470,5 +528,77 @@ mod tests {
         // Выход не громче половины входа по среднеквадратичному уровню (−6 дБ).
         assert!(power_out <= power_in / 4.0, "RMS выхода {} против входа {} ({} отсчётов)",
             (power_out / count as f64).sqrt(), (power_in / count as f64).sqrt(), count);
+    }
+
+    #[test]
+    fn gate_opens_fast_on_speech() {
+        // Речь (prob 0.9): фактор 1.0 не позже второго кадра — начало фразы не режется.
+        let mut gate = SpeechGate::new();
+        let factors: Vec<f32> = (0..3).map(|_| gate.process(0.9)).collect();
+        assert!(factors[1] >= 1.0, "фактор на 2-м кадре {} — открытие медленнее 20 мс", factors[1]);
+    }
+
+    #[test]
+    fn gate_closes_slowly_after_speech() {
+        // После открытого состояния пауза (prob 0.1): линейное падение до 0.0 ровно за 40 кадров.
+        let mut gate = SpeechGate::new();
+        gate.process(0.9);
+        assert_eq!(gate.process(0.9), 1.0, "открытое состояние не установлено");
+        let mut factors = Vec::new();
+        for _ in 0..40 {
+            factors.push(gate.process(0.1));
+        }
+        for (step, factor) in factors.iter().enumerate() {
+            let expected = 1.0 - (step as f32 + 1.0) / GATE_RELEASE_FRAMES;
+            assert!((factor - expected.max(0.0)).abs() < 1e-4, "кадр {}: фактор {} против линейного {}", step, factor, expected);
+        }
+        assert_eq!(factors[39], 0.0, "через 40 кадров (400 мс) гейт должен быть закрыт");
+    }
+
+    #[test]
+    fn gate_holds_between_thresholds() {
+        // Гистерезис: prob между порогами состояние не меняет.
+        let mut open = SpeechGate::new();
+        open.process(0.9);
+        open.process(0.9); // гейт открыт полностью
+        for _ in 0..20 {
+            assert_eq!(open.process(0.4), 1.0, "открытый гейт закрылся на prob 0.4");
+        }
+        let mut closed = SpeechGate::new();
+        closed.process(0.1);
+        for _ in 0..20 {
+            assert_eq!(closed.process(0.4), 0.0, "закрытый гейт открылся на prob 0.4");
+        }
+    }
+
+    #[test]
+    fn gate_factor_never_jumps() {
+        // При любых prob фактор движется не быстрее шагов открытия (+0.5) и закрытия (−0.025).
+        let mut gate = SpeechGate::new();
+        let mut previous = gate.process(0.0);
+        let probs = [1.0, 0.0, 0.4, 0.9, 0.2, 0.5, 0.35, 0.0, 1.0, 0.1];
+        for &prob in &probs {
+            for _ in 0..5 {
+                let factor = gate.process(prob);
+                let delta = factor - previous;
+                assert!(delta <= GATE_ATTACK_STEP + 1e-4, "скачок вверх {} на prob {}", delta, prob);
+                assert!(delta >= -1.0 / GATE_RELEASE_FRAMES - 1e-4, "скачок вниз {} на prob {}", delta, prob);
+                previous = factor;
+            }
+        }
+    }
+
+    #[test]
+    fn silence_passes_through_gate_zero() {
+        // Закрытый гейт гасит кадр в цифровой ноль; автогейн нули не усиливает.
+        let mut gate = SpeechGate::new();
+        gate.process(0.1);
+        let factor = gate.process(0.1);
+        let mut frame: Vec<i16> = (1..=480).collect();
+        apply_factor(&mut frame, factor);
+        assert!(frame.iter().all(|&s| s == 0), "кадр под нулевым фактором не нулевой");
+        let mut autogain = AutoGain::new();
+        autogain.process(&mut frame);
+        assert!(frame.iter().all(|&s| s == 0), "автогейн усилил погашенные нули");
     }
 }
