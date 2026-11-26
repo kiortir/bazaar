@@ -28,6 +28,17 @@ pub struct ServerInfo {
     pub rooms: Vec<RoomInfo>,
 }
 
+/// Ответ `POST /api/servers`: новый сервер, его комнаты и ссылка-приглашение.
+/// Ссылка показывается организатору один раз — в базе сервиса остаётся только её хеш.
+// Временно, до задач 9–10: потребителей этого ответа пока нет.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Created {
+    pub server: ServerBrief,
+    pub rooms: Vec<RoomInfo>,
+    pub url: String,
+}
+
 /// Ответ `POST /api/rooms/<комната>/token`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched {
@@ -44,6 +55,35 @@ struct TokenResponseDto {
     key: String,
 }
 
+/// Участник комнаты, как его отдаёт сервис: идентификатор LiveKit, имя и состояние треков.
+// Временно, до задач 9–10: потребителей этого ответа пока нет.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiParticipant {
+    pub identity: String,
+    pub name: String,
+    pub microphone_on: bool,
+    pub screen_on: bool,
+}
+
+// Временно, до задач 9–10: потребителей этого ответа пока нет.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct ParticipantsResponseDto {
+    participants: Vec<ApiParticipant>,
+}
+
+/// Сервис отвечает на создание плоским `{id, name, url, rooms}` — перекладываем в `Created`.
+// Временно, до задач 9–10: потребителей этого ответа пока нет.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct CreatedResponseDto {
+    id: String,
+    name: String,
+    url: String,
+    rooms: Vec<RoomInfo>,
+}
+
 /// Ошибка сервиса ссылок. Тексты — из раздела 8 спецификации интерфейса.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiError {
@@ -51,6 +91,10 @@ pub enum ApiError {
     ServerUnavailable,
     /// 403: секрета ссылки нет в базе — ссылка неверна. Других отказов по ссылке нет.
     InvalidLink,
+    /// 401 при создании сервера: секрет организатора неверен.
+    // Временно, до задач 9–10: потребителей этой ошибки пока нет.
+    #[allow(dead_code)]
+    BadOrganizerSecret,
     /// Код, который клиент не разбирает.
     UnexpectedStatus(u16),
     /// Ответ не разбирается.
@@ -62,6 +106,7 @@ impl ApiError {
         match self {
             Self::ServerUnavailable => "Сервер недоступен".to_string(),
             Self::InvalidLink => "Ссылка неверна. Попросите её у участников сервера.".to_string(),
+            Self::BadOrganizerSecret => "Неверный секрет организатора".to_string(),
             Self::UnexpectedStatus(code) => format!("Сервер вернул ошибку {code}"),
             Self::BadResponse => "Сервер вернул нечитаемый ответ".to_string(),
         }
@@ -74,8 +119,19 @@ impl ApiError {
 }
 
 /// Запрос к сервису с секретом ссылки в заголовке и общим таймаутом.
+///
+/// Значение заголовка обязано быть видимыми ASCII, иначе ureq отклоняет запрос ещё до отправки
+/// (`BadHeader`). Настоящие секреты — base64url и уходят как есть; опечатки не-ASCII кодируем
+/// процентами, чтобы отказ пришёл от сервиса (401), а не был догадкой клиента.
 fn authorized(request: ureq::Request, secret: &str) -> ureq::Request {
-    request.timeout(TIMEOUT).set("authorization", &format!("Bearer {secret}"))
+    let mut on_the_wire = String::new();
+    for byte in secret.bytes() {
+        match byte {
+            0x21..=0x7E => on_the_wire.push(byte as char),
+            _ => on_the_wire.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    request.timeout(TIMEOUT).set("authorization", &format!("Bearer {on_the_wire}"))
 }
 
 /// Разбирает исход запроса: `denied_status` превращает в `denied`, 5xx и транспортную ошибку —
@@ -137,6 +193,29 @@ fn decode_key(text: &str) -> Result<[u8; 32], ApiError> {
 fn unreadable_key(cause: impl std::fmt::Display) -> ApiError {
     log::warn!("сервис ссылок прислал нечитаемый ключ шифрования: {cause}");
     ApiError::BadResponse
+}
+
+/// Создаёт сервер от имени организатора. В заголовке уходит секрет организатора, а не секрет
+/// ссылки: по нему сервис создаёт новую запись и один раз отдаёт ссылку-приглашение. Неверный
+/// секрет (401) — отдельная ошибка: организатору надо поправить поле, а не звать участников.
+// Временно, до задач 9–10: потребителей этого запроса пока нет.
+#[allow(dead_code)]
+pub fn create_server(base: &str, organizer_secret: &str, name: &str) -> Result<Created, ApiError> {
+    let response = authorized(ureq::post(&format!("{}/api/servers", base)), organizer_secret)
+        .send_json(serde_json::json!({ "name": name }));
+    let dto: CreatedResponseDto = read_json(send(response, 401, ApiError::BadOrganizerSecret)?)?;
+    Ok(Created { server: ServerBrief { id: dto.id, name: dto.name }, rooms: dto.rooms, url: dto.url })
+}
+
+/// Перечисляет участников комнаты. Сервис отдаёт их в произвольном порядке (спека сервера 7),
+/// поэтому сортирует клиент: список в интерфейсе не должен прыгать от опроса к опросу.
+// Временно, до задач 9–10: потребителей этого запроса пока нет.
+#[allow(dead_code)]
+pub fn fetch_participants(link: &Link, room: &str) -> Result<Vec<ApiParticipant>, ApiError> {
+    let response = authorized(ureq::get(&format!("{}/api/rooms/{room}/participants", link.base)), &link.secret).call();
+    let mut rows = read_json::<ParticipantsResponseDto>(send(response, 403, ApiError::InvalidLink)?)?.participants;
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -293,5 +372,60 @@ mod tests {
         assert_eq!(ApiError::InvalidLink.text(), "Ссылка неверна. Попросите её у участников сервера.");
         assert_eq!(ApiError::ServerUnavailable.text(), "Сервер недоступен");
         assert_eq!(ApiError::UnexpectedStatus(404).text(), "Сервер вернул ошибку 404");
+    }
+
+    #[test]
+    fn create_sends_the_name_and_brings_back_the_url() {
+        let body = r#"{"id":"Ab3xYzQwEr12","name":"Штаб","url":"https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq","rooms":[{"id":"default","name":"Default"}]}"#;
+        let (base, request) = serve_once("200 OK", body);
+        let created = create_server(&base, "organizer", "Штаб").unwrap();
+        assert_eq!(created.server, ServerBrief { id: "Ab3xYzQwEr12".into(), name: "Штаб".into() });
+        assert_eq!(created.rooms, [RoomInfo { id: "default".into(), name: "Default".into() }]);
+        // Ссылка из ответа разбирается: из неё клиент берёт адрес сервиса и секрет.
+        assert!(Link::parse(&created.url).is_ok());
+        let request = request.recv().unwrap();
+        let (head, body) = split(&request);
+        assert!(head.starts_with("post /api/servers http/1.1"), "{head}");
+        assert!(head.contains("authorization: bearer organizer"), "{head}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), json!({ "name": "Штаб" }));
+    }
+
+    #[test]
+    fn wrong_organizer_secret_is_its_own_error() {
+        let (base, _) = serve_once("401 Unauthorized", r#"{"error":"unauthorized"}"#);
+        assert_eq!(create_server(&base, "плохой", "Штаб"), Err(ApiError::BadOrganizerSecret));
+        assert_eq!(ApiError::BadOrganizerSecret.text(), "Неверный секрет организатора");
+        assert!(!ApiError::BadOrganizerSecret.retryable());
+    }
+
+    #[test]
+    fn participants_come_sorted_by_name() {
+        let body = r#"{"participants":[
+            {"identity":"v","name":"Вера","microphone_on":true,"screen_on":false},
+            {"identity":"a","name":"Анна","microphone_on":false,"screen_on":true}]}"#;
+        let (base, request) = serve_once("200 OK", body);
+        let rows = fetch_participants(&link(&base), "default").unwrap();
+        assert_eq!(rows, vec![
+            ApiParticipant { identity: "a".into(), name: "Анна".into(), microphone_on: false, screen_on: true },
+            ApiParticipant { identity: "v".into(), name: "Вера".into(), microphone_on: true, screen_on: false },
+        ]);
+        let (head, _) = split(&request.recv().unwrap());
+        assert!(head.starts_with("get /api/rooms/default/participants http/1.1"), "{head}");
+    }
+
+    #[test]
+    fn participants_refusals_follow_the_service_codes() {
+        let (base, _) = serve_once("403 Forbidden", r#"{"error":"invalid_link"}"#);
+        assert_eq!(fetch_participants(&link(&base), "default"), Err(ApiError::InvalidLink));
+        let (base, _) = serve_once("503 Service Unavailable", r#"{"error":"room_unavailable","detail":"…"}"#);
+        assert_eq!(fetch_participants(&link(&base), "default"), Err(ApiError::ServerUnavailable));
+        let (base, _) = serve_once("404 Not Found", r#"{"error":"unknown_room"}"#);
+        assert_eq!(fetch_participants(&link(&base), "default"), Err(ApiError::UnexpectedStatus(404)));
+    }
+
+    #[test]
+    fn empty_participants_are_an_empty_list() {
+        let (base, _) = serve_once("200 OK", r#"{"participants":[]}"#);
+        assert!(fetch_participants(&link(&base), "default").unwrap().is_empty());
     }
 }
