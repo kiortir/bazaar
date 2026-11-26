@@ -66,18 +66,21 @@ struct LocalReading {
 }
 
 impl Recorder {
-    /// Начинает запись: создаёт папку и файлы, запускает писателя. Свой микрофон — первая
-    /// дорожка, дальше те, кто уже в комнате: в порядке `remotes`, кого в нём нет — по алфавиту.
+    /// Начинает запись: создаёт папку `<дата время> <title>` и файлы, запускает писателя.
+    /// Свой микрофон — первая дорожка, дальше те, кто уже в комнате: в порядке `remotes`,
+    /// кого в нём нет — по алфавиту.
     /// Ошибку писатель пришлёт в `interrupted`, и тогда запись нужно считать закончившейся.
     pub fn start(
         room: &Room,
         remotes: &[ParticipantRow],
         parent: &Path,
+        title: &str,
         interrupted: UnboundedSender<Interrupted>,
     ) -> Result<Self, RecordingError> {
         let started = Instant::now();
         let local = room.local_participant();
-        let recording = Recording::start(parent, &room.name(), SystemTime::now())?;
+        // Папка называется по имени сервера; техническое имя комнаты LiveKit уходит только в манифест.
+        let recording = Recording::start(parent, title, &room.name(), SystemTime::now())?;
         let folder = recording.folder().to_path_buf();
         let (tx, rx) = mpsc::channel();
         let stranded = folder.clone();
@@ -400,7 +403,7 @@ mod tests {
     async fn queued_frames_are_written_whole_without_silence() {
         let started = Instant::now();
         let parent = temp_parent();
-        let recording = Recording::start(&parent, "room1", SystemTime::now()).unwrap();
+        let recording = Recording::start(&parent, "Штаб", "room1", SystemTime::now()).unwrap();
         let folder = recording.folder().to_path_buf();
         let (tx, rx) = mpsc::channel();
         let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -434,7 +437,7 @@ mod tests {
     #[tokio::test]
     async fn writer_closes_files_on_stop() {
         let parent = temp_parent();
-        let recording = Recording::start(&parent, "room1", SystemTime::now()).unwrap();
+        let recording = Recording::start(&parent, "Штаб", "room1", SystemTime::now()).unwrap();
         let folder = recording.folder().to_path_buf();
         let (tx, rx) = mpsc::channel();
         let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();

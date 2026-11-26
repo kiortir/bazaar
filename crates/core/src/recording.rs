@@ -318,12 +318,14 @@ pub struct Recording {
 }
 
 impl Recording {
-    /// Создаёт в `parent` новую папку `<дата время> <комната>` и пишет манифест
-    /// со статусом `recording`. Время на шкале записи отсчитывается от `started_at`.
-    pub fn start(parent: &Path, room: &str, started_at: SystemTime) -> Result<Self, RecordingError> {
+    /// Создаёт в `parent` новую папку `<дата время> <title>` и пишет манифест
+    /// со статусом `recording`. `title` — имя сервера: оно даёт папке понятное название.
+    /// `room` — техническое имя комнаты LiveKit, оно попадает только в манифест.
+    /// Время на шкале записи отсчитывается от `started_at`.
+    pub fn start(parent: &Path, title: &str, room: &str, started_at: SystemTime) -> Result<Self, RecordingError> {
         let free = free_space(parent).map_err(|error| RecordingError::Folder(parent.to_path_buf(), error))?;
         check_free_space(free)?;
-        let folder = fresh_folder(parent, room, started_at)?;
+        let folder = fresh_folder(parent, title, started_at)?;
         fs::create_dir_all(&folder).map_err(|error| RecordingError::Folder(folder.clone(), error))?;
         let recording = Self {
             folder,
@@ -524,9 +526,9 @@ fn free_space(path: &Path) -> io::Result<u64> {
     fs2::available_space(existing)
 }
 
-/// Папка новой записи: `<дата время> <комната>`; если такая уже есть — с номером в скобках.
-fn fresh_folder(parent: &Path, room: &str, started_at: SystemTime) -> Result<PathBuf, RecordingError> {
-    let base = folder_name(room, &chrono::DateTime::<chrono::Local>::from(started_at));
+/// Папка новой записи: `<дата время> <имя сервера>`; если такая уже есть — с номером в скобках.
+fn fresh_folder(parent: &Path, title: &str, started_at: SystemTime) -> Result<PathBuf, RecordingError> {
+    let base = folder_name(title, &chrono::DateTime::<chrono::Local>::from(started_at));
     (1..=1_000)
         .map(|attempt| parent.join(if attempt == 1 { base.clone() } else { format!("{base} ({attempt})") }))
         .find(|candidate| !candidate.exists())
@@ -538,15 +540,15 @@ fn fresh_folder(parent: &Path, room: &str, started_at: SystemTime) -> Result<Pat
         })
 }
 
-/// Имя папки записи по местному времени: `ГГГГ-ММ-ДД ЧЧ.ММ <комната>`.
-pub fn folder_name<Tz: chrono::TimeZone>(room: &str, at: &DateTime<Tz>) -> String
+/// Имя папки записи по местному времени: `ГГГГ-ММ-ДД ЧЧ.ММ <имя сервера>`.
+pub fn folder_name<Tz: chrono::TimeZone>(title: &str, at: &DateTime<Tz>) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
-    format!("{} {}", at.format("%Y-%m-%d %H.%M"), safe_file_name(room))
+    format!("{} {}", at.format("%Y-%m-%d %H.%M"), safe_file_name(title))
 }
 
-/// Имя участника или комнаты как имя файла: символы, недопустимые в пути, заменяются на `_`.
+/// Имя участника или сервера как имя файла: символы, недопустимые в пути, заменяются на `_`.
 pub fn safe_file_name(name: &str) -> String {
     const RESERVED: [&str; 22] = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
@@ -797,7 +799,7 @@ mod tests {
     #[test]
     fn start_creates_folder_and_manifest() {
         let dir = TempDir::new();
-        let recording = Recording::start(dir.path(), "aB3xYzQwEr12", started()).unwrap();
+        let recording = Recording::start(dir.path(), "Штаб", "aB3xYzQwEr12", started()).unwrap();
         assert!(recording.folder().starts_with(dir.path()) && recording.folder().is_dir());
         assert_eq!(
             manifest_of(&recording),
@@ -827,7 +829,7 @@ mod tests {
     #[test]
     fn participants_are_numbered_in_order_of_joining() {
         let dir = TempDir::new();
-        let mut recording = Recording::start(dir.path(), "room1", started()).unwrap();
+        let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         recording.participant_joined("me", "Я", millis(0)).unwrap();
         recording.participant_joined("a", "Анна", millis(0)).unwrap();
         recording.participant_joined("b", "Борис", millis(30_000)).unwrap();
@@ -866,7 +868,7 @@ mod tests {
     #[test]
     fn returning_participant_gets_a_new_file() {
         let dir = TempDir::new();
-        let mut recording = Recording::start(dir.path(), "room1", started()).unwrap();
+        let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         recording.participant_joined("a", "Анна", millis(0)).unwrap();
         recording.participant_left("a", millis(10_000)).unwrap();
         recording.participant_joined("a", "Анна", millis(20_000)).unwrap();
@@ -896,7 +898,7 @@ mod tests {
     #[test]
     fn frames_of_unknown_or_left_participant_are_skipped() {
         let dir = TempDir::new();
-        let mut recording = Recording::start(dir.path(), "room1", started()).unwrap();
+        let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         recording.write("nobody", &[7; 480], millis(0)).unwrap();
         recording.participant_joined("a", "Анна", millis(0)).unwrap();
         recording.participant_left("a", millis(10_000)).unwrap();
@@ -912,7 +914,7 @@ mod tests {
     #[test]
     fn track_lagging_more_than_hundred_milliseconds_is_padded_with_silence() {
         let dir = TempDir::new();
-        let mut recording = Recording::start(dir.path(), "room1", started()).unwrap();
+        let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         recording.participant_joined("a", "Анна", millis(0)).unwrap();
         recording.write("a", &[7; 480], millis(10)).unwrap();
         recording.tick(millis(110)).unwrap();
@@ -931,7 +933,7 @@ mod tests {
     #[test]
     fn left_participant_file_ends_at_leave_moment() {
         let dir = TempDir::new();
-        let mut recording = Recording::start(dir.path(), "room1", started()).unwrap();
+        let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         recording.participant_joined("a", "Анна", millis(0)).unwrap();
         recording.write("a", &[7; 480], millis(10)).unwrap();
         let path = track_path(&recording, 0);
@@ -944,7 +946,7 @@ mod tests {
     #[test]
     fn tail_after_leave_moment_is_cut() {
         let dir = TempDir::new();
-        let mut recording = Recording::start(dir.path(), "room1", started()).unwrap();
+        let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         recording.participant_joined("a", "Анна", millis(0)).unwrap();
         // Кадры пришли раньше, чем время записи дошло до них.
         recording.write("a", &[7; 9600], millis(0)).unwrap();
@@ -957,7 +959,7 @@ mod tests {
     #[test]
     fn finish_does_not_cut_audio_that_arrived_ahead_of_time() {
         let dir = TempDir::new();
-        let mut recording = Recording::start(dir.path(), "room1", started()).unwrap();
+        let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         recording.participant_joined("a", "Анна", millis(0)).unwrap();
         // Кадры пришли раньше, чем время записи дошло до них.
         recording.write("a", &[7; 9600], millis(0)).unwrap();
@@ -969,7 +971,7 @@ mod tests {
     #[test]
     fn finish_pads_live_tracks_and_completes_manifest() {
         let dir = TempDir::new();
-        let mut recording = Recording::start(dir.path(), "room1", started()).unwrap();
+        let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         recording.participant_joined("a", "Анна", millis(0)).unwrap();
         recording.participant_joined("b", "Борис", millis(5_000)).unwrap();
         recording.write("a", &[7; 480], millis(0)).unwrap();
@@ -988,7 +990,7 @@ mod tests {
     #[test]
     fn interrupt_keeps_files_short_and_names_the_reason() {
         let dir = TempDir::new();
-        let mut recording = Recording::start(dir.path(), "room1", started()).unwrap();
+        let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         recording.participant_joined("a", "Анна", millis(0)).unwrap();
         recording.write("a", &[7; 480], millis(0)).unwrap();
         let path = track_path(&recording, 0);
@@ -1005,7 +1007,7 @@ mod tests {
     #[test]
     fn headers_and_manifest_are_refreshed_every_five_seconds() {
         let dir = TempDir::new();
-        let mut recording = Recording::start(dir.path(), "room1", started()).unwrap();
+        let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         recording.participant_joined("a", "Анна", millis(0)).unwrap();
         recording.write("a", &[7; 480], millis(0)).unwrap();
         let path = track_path(&recording, 0);
@@ -1054,17 +1056,27 @@ mod tests {
     }
 
     #[test]
-    fn folder_name_has_local_time_and_clean_room() {
+    fn folder_name_has_local_time_and_clean_server_name() {
         let zone = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
         let utc = chrono::DateTime::parse_from_rfc3339("2026-11-23T09:05:00Z").unwrap();
-        assert_eq!(folder_name("room 1/x", &utc.with_timezone(&zone)), "2026-11-23 12.05 room 1_x");
+        assert_eq!(folder_name("Штаб/команда", &utc.with_timezone(&zone)), "2026-11-23 12.05 Штаб_команда");
+    }
+
+    #[test]
+    fn folder_is_named_after_the_server_and_manifest_after_the_livekit_room() {
+        let dir = TempDir::new();
+        let recording = Recording::start(dir.path(), "Штаб", "Ab3xYzQwEr12-default", started()).unwrap();
+        let name = recording.folder().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with(" Штаб"), "папка — по имени сервера: {name}");
+        assert!(!name.contains("default"), "технического имени комнаты в папке нет: {name}");
+        assert_eq!(recording.manifest().room, "Ab3xYzQwEr12-default", "в манифесте — техническое имя");
     }
 
     #[test]
     fn second_recording_in_the_same_minute_gets_a_number() {
         let dir = TempDir::new();
-        let first = Recording::start(dir.path(), "room1", started()).unwrap();
-        let second = Recording::start(dir.path(), "room1", started()).unwrap();
+        let first = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
+        let second = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         let name = |recording: &Recording| recording.folder().file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(name(&second), format!("{} (2)", name(&first)));
     }

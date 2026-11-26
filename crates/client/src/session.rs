@@ -673,7 +673,7 @@ async fn run(
                     }
                     SessionCommand::StartRecording { parent } => {
                         if recording.is_none() {
-                            match Recorder::start(&room, &remote_rows, &parent, interrupted_tx.clone()) {
+                            match Recorder::start(&room, &remote_rows, &parent, &target.server_name, interrupted_tx.clone()) {
                                 Ok(recorder) => {
                                     announcer.announce(Signal::Started);
                                     let state = RecordingState::Active(recorder.folder().to_path_buf());
