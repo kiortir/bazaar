@@ -132,6 +132,18 @@ mod tests {
         std::env::temp_dir().join(unique)
     }
 
+    /// Windows может держать файл базы мгновение после закрытия соединения — антивирус и
+    /// индексатор: удаление повторяется с паузой, чтобы тест не зависел от этой гонки.
+    fn remove_file_wait(path: &Path) {
+        for attempt in 0..20 {
+            match std::fs::remove_file(path) {
+                Ok(()) => return,
+                Err(error) if attempt == 19 => panic!("файл {} не освободился: {error}", path.display()),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
+
     fn hash(byte: u8) -> [u8; 32] {
         [byte; 32]
     }
@@ -186,7 +198,9 @@ mod tests {
         }
         let reopened = SqliteStore::open(&path).unwrap();
         assert_eq!(reopened.server_by_link(&hash(1)).unwrap().unwrap().name, "Штаб", "данные пережили перезапуск");
-        std::fs::remove_file(path).unwrap();
+        // Соединение закрывается до удаления: Windows не даёт удалить открытый файл.
+        drop(reopened);
+        remove_file_wait(&path);
     }
 
     #[test]
@@ -198,6 +212,6 @@ mod tests {
         }
         let error = SqliteStore::open(&path).unwrap_err();
         assert!(error.to_string().contains("версии 2"), "{error}");
-        std::fs::remove_file(path).unwrap();
+        remove_file_wait(&path);
     }
 }

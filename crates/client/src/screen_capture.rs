@@ -555,7 +555,7 @@ fn to_i420(data: &[u8], stride: u32, width: u32, height: u32) -> Option<I420Buff
 
 #[cfg(test)]
 mod tests {
-    use livekit::{options::VideoCodec, webrtc::video_frame::VideoBuffer as _};
+    use livekit::options::VideoCodec;
 
     use super::*;
 
