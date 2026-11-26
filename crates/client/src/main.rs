@@ -13,9 +13,13 @@ mod screen_cursor;
 mod screen_view;
 mod session;
 mod start_screen;
-// Временно, до задачи 10: тема ещё не подключена к `App::new`.
+// Временно, до задачи 10: тема и виджеты ещё не подключены к экранам.
 #[allow(dead_code)]
 mod theme;
+#[allow(dead_code)]
+mod toasts;
+#[allow(dead_code)]
+mod widgets;
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
