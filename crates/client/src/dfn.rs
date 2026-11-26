@@ -230,12 +230,15 @@ impl EnhancedStage for FakeStage {
     }
 
     fn feed(&mut self, frame: &[i16; FRAME]) {
-        self.queue.push_back(*frame);
         self.fed += 1;
+        // Прогрев (первые 100 подач) выбрасывается, как у рабочей нити: выход для подачи
+        // N появляется из take на подаче N + 3.
+        if self.fed > WARMUP_FRAMES {
+            self.queue.push_back(*frame);
+        }
     }
 
     fn take(&mut self) -> StageReply {
-        debug_assert!(self.fed > WARMUP_FRAMES, "машина не должна забирать выходы прогрева");
         StageReply::Frame(self.queue.pop_front().expect("выход после прогрева есть"))
     }
 
