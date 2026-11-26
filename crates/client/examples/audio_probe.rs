@@ -8,7 +8,9 @@
 //! 3. Одинакова ли пара процессов, читающих один микрофон (по RMS/пикам их захватов).
 //!
 //! Запуск: по одному процессу на участника, в одной комнате.
-//!   cargo run -p kiotalk-client --example audio_probe -- <имя> <секунды> [выкл_на_секунде] [комната] [guid_устройства] [переключить_на_секунде]
+//!   KIOTALK_SERVER_LINK=<ссылка на сервер> \
+//!   cargo run -p kiotalk-client --example audio_probe -- <имя> <секунды> [выкл_на_секунде] [метка] [guid_устройства] [переключить_на_секунде]
+//! Комната у сервера одна, поэтому `[метка]` только называет папку результатов.
 //! Пример: `audio_probe ЗондА 40 0 probe-24` и `audio_probe ЗондБ 40 15 probe-24`
 //! С переключением: `audio_probe ЗондА 30 x probe-24 {0.0.1.00000000}.{...} 10`
 //! Во время прогона у микрофона нужно говорить и щёлкать мышью.
@@ -24,7 +26,7 @@ use std::{
 
 use anyhow::Context;
 use futures_util::StreamExt;
-use kiotalk_core::invite::Invite;
+use kiotalk_core::link::Link;
 use livekit::e2ee::{
     E2eeOptions,
     EncryptionType,
@@ -33,37 +35,21 @@ use livekit::e2ee::{
 use livekit::prelude::*;
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::stats::RtcStats;
-use serde::{Deserialize, Serialize};
 
-const SERVICE_BASE: &str = "http://127.0.0.1:8080";
-const LINK_SECRET: &[u8] = b"dev-link-secret";
+// Модуль подключается из исходника бинуаря: у крейта нет библиотечной цели.
+// Зонду нужен только обмен ссылки на токен, остальное из модуля не используется.
+#[allow(dead_code)]
+#[path = "../src/api.rs"]
+mod api;
 
-#[derive(Serialize)]
-struct TokenRequest<'a> {
-    room: &'a str,
-    exp: u64,
-    sig: &'a str,
-    name: &'a str,
-}
-
-#[derive(Deserialize)]
-struct Fetched {
-    url: String,
-    token: String,
-}
-
-/// Создаёт приглашение тем же секретом, что и dev-сервис, и меняет его на токен.
-fn fetch_token(room: &str, name: &str) -> anyhow::Result<(String, String, [u8; 32])> {
-    let expires = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 1800;
-    let invite = Invite::create(room, expires, [42u8; 32], LINK_SECRET);
-    let request = TokenRequest { room, exp: expires, sig: &invite.sig_b64(), name };
-    let fetched: Fetched = ureq::post(&format!("{SERVICE_BASE}/api/token"))
-        .timeout(Duration::from_secs(10))
-        .send_json(request)
-        .context("запрос токена")?
-        .into_json()?;
-    let key = invite.key().map_err(|error| anyhow::anyhow!("ключ приглашения: {error:?}"))?;
-    Ok((fetched.url, fetched.token, key))
+/// Меняет секрет ссылки на токен и ключ шифрования тем же кодом, что и клиент.
+/// Ссылку на сервер зонд берёт из `KIOTALK_SERVER_LINK`.
+fn fetch_token(name: &str) -> anyhow::Result<(String, String, [u8; 32])> {
+    let link_text = std::env::var("KIOTALK_SERVER_LINK").context("укажите ссылку на сервер в KIOTALK_SERVER_LINK")?;
+    let link = Link::parse(&link_text).map_err(|error| anyhow::anyhow!("ссылка на сервер: {error}"))?;
+    let fetched =
+        api::fetch_token(&link, "default", name).map_err(|error| anyhow::anyhow!("запрос токена: {}", error.text()))?;
+    Ok((fetched.url, fetched.token, fetched.key))
 }
 
 /// WAV-файл дорожки: заголовок 44 байта, данные дополняются, размеры латятся в конце.
@@ -179,12 +165,12 @@ async fn join(
     name: &str,
     seconds: u64,
     off_at: Option<u64>,
-    room: &str,
+    _room: &str,
     out: &Path,
     switch_to: Option<&str>,
     switch_at: Option<u64>,
 ) -> anyhow::Result<()> {
-    let (url, token, key) = fetch_token(room, name)?;
+    let (url, token, key) = fetch_token(name)?;
     let key_provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), key.to_vec());
     let mut options = RoomOptions::default();
     options.encryption = Some(E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider });

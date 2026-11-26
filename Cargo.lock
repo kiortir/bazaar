@@ -2752,11 +2752,9 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "fs2",
- "hmac",
  "humantime",
  "serde",
  "serde_json",
- "sha2",
  "toml",
 ]
 
