@@ -1,10 +1,13 @@
-//! Свой тракт микрофона: WASAPI-захват → RNNoise (по переключателю) → `NativeAudioSource`.
+//! Свой тракт микрофона: WASAPI-захват → RNNoise (по переключателю) → DeepFilterNet 3
+//! (за второй галочкой) → `NativeAudioSource`.
 //!
 //! Захват и выдача разнесены: `capture.rs` открывает устройство и отдаёт поток кадров
 //! 48 кГц моно, этот модуль режет поток на кадры по 480 отсчётов (10 мс), при включённом
 //! шумоподавлении прогоняет через RNNoise и подаёт в источник SDK (`RtcAudioSource::Native`).
-//! Встроенная обработка SDK у источника выключена — из-за неё глухли середины слов (ворота A1).
-//! Обработанные кадры уходят копией писателю записи: в записи то, что услышали участники.
+//! Улучшенное шумоподавление (спека A9) живёт в собственной нити тракта и заменяет RNNoise
+//! на воздухе, когда включены оба тумблера. Встроенная обработка SDK у источника выключена
+//! — из-за неё глухли середины слов (ворота A1). Обработанные кадры уходят копией писателю
+//! записи: в записи то, что услышали участники.
 
 use nnnoiseless::DenoiseState;
 
@@ -15,6 +18,7 @@ use livekit::webrtc::audio_source::{native::NativeAudioSource, AudioSourceOption
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::capture::Capture;
+use crate::dfn::{DfnFilter, ThreadStage};
 
 /// Частота тракта, Гц — как у записи.
 const RATE: u32 = 48_000;
@@ -28,6 +32,8 @@ const FRAME: usize = 480;
 enum Control {
     /// Включить или выключить RNNoise — со следующего кадра.
     SetNoiseSuppression(bool),
+    /// Включить или выключить улучшенное шумоподавление (DeepFilterNet 3).
+    SetEnhancedNoiseSuppression(bool),
     /// Перезапустить захват на другом устройстве; `None` — системное по умолчанию.
     SwitchDevice(Option<String>),
 }
@@ -44,11 +50,15 @@ pub struct MicTract {
 
 impl MicTract {
     /// Стартует тракт: источник SDK без встроенной обработки, захват устройства, задача
-    /// конвейера. Захват открывается до возврата: не открылся — `Err`, публикация не начинается.
+    /// конвейера. Захват открывается до возврата: не открылся — `Err`, публикация не
+    /// начинается. `enhanced_failures` — причины недоступности улучшенного шумоподавления:
+    /// тракт при них продолжает работать на RNNoise.
     pub fn start(
         device: Option<String>,
         noise_suppression: bool,
+        enhanced_noise_suppression: bool,
         failures: UnboundedSender<String>,
+        enhanced_failures: UnboundedSender<String>,
     ) -> Result<Self, String> {
         let source = NativeAudioSource::new(
             AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false },
@@ -73,7 +83,9 @@ impl MicTract {
             ended_rx,
             taps.clone(),
             noise_suppression,
+            enhanced_noise_suppression,
             failures,
+            enhanced_failures,
         );
         Ok(Self { control, taps, source })
     }
@@ -86,6 +98,11 @@ impl MicTract {
     /// Переключатель RNNoise: действует на очередной кадр, конвейер не перезапускает.
     pub fn set_noise_suppression(&self, on: bool) {
         let _ = self.control.send(Control::SetNoiseSuppression(on));
+    }
+
+    /// Переключатель улучшенного шумоподавления: действует на очередной кадр.
+    pub fn set_enhanced_noise_suppression(&self, on: bool) {
+        let _ = self.control.send(Control::SetEnhancedNoiseSuppression(on));
     }
 
     /// Переключение устройства при идущей публикации: захват перезапускается, источник
@@ -114,10 +131,23 @@ fn rt_spawn(
     ended_rx: UnboundedReceiver<String>,
     taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
     noise_suppression: bool,
+    enhanced_noise_suppression: bool,
     failures: UnboundedSender<String>,
+    enhanced_failures: UnboundedSender<String>,
 ) {
     tokio::spawn(run_tract(
-        source, capture, frames_tx, frames_rx, control_rx, ended_tx, ended_rx, taps, noise_suppression, failures,
+        source,
+        capture,
+        frames_tx,
+        frames_rx,
+        control_rx,
+        ended_tx,
+        ended_rx,
+        taps,
+        noise_suppression,
+        enhanced_noise_suppression,
+        failures,
+        enhanced_failures,
     ));
 }
 
@@ -133,16 +163,27 @@ async fn run_tract(
     mut ended_rx: UnboundedReceiver<String>,
     taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
     mut noise_suppression: bool,
+    enhanced_noise_suppression: bool,
     failures: UnboundedSender<String>,
+    enhanced_failures: UnboundedSender<String>,
 ) {
     let mut denoise = DenoiseState::new();
     let mut gate = SpeechGate::new();
     let mut autogain = AutoGain::new();
     let mut assembler = FrameAssembler::default();
+    // Улучшенное шумоподавление: нить создаётся при включённом тумблере, умирает при
+    // выключении. Эффективный фильтр — DFN только при обоих включённых тумблерах, это
+    // считает сама машина. Остановка тракта роняет `dfn` вместе с нитью — память
+    // модели освобождается (спека A9, раздел 4).
+    let mut dfn = DfnFilter::new(ThreadStage::spawn);
+    if enhanced_noise_suppression {
+        dfn.set_requested(true);
+    }
     loop {
         tokio::select! {
             command = control_rx.recv() => match command {
                 Some(Control::SetNoiseSuppression(on)) => noise_suppression = on,
+                Some(Control::SetEnhancedNoiseSuppression(on)) => dfn.set_requested(on),
                 Some(Control::SwitchDevice(device)) => {
                     // Старый захват останавливается при Drop (нить дожидается join).
                     drop(capture);
@@ -152,6 +193,9 @@ async fn run_tract(
                     assembler = FrameAssembler::default();
                     // Очередь источника чистится: хвост прежнего устройства не попадает в эфир.
                     source.clear_buffer();
+                    // Нить DFN продолжается: её состояние сходится за секунду,
+                    // история кадров прежнего устройства сбрасывается.
+                    dfn.on_device_switch();
                     match Capture::start(device, frames_tx.clone(), ended_tx.clone()) {
                         Ok(new) => capture = new,
                         Err(error) => {
@@ -170,26 +214,37 @@ async fn run_tract(
                 Some(samples) => {
                     assembler.push(&samples);
                     while let Some(frame) = assembler.next_frame() {
-                        let (mut processed, prob) = process_frame(&frame, noise_suppression, &mut denoise);
-                        // Гейт до автогейна: автогейн измеряет и усиливает только речь;
-                        // погашенные кадры остаются нулями при любом усилении. Без
-                        // шумоподавления детектора нет — гейт пропускается целиком.
-                        if noise_suppression {
-                            let factor = gate.process(prob);
-                            apply_factor(&mut processed, factor);
+                        let (processed, prob) = process_frame(&frame, noise_suppression, &mut denoise);
+                        // Машина DFN возвращает кадры для эфира в порядке ухода: обычный
+                        // путь — один, в накоплении — ни одного, в конце обратного перехода
+                        // — четыре (смесь и накопленные RNNoise подряд).
+                        for (mut air, air_prob) in dfn.process(&frame, &processed, prob, noise_suppression) {
+                            // Гейт до автогейна: автогейн измеряет и усиливает только речь.
+                            // Вероятность кадра воздуха: в режимах DFN — того кадра,
+                            // которому соответствует выход DFN (спека A9, раздел 4).
+                            if noise_suppression {
+                                let factor = gate.process(air_prob);
+                                apply_factor(&mut air, factor);
+                            }
+                            autogain.process(&mut air);
+                            let audio = AudioFrame {
+                                data: air.clone().into(),
+                                sample_rate: RATE,
+                                num_channels: 1,
+                                samples_per_channel: FRAME as u32,
+                            };
+                            if source.capture_frame(&audio).await.is_err() {
+                                let _ = failures.send("источник микрофона закрылся".to_string());
+                                return;
+                            }
+                            publish_to_taps(&taps, air);
                         }
-                        autogain.process(&mut processed);
-                        let audio = AudioFrame {
-                            data: processed.clone().into(),
-                            sample_rate: RATE,
-                            num_channels: 1,
-                            samples_per_channel: FRAME as u32,
-                        };
-                        if source.capture_frame(&audio).await.is_err() {
-                            let _ = failures.send("источник микрофона закрылся".to_string());
-                            return;
+                        // Ошибка нити DFN не останавливает тракт: воздух уже на RNNoise,
+                        // причина уходит в сессию для окна (спека A9, раздел 4).
+                        if let Some(error) = dfn.take_failure() {
+                            log::warn!("улучшенное шумоподавление: {error}");
+                            let _ = enhanced_failures.send(error);
                         }
-                        publish_to_taps(&taps, processed);
                     }
                 }
                 None => {
