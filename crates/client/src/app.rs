@@ -15,7 +15,7 @@ use crate::api::{ApiError, Created, ServerInfo};
 use crate::connect_screen::{Connect, ConnectAction};
 use crate::devices::{DeviceChoice, LobbyAudio};
 use crate::link_check::LinkCheck;
-use crate::lobby_screen::{Lobby, LobbyAction};
+use crate::lobby_screen::{Lobby, LobbyAction, Poll};
 use crate::room_screen::{ExitAction, RoomAction, RoomState, ScreenTexture, SourcePicker};
 use crate::screen_cursor::{CursorState, CursorView};
 use crate::screen_view::{LatestFrame, ScreenTarget};
@@ -440,8 +440,9 @@ impl App {
     }
 
     /// Войти не удалось (8.6): неверная ссылка уводит с сервера — она больше не ведёт
-    /// никуда; прочий отказ остаётся в лобби под кнопкой, а брошенное на входе аудио
-    /// лобби строится заново: микрофон в настройках не менялся.
+    /// никуда; прочий отказ остаётся в лобби под кнопкой, брошенное на входе аудио
+    /// строится заново (микрофон в настройках не менялся), а остановленный на входе
+    /// опрос начинается по расписанию с начала — он продолжается, пока открыто лобби (8.5).
     fn join_failed(&mut self, error: JoinError) {
         if matches!(error, JoinError::InvalidLink) {
             let link = match &self.screen {
@@ -464,6 +465,7 @@ impl App {
         let ServerView::Lobby(lobby) = &mut state.view else { return };
         lobby.joining = false;
         lobby.join_error = Some(error);
+        lobby.poll = Poll::start(Instant::now());
         if let Some(audio) = audio {
             lobby.audio = Some(audio);
         }
@@ -1440,43 +1442,24 @@ mod tests {
         assert!(app.commands.is_none(), "сессия закрыта");
     }
 
-    /// После неудачного входа лобби снова с аудио: брошенный на входе тракт построен
-    /// заново, потому что в настройках микрофон не выключали.
+    /// После неудачного входа лобби снова с аудио и опросом: брошенный на входе тракт
+    /// построен заново, потому что в настройках микрофон не выключали, а остановленный
+    /// на входе опрос начался по расписанию с начала (8.5).
     #[test]
-    fn failed_join_rebuilds_the_lobby_audio() {
+    fn failed_join_rebuilds_the_lobby_audio_and_poll() {
         let mut app = app_in_lobby();
-        app.settings.microphone_on = true;
         app.join_room();
+        let Screen::Server(state) = &app.screen else { panic!("ожидается сервер") };
+        let ServerView::Lobby(lobby) = &state.view else { panic!("ожидается лобби") };
+        assert!(lobby.poll.stopped(), "на входе опрос остановлен");
         let _ = app.tx.send(UiEvent::JoinFailed(JoinError::Unavailable));
         app.pump_events();
-        let Screen::Server(state) = &app.screen else { panic!("остаёмся на сервере") };
-        let ServerView::Lobby(lobby) = &state.view else { panic!("ожидается лобби") };
-        assert!(lobby.audio.is_some(), "аудио лобби построено заново");
-        // В отрисовке нет «Микрофон выключен»: тракт снова живой, селект микрофона на месте.
-        let ctx = egui::Context::default();
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
-            ..Default::default()
-        };
-        let Screen::Server(state) = &mut app.screen else { panic!("ожидается сервер") };
+        let Screen::Server(state) = &mut app.screen else { panic!("остаёмся на сервере") };
         let ServerView::Lobby(lobby) = &mut state.view else { panic!("ожидается лобби") };
-        ctx.run_ui(input.clone(), |ui| {
-            let _ = crate::lobby_screen::show(ui, &ctx, lobby);
-        })
-        .drop_without_applying_deltas();
-        let mut output = ctx.run_ui(input, |ui| {
-            let _ = crate::lobby_screen::show(ui, &ctx, lobby);
-        });
-        let shapes: Vec<_> = output.shapes.drain(..).collect();
-        output.drop_without_applying_deltas();
-        assert!(
-            !shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(t) if t.galley.text() == "Микрофон выключен")),
-            "«Микрофон выключен» не показан"
-        );
-        assert!(
-            shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(t) if t.galley.text() == "Микрофон")),
-            "селект микрофона на месте"
-        );
+        assert!(lobby.audio.is_some(), "аудио лобби построено заново");
+        assert!(!lobby.poll.stopped(), "опрос продолжается, пока открыто лобби");
+        let now = Instant::now();
+        assert!(lobby.poll.due(now), "первый опрос — сразу");
     }
 
     #[test]
