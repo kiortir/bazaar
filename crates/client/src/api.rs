@@ -1,42 +1,56 @@
 use std::time::Duration;
 
-use kiotalk_core::invite::Invite;
-use serde::{Deserialize, Serialize};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use kiotalk_core::link::Link;
+use serde::Deserialize;
 
 /// Дольше этого запрос к сервису ссылок не ждём.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Serialize)]
-struct TokenRequest<'a> {
-    room: &'a str,
-    exp: u64,
-    sig: &'a str,
-    name: &'a str,
+/// Комната сервера, как её отдаёт сервис.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RoomInfo {
+    pub id: String,
+    pub name: String,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ServerBrief {
+    pub id: String,
+    pub name: String,
+}
+
+/// Ответ `GET /api/server`: куда ведёт ссылка. Ни имени, ни комнат в самой ссылке нет —
+/// их знает только сервис.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ServerInfo {
+    pub server: ServerBrief,
+    pub rooms: Vec<RoomInfo>,
+}
+
+/// Ответ `POST /api/rooms/<комната>/token`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched {
     pub url: String,
     pub token: String,
+    /// Ключ шифрования: приходит только вместе с токеном и нигде не хранится.
+    pub key: [u8; 32],
 }
 
-/// Ответ `POST /api/rooms`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct CreatedRoom {
-    pub url: String,
-    /// Срок ссылки в UTC, как его прислал сервис.
-    pub expires_at: String,
+#[derive(Deserialize)]
+struct TokenResponseDto {
+    url: String,
+    token: String,
+    key: String,
 }
 
-/// Ошибка сервиса ссылок. Тексты — из таблицы раздела 8 спецификации.
+/// Ошибка сервиса ссылок. Тексты — из раздела 8 спецификации интерфейса.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiError {
-    /// Сервер не ответил на запрос.
+    /// Сеть, таймаут или 5xx: сервер не ответил.
     ServerUnavailable,
-    /// 403: подпись неверна или ссылка устарела.
-    InvalidInvite,
-    /// 401 на создание встречи.
-    BadOrganizerSecret,
+    /// 403: секрета ссылки нет в базе — ссылка неверна. Других отказов по ссылке нет.
+    InvalidLink,
     /// Код, который клиент не разбирает.
     UnexpectedStatus(u16),
     /// Ответ не разбирается.
@@ -47,8 +61,7 @@ impl ApiError {
     pub fn text(&self) -> String {
         match self {
             Self::ServerUnavailable => "Сервер недоступен".to_string(),
-            Self::InvalidInvite => "Ссылка устарела или неверна".to_string(),
-            Self::BadOrganizerSecret => "Неверный секрет организатора".to_string(),
+            Self::InvalidLink => "Ссылка неверна. Попросите её у участников сервера.".to_string(),
             Self::UnexpectedStatus(code) => format!("Сервер вернул ошибку {code}"),
             Self::BadResponse => "Сервер вернул нечитаемый ответ".to_string(),
         }
@@ -60,7 +73,13 @@ impl ApiError {
     }
 }
 
-/// Разбирает исход запроса: `denied_status` превращает в `denied`, транспортную ошибку — в «Сервер недоступен».
+/// Запрос к сервису с секретом ссылки в заголовке и общим таймаутом.
+fn authorized(request: ureq::Request, secret: &str) -> ureq::Request {
+    request.timeout(TIMEOUT).set("authorization", &format!("Bearer {secret}"))
+}
+
+/// Разбирает исход запроса: `denied_status` превращает в `denied`, 5xx и транспортную ошибку —
+/// в «Сервер недоступен».
 fn send(
     result: Result<ureq::Response, ureq::Error>,
     denied_status: u16,
@@ -69,6 +88,10 @@ fn send(
     match result {
         Ok(response) => Ok(response),
         Err(ureq::Error::Status(code, _)) if code == denied_status => Err(denied),
+        Err(ureq::Error::Status(code, _)) if code >= 500 => {
+            log::warn!("сервис ссылок ответил с кодом {code}");
+            Err(ApiError::ServerUnavailable)
+        }
         Err(ureq::Error::Status(code, _)) => Err(ApiError::UnexpectedStatus(code)),
         Err(error) => {
             log::warn!("сервис ссылок недоступен: {error}");
@@ -84,27 +107,36 @@ fn read_json<T: serde::de::DeserializeOwned>(response: ureq::Response) -> Result
     })
 }
 
-/// Меняет ссылку на токен LiveKit. Ключ шифрования в запрос не попадает.
-pub fn fetch_token(service_base: &str, invite: &Invite, name: &str) -> Result<Fetched, ApiError> {
-    let request = TokenRequest {
-        room: &invite.room,
-        exp: invite.expires_at,
-        sig: &invite.sig_b64(),
-        name,
-    };
-    let body = serde_json::to_value(request).map_err(|_| ApiError::BadResponse)?;
-    let response = ureq::post(&format!("{service_base}/api/token")).timeout(TIMEOUT).send_json(body);
-    read_json(send(response, 403, ApiError::InvalidInvite)?)
+/// Спрашивает сервис, куда ведёт ссылка: имя сервера и его комнаты. Секрет ссылки уходит
+/// в заголовке; сервис читает только свою базу и ничего не создаёт.
+pub fn fetch_server(link: &Link) -> Result<ServerInfo, ApiError> {
+    let response = authorized(ureq::get(&format!("{}/api/server", link.base)), &link.secret).call();
+    read_json(send(response, 403, ApiError::InvalidLink)?)
 }
 
-/// Создаёт встречу по секрету организатора и возвращает ссылку на неё.
-pub fn create_room(service_base: &str, organizer_secret: &str) -> Result<CreatedRoom, ApiError> {
-    let authorization = format!("Bearer {organizer_secret}");
-    let response = ureq::post(&format!("{service_base}/api/rooms"))
-        .timeout(TIMEOUT)
-        .set("authorization", &authorization)
-        .call();
-    read_json(send(response, 401, ApiError::BadOrganizerSecret)?)
+/// Меняет секрет ссылки на токен LiveKit и ключ шифрования. Ключ только приходит:
+/// в запросах клиента его нет никогда.
+pub fn fetch_token(link: &Link, room: &str, name: &str) -> Result<Fetched, ApiError> {
+    let response = authorized(ureq::post(&format!("{}/api/rooms/{room}/token", link.base)), &link.secret)
+        .send_json(serde_json::json!({ "name": name }));
+    let response: TokenResponseDto = read_json(send(response, 403, ApiError::InvalidLink)?)?;
+    Ok(Fetched { url: response.url, token: response.token, key: decode_key(&response.key)? })
+}
+
+/// Ключ шифрования из ответа: 32 байта в base64url без заполнения.
+fn decode_key(text: &str) -> Result<[u8; 32], ApiError> {
+    let mut key = [0u8; 32];
+    let decoded = B64.decode(text).map_err(|error| unreadable_key(error.to_string()))?;
+    if decoded.len() != key.len() {
+        return Err(unreadable_key(format!("{} байтов", decoded.len())));
+    }
+    key.copy_from_slice(&decoded);
+    Ok(key)
+}
+
+fn unreadable_key(cause: impl std::fmt::Display) -> ApiError {
+    log::warn!("сервис ссылок прислал нечитаемый ключ шифрования: {cause}");
+    ApiError::BadResponse
 }
 
 #[cfg(test)]
@@ -114,12 +146,15 @@ mod tests {
         net::{TcpListener, TcpStream},
     };
 
-    use kiotalk_core::invite::Invite;
+    use serde_json::json;
 
     use super::*;
 
-    fn invite() -> Invite {
-        Invite::create("room1", 2_000, [7u8; 32], b"link-secret-for-tests")
+    const SECRET: &str = "Ab3xYzQwEr12Cd5LmNo9Pq";
+    const SERVER: &str = r#"{"server":{"id":"Ab3xYzQwEr12","name":"Штаб"},"rooms":[{"id":"default","name":"Default"}]}"#;
+
+    fn link(base: &str) -> Link {
+        Link { base: base.to_string(), secret: SECRET.to_string() }
     }
 
     /// Сервер на один запрос: возвращает свой адрес и канал с текстом запроса.
@@ -163,40 +198,76 @@ mod tests {
         }
     }
 
-    #[test]
-    fn token_request_carries_invite_without_key() {
-        let (base, request) = serve_once("200 OK", r#"{"url":"wss://lk.example.com","token":"a.b.c"}"#);
-        let fetched = fetch_token(&base, &invite(), "Анна").unwrap();
-        assert_eq!(fetched.url, "wss://lk.example.com");
-        assert_eq!(fetched.token, "a.b.c");
-        let request = request.recv().unwrap();
-        assert!(request.starts_with("POST /api/token HTTP/1.1"), "{request}");
-        let body = request.split("\r\n\r\n").nth(1).unwrap();
-        let value: serde_json::Value = serde_json::from_str(body).unwrap();
-        let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        // Ключа шифрования в запросе нет: только эти четыре поля.
-        assert_eq!(keys, ["exp", "name", "room", "sig"]);
-        assert_eq!(value["name"], "Анна");
-        assert_eq!(value["room"], "room1");
+    /// Заголовок и тело запроса; заголовок — строчными буквами.
+    fn split(request: &str) -> (String, &str) {
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        (head.to_lowercase(), body)
     }
 
     #[test]
-    fn token_403_is_invalid_invite() {
-        let (base, _) = serve_once("403 Forbidden", r#"{"error":"invalid_invite"}"#);
-        assert_eq!(fetch_token(&base, &invite(), "Анна"), Err(ApiError::InvalidInvite));
+    fn server_request_carries_the_link_secret_and_nothing_else() {
+        let (base, request) = serve_once("200 OK", SERVER);
+        let server = fetch_server(&link(&base)).unwrap();
+        assert_eq!(server.server, ServerBrief { id: "Ab3xYzQwEr12".into(), name: "Штаб".into() });
+        assert_eq!(server.rooms, [RoomInfo { id: "default".into(), name: "Default".into() }]);
+        let request = request.recv().unwrap();
+        // Заголовки сведены к строчным буквам — секрет сравнивается в том же регистре.
+        let (head, body) = split(&request);
+        assert!(head.starts_with("get /api/server http/1.1"), "{head}");
+        assert!(head.contains(&format!("authorization: bearer {}", SECRET.to_lowercase())), "{head}");
+        assert!(body.is_empty(), "у запроса нет тела: ключу шифрования неоткуда утечь");
+    }
+
+    #[test]
+    fn token_request_sends_the_name_and_brings_back_the_key() {
+        let body = format!(r#"{{"url":"wss://lk.example.com","token":"a.b.c","key":"{}"}}"#, B64.encode([7u8; 32]));
+        let (base, request) = serve_once("200 OK", &body);
+        let fetched = fetch_token(&link(&base), "default", "Анна").unwrap();
+        assert_eq!(fetched, Fetched { url: "wss://lk.example.com".into(), token: "a.b.c".into(), key: [7; 32] });
+        let request = request.recv().unwrap();
+        let (head, body) = split(&request);
+        assert!(head.starts_with("post /api/rooms/default/token http/1.1"), "{head}");
+        assert!(head.contains(&format!("authorization: bearer {}", SECRET.to_lowercase())), "{head}");
+        // В теле только имя: ключ шифрования клиент никогда не отправляет.
+        assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(), json!({ "name": "Анна" }));
+    }
+
+    #[test]
+    fn forbidden_link_is_invalid() {
+        let (base, _) = serve_once("403 Forbidden", r#"{"error":"invalid_link"}"#);
+        assert_eq!(fetch_server(&link(&base)), Err(ApiError::InvalidLink));
+        let (base, _) = serve_once("403 Forbidden", r#"{"error":"invalid_link"}"#);
+        assert_eq!(fetch_token(&link(&base), "default", "Анна"), Err(ApiError::InvalidLink));
+    }
+
+    #[test]
+    fn server_errors_are_unavailable() {
+        for status in ["500 Internal Server Error", "503 Service Unavailable"] {
+            let (base, _) = serve_once(status, r#"{"error":"room_unavailable","detail":"…"}"#);
+            assert_eq!(fetch_server(&link(&base)), Err(ApiError::ServerUnavailable), "{status}");
+        }
+        let (base, _) = serve_once("503 Service Unavailable", r#"{"error":"room_unavailable"}"#);
+        assert_eq!(fetch_token(&link(&base), "default", "Анна"), Err(ApiError::ServerUnavailable));
     }
 
     #[test]
     fn other_status_is_unexpected() {
+        let (base, _) = serve_once("404 Not Found", r#"{"error":"unknown_room"}"#);
+        assert_eq!(fetch_token(&link(&base), "other", "Анна"), Err(ApiError::UnexpectedStatus(404)));
         let (base, _) = serve_once("400 Bad Request", r#"{"error":"bad_request"}"#);
-        assert_eq!(fetch_token(&base, &invite(), "Анна"), Err(ApiError::UnexpectedStatus(400)));
+        assert_eq!(fetch_token(&link(&base), "default", "Анна"), Err(ApiError::UnexpectedStatus(400)));
     }
 
     #[test]
     fn unreadable_answer_is_bad_response() {
         let (base, _) = serve_once("200 OK", "not json");
-        assert_eq!(fetch_token(&base, &invite(), "Анна"), Err(ApiError::BadResponse));
+        assert_eq!(fetch_server(&link(&base)), Err(ApiError::BadResponse));
+        // Ключ не из 32 байтов и не в base64url.
+        for key in [B64.encode([7u8; 16]), "не base64***".to_string(), String::new()] {
+            let body = format!(r#"{{"url":"wss://lk.example.com","token":"a.b.c","key":"{key}"}}"#);
+            let (base, _) = serve_once("200 OK", &body);
+            assert_eq!(fetch_token(&link(&base), "default", "Анна"), Err(ApiError::BadResponse), "ключ {key:?}");
+        }
     }
 
     #[test]
@@ -206,32 +277,21 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}", listener.local_addr().unwrap())
         };
-        assert_eq!(fetch_token(&base, &invite(), "Анна"), Err(ApiError::ServerUnavailable));
-    }
-
-    #[test]
-    fn create_room_sends_secret_and_returns_link() {
-        let body = r#"{"url":"http://127.0.0.1:8080/j#r=1","expires_at":"2026-11-24T12:00:00Z"}"#;
-        let (base, request) = serve_once("200 OK", body);
-        let created = create_room(&base, "dev-organizer-secret").unwrap();
-        assert_eq!(created.url, "http://127.0.0.1:8080/j#r=1");
-        assert_eq!(created.expires_at, "2026-11-24T12:00:00Z");
-        let request = request.recv().unwrap();
-        assert!(request.starts_with("POST /api/rooms HTTP/1.1"), "{request}");
-        assert!(request.to_lowercase().contains("authorization: bearer dev-organizer-secret"), "{request}");
-    }
-
-    #[test]
-    fn create_room_401_is_bad_secret() {
-        let (base, _) = serve_once("401 Unauthorized", r#"{"error":"unauthorized"}"#);
-        assert_eq!(create_room(&base, "nope"), Err(ApiError::BadOrganizerSecret));
+        assert_eq!(fetch_server(&link(&base)), Err(ApiError::ServerUnavailable));
     }
 
     #[test]
     fn only_unavailable_server_is_retryable() {
         assert!(ApiError::ServerUnavailable.retryable());
-        for error in [ApiError::InvalidInvite, ApiError::BadOrganizerSecret, ApiError::UnexpectedStatus(500), ApiError::BadResponse] {
+        for error in [ApiError::InvalidLink, ApiError::UnexpectedStatus(404), ApiError::BadResponse] {
             assert!(!error.retryable(), "{error:?}");
         }
+    }
+
+    #[test]
+    fn errors_name_their_texts() {
+        assert_eq!(ApiError::InvalidLink.text(), "Ссылка неверна. Попросите её у участников сервера.");
+        assert_eq!(ApiError::ServerUnavailable.text(), "Сервер недоступен");
+        assert_eq!(ApiError::UnexpectedStatus(404).text(), "Сервер вернул ошибку 404");
     }
 }

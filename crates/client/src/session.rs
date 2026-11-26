@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Context;
-use kiotalk_core::invite::{parse, service_base};
+use kiotalk_core::link::Link;
 use kiotalk_core::recording::InterruptReason;
 use livekit::e2ee::{
     E2eeOptions, EncryptionType,
@@ -45,16 +45,24 @@ const WATCH_STALL: Duration = Duration::from_secs(10);
 /// тикам: не чаще одного сигнала за этот интервал.
 const SUBSCRIPTION_SPACING: Duration = Duration::from_secs(1);
 
-/// Так SDK 0.12 показывает отказ сервера на рукопожатии. Сервер LiveKit отвечает 500, когда комната
-/// заполнена, и причину не передаёт (`ErrMaxParticipantsExceeded`, `pkg/rtc/errors.go` сервера).
-const ROOM_FULL_MARKER: &str = "handshake error: 500";
-const ROOM_FULL_TEXT: &str = "Встреча заполнена: максимум 10 участников";
-const CONNECTION_LOST: &str = "Соединение с встречей потеряно";
-const ROOM_FINISHED: &str = "Встреча завершена";
+const CONNECTION_LOST: &str = "Связь с комнатой потеряна";
 const MICROPHONE_UNAVAILABLE: &str = "Микрофон недоступен: вы вошли без микрофона";
 
 /// Состояние соединения, которое окно показывает сразу после входа.
 pub(crate) const CONNECTION_CONNECTED: &str = "Подключено";
+
+/// Сервер и комната kiotalk, в которые входит участник. Всё, что окно знает о комнате,
+/// приходит из сведений о сервере, а не из LiveKit.
+#[derive(Clone, Debug)]
+pub struct Target {
+    /// Ссылка на сервер: по её секрету сервис ссылок узнаёт участника.
+    pub link: Link,
+    /// Имя сервера: по нему называется папка записи.
+    pub server_name: String,
+    /// Идентификатор комнаты в сервисе ссылок и имя, каким его знает пользователь.
+    pub room_id: String,
+    pub room_name: String,
+}
 
 pub struct JoinParams {
     pub url: String,
@@ -144,6 +152,7 @@ pub struct ParticipantRow {
 
 #[derive(Debug)]
 pub enum UiEvent {
+    /// Комната открыта; `room` — её имя, каким его знает пользователь.
     Connected { room: String },
     ConnectionChanged(String),
     /// Весь список участников: окно заменяет свой целиком.
@@ -171,9 +180,9 @@ pub enum UiEvent {
     Failed { text: String, retryable: bool },
 }
 
-/// Разбирает ссылку, получает токен у сервиса и проводит встречу. Всё в одной tokio-задаче.
-pub fn spawn_by_link(
-    link: String,
+/// Берёт токен у сервиса по секрету ссылки и проводит встречу. Всё в одной tokio-задаче.
+pub fn spawn(
+    target: Target,
     name: String,
     microphone_on: bool,
     noise_suppression_on: bool,
@@ -188,29 +197,18 @@ pub fn spawn_by_link(
             let _ = tx.send(UiEvent::Failed { text, retryable });
         };
 
-        let invite = match parse(&link) {
-            Ok(invite) => invite,
-            Err(error) => return failed(format!("Некорректная ссылка: {error}"), false),
-        };
-        let Some(service_base) = service_base(link.trim()) else {
-            return failed("Некорректная ссылка: это не адрес сервиса".to_string(), false);
-        };
-        let key = match invite.key() {
-            Ok(key) => key,
-            Err(error) => return failed(format!("Некорректная ссылка: {error}"), false),
-        };
-
-        let request =
-            tokio::task::spawn_blocking(move || api::fetch_token(&service_base, &invite, &name));
+        let (link, room_id) = (target.link.clone(), target.room_id.clone());
+        let request = tokio::task::spawn_blocking(move || api::fetch_token(&link, &room_id, &name));
         let fetched = match request.await {
             Ok(Ok(fetched)) => fetched,
             Ok(Err(error)) => return failed(error.text(), error.retryable()),
             Err(error) => return failed(format!("Сервер недоступен: {error}"), true),
         };
 
-        let params = JoinParams { url: fetched.url, token: fetched.token, key: key.to_vec() };
+        // Ключ шифрования берётся из ответа и живёт, пока живёт сессия.
+        let params = JoinParams { url: fetched.url, token: fetched.token, key: fetched.key.to_vec() };
         let sink = SessionSink { events, repaint, frame, screen };
-        if let Err(error) = run(params, microphone_on, noise_suppression_on, sink, commands).await {
+        if let Err(error) = run(params, &target, microphone_on, noise_suppression_on, sink, commands).await {
             let (text, retryable) = join_failure(&format!("{error:#}"));
             failed(text, retryable);
         }
@@ -220,6 +218,7 @@ pub fn spawn_by_link(
 /// Подключается к комнате и обслуживает встречу, пока не случится `End`.
 async fn run(
     params: JoinParams,
+    target: &Target,
     microphone_on: bool,
     noise_suppression_on: bool,
     sink: SessionSink,
@@ -274,7 +273,7 @@ async fn run(
         }
     }
 
-    let _ = tx.send(UiEvent::Connected { room: room.name() });
+    let _ = tx.send(UiEvent::Connected { room: target.room_name.clone() });
     for notice in notices {
         let _ = tx.send(UiEvent::Notice(notice));
     }
@@ -914,14 +913,13 @@ enum End {
 }
 
 fn disconnected_end(reason: DisconnectReason) -> End {
-    match reason {
-        DisconnectReason::ClientInitiated => End::Left,
-        DisconnectReason::RoomClosed | DisconnectReason::RoomDeleted => End::Lost(ROOM_FINISHED.to_string()),
-        reason => {
-            log::warn!("отключён от комнаты: {reason:?}");
-            End::Lost(CONNECTION_LOST.to_string())
-        }
+    if reason == DisconnectReason::ClientInitiated {
+        return End::Left;
     }
+    // Всё остальное — не по воле участника: обрыв сети, закрытие или удаление комнаты LiveKit,
+    // например после перезапуска сервера. Комната kiotalk вечная, для участника это один обрыв.
+    log::warn!("отключён от комнаты: {reason:?}");
+    End::Lost(CONNECTION_LOST.to_string())
 }
 
 /// Обрыв относится к записи, которая идёт сейчас. Сообщение прежнего писателя, дошедшее
@@ -991,12 +989,9 @@ fn interruption_notice(reason: InterruptReason, folder: &Path) -> String {
 }
 
 /// Переводит ошибку подключения к комнате в сообщение окна и признак кнопки «Повторить».
+/// Предела участников у комнаты нет, поэтому любой отказ — временный.
 fn join_failure(error_text: &str) -> (String, bool) {
-    if error_text.contains(ROOM_FULL_MARKER) {
-        (ROOM_FULL_TEXT.to_string(), false)
-    } else {
-        (format!("Не удалось войти в комнату: {error_text}"), true)
-    }
+    (format!("Не удалось войти в комнату: {error_text}"), true)
 }
 
 /// Собирает список участников: первым идёт сам участник, остальные — по имени.
@@ -1253,13 +1248,13 @@ mod tests {
     }
 
     #[test]
-    fn full_room_is_not_retryable() {
-        let text = "не удалось подключиться к серверу: signal failure: handshake error: 500 Internal Server Error";
-        assert_eq!(join_failure(text), (ROOM_FULL_TEXT.to_string(), false));
-    }
-
-    #[test]
-    fn other_join_failures_can_be_retried() {
+    fn join_failures_can_be_retried() {
+        // Предела участников нет: отказ с кодом 500 на рукопожатии — не «комната заполнена».
+        let full_like = "signal failure: handshake error: 500 Internal Server Error";
+        assert_eq!(
+            join_failure(full_like),
+            ("Не удалось войти в комнату: signal failure: handshake error: 500 Internal Server Error".to_string(), true)
+        );
         let (text, retryable) = join_failure("signal failure: transport connection error: отказано");
         assert_eq!(text, "Не удалось войти в комнату: signal failure: transport connection error: отказано");
         assert!(retryable);
@@ -1387,9 +1382,12 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_notice_names_the_cause() {
+    fn any_disconnect_not_by_the_user_is_a_lost_connection() {
         assert_eq!(disconnected_end(DisconnectReason::ClientInitiated), End::Left);
-        assert_eq!(disconnected_end(DisconnectReason::RoomDeleted), End::Lost(ROOM_FINISHED.to_string()));
+        // Закрытие или удаление комнаты LiveKit — например, перезапущен сервер: для участника
+        // это тот же обрыв, а не «встреча завершена»: комната вечная.
+        assert_eq!(disconnected_end(DisconnectReason::RoomDeleted), End::Lost(CONNECTION_LOST.to_string()));
+        assert_eq!(disconnected_end(DisconnectReason::RoomClosed), End::Lost(CONNECTION_LOST.to_string()));
         assert_eq!(disconnected_end(DisconnectReason::UnknownReason), End::Lost(CONNECTION_LOST.to_string()));
     }
 }

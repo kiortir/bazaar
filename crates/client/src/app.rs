@@ -4,27 +4,26 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kiotalk_core::{APP_NAME, invite::service_base, settings::Settings};
+use kiotalk_core::{APP_NAME, link::Link, settings::Settings};
 use tokio::sync::mpsc;
 
-use crate::api::{ApiError, CreatedRoom};
+use crate::api::{ApiError, ServerInfo};
 use crate::room_screen::{self, ExitAction, RoomAction, RoomState, ScreenTexture, SourcePicker};
 use crate::screen_view::{LatestFrame, ScreenTarget};
 use crate::session::{
-    self, Device, ParticipantRow, RecordingState, SessionCommand, SessionSink, Sharing, UiEvent,
+    self, Device, ParticipantRow, RecordingState, SessionCommand, SessionSink, Sharing, Target, UiEvent,
 };
-use crate::start_screen::{
-    self, SettingsAction, StartAction, StartError, StartForm, validate_join_form,
-};
+use crate::start_screen::{self, StartAction, StartError, StartForm, validate_join_form};
 
-/// Результат запроса «Создать встречу»: из фоновой задачи в окно.
-type CreateResult = Result<CreatedRoom, ApiError>;
+/// Результат проверки ссылки у сервиса: из фоновой задачи в окно.
+type LookupResult = Result<ServerInfo, ApiError>;
 
 /// Столько окно ждёт выхода из встречи после подтверждения: не отпустила — закрывается и так.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 enum Screen {
     Start(StartForm),
+    /// Сервис проверяет ссылку, затем сессия подключает комнату.
     Connecting,
     InRoom(RoomView),
 }
@@ -87,20 +86,15 @@ pub struct App {
     screen_target: Arc<ScreenTarget>,
     tx: mpsc::UnboundedSender<UiEvent>,
     rx: mpsc::UnboundedReceiver<UiEvent>,
-    create_tx: mpsc::UnboundedSender<CreateResult>,
-    create_rx: mpsc::UnboundedReceiver<CreateResult>,
+    /// Ответы сервиса на проверку ссылки.
+    lookup_tx: mpsc::UnboundedSender<LookupResult>,
+    lookup_rx: mpsc::UnboundedReceiver<LookupResult>,
     /// Канал команд текущей сессии; `None`, пока встречи нет.
     commands: Option<mpsc::UnboundedSender<SessionCommand>>,
     settings: Settings,
     settings_path: PathBuf,
-    settings_open: bool,
-    /// Почему открыты настройки: подсказка вверху окна.
-    settings_hint: Option<&'static str>,
-    settings_error: Option<String>,
-    /// Редактируемая копия настроек: применяется кнопкой «Сохранить».
-    draft: Settings,
-    /// Ссылка, по которой вошли: её копирует «Пригласить» во встрече.
-    link: String,
+    /// Ссылка, по которой входят: её копирует «Пригласить» во встрече.
+    link: Option<Link>,
     screen: Screen,
     /// Открыт вопрос о выходе во время записи.
     confirm_exit: bool,
@@ -117,18 +111,16 @@ impl App {
             .build()
             .expect("не удалось запустить tokio");
         let (tx, rx) = mpsc::unbounded_channel();
-        let (create_tx, create_rx) = mpsc::unbounded_channel();
+        let (lookup_tx, lookup_rx) = mpsc::unbounded_channel();
 
         let settings_path = settings_path();
-        // Файла нет — первый запуск: сразу просим секрет организатора.
-        let first_run = !settings_path.exists();
         let (settings, settings_error) = match Settings::load(&settings_path) {
             Ok(settings) => (settings, None),
             Err(error) => (Settings::default(), Some(error.to_string())),
         };
-        // Копии снимаются до того, как `settings` уйдёт в структуру.
-        let draft = settings.clone();
-        let name = settings.name.clone();
+        let mut form = StartForm::new(&settings.name);
+        // Файл настроек не читается: пользователь узнаёт об этом сразу и вводит имя заново.
+        form.error = settings_error.map(|text| StartError { text, retryable: false });
         Self {
             rt,
             ctx,
@@ -136,17 +128,13 @@ impl App {
             screen_target: Arc::default(),
             tx,
             rx,
-            create_tx,
-            create_rx,
+            lookup_tx,
+            lookup_rx,
             commands: None,
             settings,
             settings_path,
-            settings_open: first_run || settings_error.is_some(),
-            settings_hint: first_run.then_some(start_screen::HINT_FIRST_RUN),
-            settings_error,
-            draft,
-            link: String::new(),
-            screen: Screen::Start(StartForm::new(&name)),
+            link: None,
+            screen: Screen::Start(form),
             confirm_exit: false,
             exit_by: None,
             closing: false,
@@ -168,21 +156,14 @@ impl App {
         while let Ok(event) = self.rx.try_recv() {
             self.apply_event(event);
         }
-        while let Ok(result) = self.create_rx.try_recv() {
-            self.apply_created(result);
+        while let Ok(result) = self.lookup_rx.try_recv() {
+            self.apply_lookup(result);
         }
     }
 
     fn apply_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::Connected { room } => {
-                // Адрес сервера подставляется из первой ссылки, по которой вошли, если его ещё не задали.
-                if self.settings.server_url.is_empty() {
-                    if let Some(base) = service_base(&self.link) {
-                        self.settings.server_url = base;
-                        self.save_settings();
-                    }
-                }
                 self.screen = Screen::InRoom(RoomView::new(room, self.settings.noise_suppression_on));
             }
             UiEvent::ConnectionChanged(state) => {
@@ -252,69 +233,29 @@ impl App {
         }
     }
 
-    fn apply_created(&mut self, result: CreateResult) {
-        if let Screen::Start(form) = &mut self.screen {
-            form.busy = false;
-        }
+    fn apply_lookup(&mut self, result: LookupResult) {
         match result {
-            Ok(created) => {
-                if let Screen::Start(form) = &mut self.screen {
-                    self.link = created.url.clone();
-                    form.link = created.url;
-                    form.created_until = Some(created.expires_at);
-                    form.error = None;
-                }
-            }
-            Err(error) => {
-                if let Screen::Start(form) = &mut self.screen {
-                    form.error = Some(StartError { text: error.text(), retryable: error.retryable() });
-                }
-                // Неверный секрет: сразу открываем поле, где его поправить.
-                if error == ApiError::BadOrganizerSecret {
-                    self.open_settings(Some(start_screen::HINT_BAD_SECRET));
-                }
-            }
+            Ok(server) => self.enter_server(server),
+            Err(error) => self.back_to_start(error.text(), error.retryable()),
         }
     }
 
-    /// Возвращает на стартовый экран, сохраняя имя и ссылку. Вопрос о выходе снимается:
-    /// записи больше нет, и на стартовом экране он не нужен.
-    fn back_to_start(&mut self, text: String, retryable: bool) {
-        self.commands = None;
-        self.confirm_exit = false;
-        self.screen = Screen::Start(StartForm {
-            name: self.settings.name.clone(),
-            link: self.link.clone(),
-            error: (!text.is_empty()).then(|| StartError { text, retryable }),
-            created_until: None,
-            busy: false,
-        });
-    }
-
-    fn join(&mut self) {
-        let Screen::Start(form) = &self.screen else {
+    /// Ссылка верна: сервер запоминается, сессия берёт токен и подключается к комнате.
+    fn enter_server(&mut self, server: ServerInfo) {
+        let Some(link) = self.link.clone() else {
             return;
         };
-        if form.busy {
-            return;
+        let Some(room) = server.rooms.into_iter().next() else {
+            return self.back_to_start(ApiError::BadResponse.text(), ApiError::BadResponse.retryable());
+        };
+        // «Войти» ставит сервер первым в список — новый добавляет. Адрес сервиса берётся
+        // из первой ссылки, по которой вошли, если его ещё не задали.
+        if self.settings.server_url.is_empty() {
+            self.settings.server_url = link.base.clone();
         }
-        let form = match validate_join_form(&form.name, &form.link) {
-            Ok(form) => form,
-            Err(text) => {
-                if let Screen::Start(form) = &mut self.screen {
-                    form.error = Some(StartError { text: text.to_string(), retryable: false });
-                }
-                return;
-            }
-        };
-        let (name, link) = form;
-        // Имя запоминается: при следующем запуске оно уже стоит в поле.
-        self.settings.name = name.clone();
+        self.settings.touch_server(&server.server.id, &server.server.name, &link.url());
         self.save_settings();
-        self.link = link.clone();
-        // Окно настроек закрывается: после входа его черновик устарел бы, и «Сохранить»
-        // записал бы старые значения поверх новых.
-        self.close_settings();
+        let target = Target { link, server_name: server.server.name, room_id: room.id, room_name: room.name };
         let (commands, receiver) = mpsc::unbounded_channel();
         self.commands = Some(commands);
         // Своя очередь кадров на каждую встречу: кадры прежней не попадают в новую.
@@ -326,104 +267,58 @@ impl App {
             SessionSink { events: self.tx.clone(), repaint: self.ctx.clone(), frame: frames, screen: screen_target };
         // Микрофон входит в сохранённом состоянии: выключенный не публикуется вовсе,
         // вместо публикации с немедленным снятием.
-        session::spawn_by_link(
-            link,
-            name,
+        session::spawn(
+            target,
+            self.settings.name.clone(),
             self.settings.microphone_on,
             self.settings.noise_suppression_on,
             sink,
             receiver,
             self.rt.handle(),
         );
-        self.screen = Screen::Connecting;
     }
 
-    fn create_meeting(&mut self) {
-        let Screen::Start(form) = &self.screen else {
-            return;
-        };
-        if form.busy {
-            return;
-        }
-        // Без адреса сервера или секрета организатора встречу не создать: просим недостающее.
-        let Some(server) = service_base(&self.settings.server_url) else {
-            self.open_settings(Some(start_screen::HINT_NO_SERVER));
-            return;
-        };
-        if self.settings.organizer_secret.is_empty() {
-            self.open_settings(Some(start_screen::HINT_NO_SECRET));
-            return;
-        }
-        if let Screen::Start(form) = &mut self.screen {
-            form.busy = true;
-            form.error = None;
-        }
-        let secret = self.settings.organizer_secret.clone();
-        let tx = self.create_tx.clone();
-        self.rt.spawn(async move {
-            let result = tokio::task::spawn_blocking(move || crate::api::create_room(&server, &secret))
-                .await
-                .unwrap_or(Err(ApiError::BadResponse));
-            let _ = tx.send(result);
+    /// Возвращает на стартовый экран, сохраняя имя и ссылку. Вопрос о выходе снимается:
+    /// записи больше нет, и на стартовом экране он не нужен.
+    fn back_to_start(&mut self, text: String, retryable: bool) {
+        self.commands = None;
+        self.confirm_exit = false;
+        self.screen = Screen::Start(StartForm {
+            name: self.settings.name.clone(),
+            link: self.link.as_ref().map_or_else(String::new, Link::url),
+            error: (!text.is_empty()).then(|| StartError { text, retryable }),
         });
     }
 
-    fn open_settings(&mut self, hint: Option<&'static str>) {
-        self.draft = self.settings.clone();
-        self.settings_open = true;
-        self.settings_hint = hint;
-        self.settings_error = None;
+    fn join(&mut self) {
+        let Screen::Start(form) = &self.screen else {
+            return;
+        };
+        let (name, link) = match validate_join_form(&form.name, &form.link) {
+            Ok(form) => form,
+            Err(text) => {
+                if let Screen::Start(form) = &mut self.screen {
+                    form.error = Some(StartError { text: text.to_string(), retryable: false });
+                }
+                return;
+            }
+        };
+        // Имя запоминается: при следующем запуске оно уже стоит в поле.
+        self.settings.name = name;
+        self.save_settings();
+        self.link = Some(link.clone());
+        let tx = self.lookup_tx.clone();
+        self.rt.spawn(async move {
+            let result =
+                tokio::task::spawn_blocking(move || crate::api::fetch_server(&link)).await.unwrap_or(Err(ApiError::BadResponse));
+            let _ = tx.send(result);
+        });
+        self.screen = Screen::Connecting;
     }
 
     fn save_settings(&mut self) {
         if let Err(error) = self.settings.save(&self.settings_path) {
             log::warn!("{error}");
-        }
-    }
-
-    fn close_settings(&mut self) {
-        self.settings_open = false;
-        self.settings_hint = None;
-        self.settings_error = None;
-    }
-
-    fn apply_settings(&mut self, action: SettingsAction) {
-        match action {
-            SettingsAction::Close => self.close_settings(),
-            SettingsAction::Save => {
-                let mut settings = self.draft.clone();
-                settings.server_url = settings.server_url.trim().to_string();
-                settings.organizer_secret = settings.organizer_secret.trim().to_string();
-                // В поле могли вставить ссылку целиком: берём из неё адрес сервиса.
-                if !settings.server_url.is_empty() {
-                    match service_base(&settings.server_url) {
-                        Some(base) => settings.server_url = base,
-                        None => {
-                            self.settings_error = Some(start_screen::BAD_SERVER_URL.to_string());
-                            return;
-                        }
-                    }
-                }
-                match settings.save(&self.settings_path) {
-                    Ok(()) => {
-                        self.settings = settings;
-                        self.close_settings();
-                        // Ошибка на стартовом экране могла быть из-за настроек: снимаем её.
-                        if let Screen::Start(form) = &mut self.screen {
-                            form.error = None;
-                        }
-                    }
-                    Err(error) => self.settings_error = Some(error.to_string()),
-                }
-            }
-        }
-    }
-
-    fn apply_start(&mut self, action: StartAction) {
-        match action {
-            StartAction::Join | StartAction::Retry => self.join(),
-            StartAction::OpenSettings => self.open_settings(None),
-            StartAction::CreateMeeting => self.create_meeting(),
         }
     }
 
@@ -447,7 +342,7 @@ impl App {
     fn apply_room(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, action: RoomAction) {
         let command = match action {
             RoomAction::CopyLink => {
-                ui.ctx().copy_text(self.link.clone());
+                ui.ctx().copy_text(self.link.as_ref().map_or_else(String::new, Link::url));
                 return;
             }
             RoomAction::StartRecording => {
@@ -475,25 +370,25 @@ impl App {
             }
             RoomAction::StopScreenShare => SessionCommand::StopScreenShare,
             RoomAction::Watch(identity) => SessionCommand::Watch(identity),
-                RoomAction::ToggleMicrophone => {
-                    let on = match &self.screen {
-                        Screen::InRoom(view) => !view.participants.iter().any(|row| row.is_self && row.microphone_on),
-                        _ => false,
-                    };
-                    // Состояние запоминается: следующий вход сразу публикует микрофон в нём.
-                    self.settings.microphone_on = on;
-                    self.save_settings();
-                    SessionCommand::SetMicrophone(on)
+            RoomAction::ToggleMicrophone => {
+                let on = match &self.screen {
+                    Screen::InRoom(view) => !view.participants.iter().any(|row| row.is_self && row.microphone_on),
+                    _ => false,
+                };
+                // Состояние запоминается: следующий вход сразу публикует микрофон в нём.
+                self.settings.microphone_on = on;
+                self.save_settings();
+                SessionCommand::SetMicrophone(on)
+            }
+            RoomAction::ToggleNoiseSuppression => {
+                // Состояние запоминается: следующий вход стартует тракт с тем же фильтром.
+                self.settings.noise_suppression_on = !self.settings.noise_suppression_on;
+                self.save_settings();
+                if let Screen::InRoom(view) = &mut self.screen {
+                    view.noise_suppression = self.settings.noise_suppression_on;
                 }
-                RoomAction::ToggleNoiseSuppression => {
-                    // Состояние запоминается: следующий вход стартует тракт с тем же фильтром.
-                    self.settings.noise_suppression_on = !self.settings.noise_suppression_on;
-                    self.save_settings();
-                    if let Screen::InRoom(view) = &mut self.screen {
-                        view.noise_suppression = self.settings.noise_suppression_on;
-                    }
-                    SessionCommand::SetNoiseSuppression(self.settings.noise_suppression_on)
-                }
+                SessionCommand::SetNoiseSuppression(self.settings.noise_suppression_on)
+            }
             RoomAction::SelectMicrophone(id) => SessionCommand::SelectMicrophone(id),
             RoomAction::SelectOutput(id) => SessionCommand::SelectOutput(id),
             RoomAction::Leave => SessionCommand::Leave,
@@ -588,8 +483,9 @@ impl eframe::App for App {
                 );
             }
         }
-        for action in start_actions {
-            self.apply_start(action);
+        // «Войти» и «Повторить» входят с теми же именем и ссылкой.
+        if start_actions.iter().any(|action| matches!(action, StartAction::Join | StartAction::Retry)) {
+            self.join();
         }
         for action in room_actions {
             self.apply_room(ui, frame, action);
@@ -599,32 +495,43 @@ impl eframe::App for App {
                 self.apply_exit(action);
             }
         }
-        if self.settings_open {
-            let actions = start_screen::show_settings(
-                ui.ctx(),
-                &mut self.draft,
-                self.settings_hint,
-                self.settings_error.as_deref(),
-                self.settings_hint == Some(start_screen::HINT_FIRST_RUN),
-            );
-            for action in actions {
-                self.apply_settings(action);
-            }
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use super::*;
+    use crate::api::{RoomInfo, ServerBrief};
     use crate::screen_capture::{CaptureKind, CaptureTarget};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// Свой файл настроек на тест: окно сохраняет в него список серверов.
+    fn settings_path() -> PathBuf {
+        let unique = format!("kiotalk-app-{}-{}.toml", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        std::env::temp_dir().join(unique)
+    }
+
+    fn link() -> Link {
+        Link::parse("https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq").unwrap()
+    }
+
+    fn server() -> ServerInfo {
+        ServerInfo {
+            server: ServerBrief { id: "Ab3xYzQwEr12".into(), name: "Штаб".into() },
+            rooms: vec![RoomInfo { id: "default".into(), name: "Default".into() }],
+        }
+    }
 
     /// Идёт ли запись: её нельзя оборвать закрытием окна без вопроса.
     #[test]
     fn only_active_recording_blocks_closing() {
-        let room = |recording| Screen::InRoom(RoomView { recording, ..RoomView::new("room1".to_string(), false) });
+        let room = |recording| Screen::InRoom(RoomView { recording, ..RoomView::new("Default".to_string(), false) });
         for (screen, active) in [
             (room(RecordingState::Active(PathBuf::from("C:/Записи"))), true),
             (room(RecordingState::Finished(PathBuf::from("C:/Записи"))), false),
@@ -637,7 +544,7 @@ mod tests {
 
     #[test]
     fn exit_question_does_not_outlive_the_meeting() {
-        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false)));
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("Default".to_string(), false)));
         app.confirm_exit = true;
         let _ = app.tx.send(UiEvent::Left { notice: String::new() });
         app.pump_events();
@@ -646,8 +553,72 @@ mod tests {
     }
 
     #[test]
+    fn checked_link_remembers_the_server_and_hands_the_room_to_the_session() {
+        let path = settings_path();
+        let mut app = app_with_screen(Screen::Connecting);
+        app.settings_path = path.clone();
+        app.link = Some(link());
+        let _ = app.lookup_tx.send(Ok(server()));
+        app.pump_events();
+        let remembered = kiotalk_core::settings::RememberedServer {
+            id: "Ab3xYzQwEr12".into(),
+            name: "Штаб".into(),
+            url: "https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq".into(),
+        };
+        assert_eq!(app.settings.servers, vec![remembered.clone()], "«Войти» ставит сервер в список");
+        assert_eq!(app.settings.server_url, "https://<service-domain>", "адрес сервиса — из первой ссылки");
+        assert!(app.commands.is_some(), "сессия комнаты запущена");
+        // Список серверов переживёт перезапуск: он в файле настроек.
+        assert_eq!(Settings::load(&path).unwrap().servers, vec![remembered]);
+        // Повторный вход по той же ссылке не дублирует сервер.
+        app.screen = Screen::Connecting;
+        let _ = app.lookup_tx.send(Ok(server()));
+        app.pump_events();
+        assert_eq!(app.settings.servers.len(), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_link_check_returns_to_start_with_the_spec_text() {
+        let mut app = app_with_screen(Screen::Connecting);
+        app.link = Some(link());
+        let _ = app.lookup_tx.send(Err(ApiError::InvalidLink));
+        app.pump_events();
+        let Screen::Start(form) = &app.screen else {
+            panic!("ожидается стартовый экран");
+        };
+        assert_eq!(form.error, Some(StartError { text: "Ссылка неверна. Попросите её у участников сервера.".into(), retryable: false }));
+        // Ссылка остаётся в поле: её можно поправить.
+        assert_eq!(form.link, "https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq");
+
+        app.screen = Screen::Connecting;
+        let _ = app.lookup_tx.send(Err(ApiError::ServerUnavailable));
+        app.pump_events();
+        let Screen::Start(form) = &app.screen else {
+            panic!("ожидается стартовый экран");
+        };
+        assert_eq!(form.error, Some(StartError { text: "Сервер недоступен".into(), retryable: true }), "недоступному — «Повторить»");
+    }
+
+    #[test]
+    fn server_without_rooms_is_an_unreadable_answer() {
+        let mut app = app_with_screen(Screen::Connecting);
+        app.link = Some(link());
+        let mut empty = server();
+        empty.rooms.clear();
+        let _ = app.lookup_tx.send(Ok(empty));
+        app.pump_events();
+        let Screen::Start(form) = &app.screen else {
+            panic!("ожидается стартовый экран");
+        };
+        assert_eq!(form.error, Some(StartError { text: "Сервер вернул нечитаемый ответ".into(), retryable: false }));
+        assert!(app.commands.is_none(), "сессии без комнаты нет");
+        assert!(app.settings.servers.is_empty(), "сервер без комнат не запоминается");
+    }
+
+    #[test]
     fn screen_events_update_the_room_view() {
-        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false)));
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("Default".to_string(), false)));
         let Screen::InRoom(view) = &mut app.screen else {
             panic!("встреча открыта");
         };
@@ -667,7 +638,7 @@ mod tests {
 
     #[test]
     fn source_list_opens_only_a_picker_that_is_waiting() {
-        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false)));
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("Default".to_string(), false)));
         let target = CaptureTarget { kind: CaptureKind::Window, id: 7, label: "Документ".to_string() };
         // Пользователь уже передумал: список не открывает окно заново.
         let _ = app.tx.send(UiEvent::CaptureSources(Ok(vec![target])));
@@ -683,7 +654,7 @@ mod tests {
 
     #[test]
     fn new_frame_reaches_the_texture_until_the_choice_changes() {
-        let mut app = app_with_screen(Screen::InRoom(RoomView::new("room1".to_string(), false)));
+        let mut app = app_with_screen(Screen::InRoom(RoomView::new("Default".to_string(), false)));
         let Screen::InRoom(view) = &mut app.screen else {
             panic!("встреча открыта");
         };
@@ -718,7 +689,7 @@ mod tests {
     /// Приложение с заданным экраном, без чтения настроек пользователя.
     fn app_with_screen(screen: Screen) -> App {
         let (tx, rx) = mpsc::unbounded_channel();
-        let (create_tx, create_rx) = mpsc::unbounded_channel();
+        let (lookup_tx, lookup_rx) = mpsc::unbounded_channel();
         App {
             rt: tokio::runtime::Builder::new_current_thread().build().unwrap(),
             ctx: egui::Context::default(),
@@ -726,16 +697,12 @@ mod tests {
             screen_target: Arc::default(),
             tx,
             rx,
-            create_tx,
-            create_rx,
+            lookup_tx,
+            lookup_rx,
             commands: None,
             settings: Settings::default(),
-            settings_path: PathBuf::new(),
-            settings_open: false,
-            settings_hint: None,
-            settings_error: None,
-            draft: Settings::default(),
-            link: String::new(),
+            settings_path: settings_path(),
+            link: None,
             screen,
             confirm_exit: false,
             exit_by: None,
