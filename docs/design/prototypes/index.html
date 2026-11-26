@@ -100,6 +100,28 @@ select{height:32px;padding:0 8px;border-radius:6px;border:1px solid var(--line-2
 .c-actions{display:flex;align-items:center;gap:10px;margin-top:28px}
 .c-foot{display:flex;align-items:center;gap:10px;color:var(--t3);font-size:13px}
 .c-foot .ic{width:16px;height:16px;color:var(--t2)}
+/* экран входа — «Ваши серверы» и «Добавить сервер», окно 760×600 */
+.retry{height:20px;margin-left:2px;padding:0 6px;border-radius:6px;font-weight:500;text-decoration:underline;text-underline-offset:3px;text-decoration-color:rgba(242,240,235,.45)}
+.retry:hover{background:rgba(255,255,255,.08);text-decoration-color:currentColor}
+.hint.dlg-status{margin-top:16px}
+.hint.wait{color:var(--t3)}
+.hint .spin{width:13px;height:13px;border-width:1.5px}
+.c-servers{margin-top:22px}
+.srv-list{display:flex;flex-direction:column;gap:2px;max-height:218px;overflow:auto;padding:4px;border:1px solid var(--line);border-radius:10px;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.18) transparent}
+.srv{display:flex;align-items:center;flex:none;height:40px;padding:0 5px 0 4px;border-radius:8px}
+.srv:hover{background:rgba(255,255,255,.06)}
+.srv-open{display:flex;align-items:center;gap:10px;flex:1;min-width:0;height:100%;text-align:left;font-weight:500}
+.srv-open .sicon{width:26px;height:26px;font-size:13px}
+.srv-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.srv-forget{height:26px;padding:0 8px;border-radius:6px;font-size:13px;color:var(--t3);flex:none}
+.srv-forget:hover{background:var(--rec-t);color:#FF9A96}
+.srv-empty{display:grid;place-items:center;min-height:132px;padding:16px;border:1px dashed var(--line-2);border-radius:10px;color:var(--t3);font-size:13px;text-align:center}
+.c-actions.tight{margin-top:16px}
+.btn.ghost{margin-left:auto;background:none;border-color:transparent;color:var(--t2)}
+.btn.ghost:hover{background:rgba(255,255,255,.07);border-color:transparent;color:var(--t1)}
+.btn.danger{color:#FF9A96}
+.btn.danger:hover{background:var(--rec-t);border-color:rgba(255,93,87,.45)}
+.pt-group>.pt-sub{margin-left:16px}
 
 /* ---------- окно сервера ---------- */
 .shell{display:flex;width:100%;height:100%}
@@ -345,6 +367,9 @@ button.tsub:hover{text-decoration:underline}
   <rect width="20" height="14" x="2" y="3" rx="2" />
   <path d="M12 17v4" />
   <path d="M8 21h8" />
+</symbol><symbol id="i-plus" viewBox="0 0 24 24">
+  <path d="M5 12h14" />
+  <path d="M12 5v14" />
 </symbol><symbol id="i-square" viewBox="0 0 24 24">
   <rect width="18" height="18" x="3" y="3" rx="2" />
 </symbol><symbol id="i-users" viewBox="0 0 24 24">
@@ -365,8 +390,23 @@ button.tsub:hover{text-decoration:underline}
 (() => {
   const $ = (s, r = document) => r.querySelector(s);
   const win = document.getElementById('win');
-  const NAV = [['connect', 'Вход по ссылке'], ['lobby', 'Сервер: лобби'], ['room', 'Сервер: в комнате']];
-  const FLAGS = [['anna', 'Анна показывает'], ['boris', 'Борис показывает'], ['veraRec', 'Вера пишет'], ['micOff', 'Микрофон выключен'], ['nsOff', 'Шумоподавление выкл'], ['reconnect', 'Переподключение'], ['preview', 'Поповер превью'], ['badLink', 'Ссылка неверна'], ['sim', 'Кто-то говорит']];
+  const NAV = [['servers', 'Ваши серверы'], ['connect', 'Добавить сервер'], ['lobby', 'Сервер: лобби'], ['room', 'Сервер: в комнате']];
+  const FLAGS = [['anna', 'Анна показывает'], ['boris', 'Борис показывает'], ['veraRec', 'Вера пишет'], ['micOff', 'Микрофон выключен'], ['nsOff', 'Шумоподавление выкл'], ['reconnect', 'Переподключение'], ['reenter', 'Входит в комнату заново'], ['preview', 'Поповер превью'], ['sim', 'Кто-то говорит']];
+  // состояния экранов входа — та же схема, в адресе идут после FLAGS
+  const LOGIN = [['badLink', 'Ссылка неверна'], ['unreadable', 'Ссылка не читается'], ['noServer', 'Сервер недоступен'], ['checking', 'Проверка ссылки'], ['firstRun', 'Первый запуск'], ['manyServers', 'Много серверов'], ['forgetAsk', 'Забыть: вопрос'], ['create', 'Диалог «Создать сервер»'], ['createBadSecret', 'Неверный секрет'], ['createBadName', 'Пустое имя'], ['createNoServer', 'Сервис недоступен']];
+  const SERVERS = [
+    { id: 'shtab', name: 'Штаб' },
+    { id: 'kladovka', name: 'Кладовка' },
+    { id: 'design', name: 'Дизайн' },
+    { id: 'release', name: 'Релиз' },
+    { id: 'support', name: 'Поддержка клиентов' },
+    { id: 'test', name: 'Тест' },
+    { id: 'archive', name: 'Архив' },
+  ];
+  const LINK = 'https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq';
+  const LINK_RE = /^https?:\/\/[^/#?]+\/j#s=[A-Za-z0-9_-]{22}$/;
+  const LINK_STATES = ['checking', 'unreadable', 'badLink', 'noServer'];
+  const CREATE_ERR = ['createBadSecret', 'createBadName', 'createNoServer'];
   const P = {
     me: { id: 'me', name: 'Дима', gen: 'Димы', av: 'var(--av4)' },
     anna: { id: 'anna', name: 'Анна', gen: 'Анны', av: 'var(--av1)' },
@@ -390,8 +430,13 @@ button.tsub:hover{text-decoration:underline}
   const OUTS = ['По умолчанию — Наушники', 'Динамики (Realtek)'];
 
   const S = {
-    screen: 'connect', view: 'lobby', peopleOpen: true,
-    anna: false, boris: false, veraRec: false, micOff: false, nsOff: false, reconnect: false, badLink: false, sim: true, preview: false,
+    screen: 'servers', view: 'lobby', peopleOpen: true,
+    anna: false, boris: false, veraRec: false, micOff: false, nsOff: false, reconnect: false, reenter: false, sim: true, preview: false,
+    link: LINK, checking: false, unreadable: false, badLink: false, noServer: false,
+    firstRun: false, manyServers: false, enterWhenChecked: false,
+    forgetAsk: false, forgetId: null, create: false, createBadSecret: false, createBadName: false, createNoServer: false,
+    newName: '', newSecret: 'kiotalk-organizer-secret', newUrl: 'https://<service-domain>',
+    server: SERVERS[0], servers: SERVERS.slice(0, 2),
     meShare: null, meRecAt: 0, watching: null,
     picker: false, pick: null, micPop: false, serverMenu: false, nameOpen: false,
     micDev: 0, outDev: 0, zoom: 1,
@@ -439,24 +484,79 @@ button.tsub:hover{text-decoration:underline}
   }
 
   // ---------- окно входа ----------
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+  const linkErr = () => S.unreadable || S.badLink || S.noServer;
+  const hintTone = () => (S.checking ? 'wait' : linkErr() ? 'err' : '');
+  // «Войти» опирается на последний успешный результат проверки
+  const canEnter = () => !!S.link.trim() && !linkErr();
   function linkHintHTML() {
-    const input = $('#link');
-    if (input && !input.value.trim()) return '';
-    if (S.badLink) return `${ic('x')} Ссылка устарела или неверна. Попросите у организатора новую.`;
-    return `${ic('check')} Сервер «Штаб». Ссылка действует до 25 ноября, 18:00`;
+    if (S.checking) return '<span class="spin"></span>Проверяем ссылку…';
+    if (S.unreadable) return `${ic('x')} Не получилось прочитать ссылку. Вставьте ссылку, которую вам прислали.`;
+    if (S.badLink) return `${ic('x')} Ссылка неверна. Попросите её у участников сервера.`;
+    if (S.noServer) return `${ic('x')} Сервер недоступен<button class="retry" type="button" data-act="retry">Повторить</button>`;
+    return S.link.trim() ? `${ic('check')} Сервер «${SERVERS[0].name}»` : '';
   }
+  function refreshHint() {
+    const h = $('#linkHint');
+    if (!h) return;
+    h.innerHTML = linkHintHTML();
+    h.className = `hint ${hintTone()}`;
+    $('#cform [type=submit]').disabled = !canEnter();
+  }
+  // «Ваши серверы»: список запомненных серверов и кнопка добавления.
+  // Отказ запуска по первому серверу или клика по строке — строкой под списком.
+  function listHintHTML() {
+    if (S.badLink) return `${ic('x')} Ссылка неверна. Попросите её у участников сервера.`;
+    if (S.noServer) return `${ic('x')} Сервер недоступен<button class="retry" type="button" data-act="retry">Повторить</button>`;
+    return '';
+  }
+  function serverRowHTML(s) {
+    return `<div class="srv"><button class="srv-open" data-act="openServer" data-id="${s.id}"><span class="sicon">${esc(s.name[0])}</span><span class="srv-name">${esc(s.name)}</span></button><button class="srv-forget" data-act="askForget" data-id="${s.id}">Забыть</button></div>`;
+  }
+  function serversHTML() {
+    return `<div class="wbody"><div class="connect">
+      <div class="c-form">
+        <span class="mark lg"></span>
+        <h1>Ваши серверы</h1>
+        <div class="c-servers">${S.servers.length ? `<div class="srv-list">${S.servers.map(serverRowHTML).join('')}</div>` : '<div class="srv-empty">Здесь появятся серверы, на которые вы входили.</div>'}</div>
+        <p class="hint ${S.badLink || S.noServer ? 'err' : ''}" id="listHint">${listHintHTML()}</p>
+        <div class="c-actions tight"><button class="btn primary lg" data-act="addServer">${ic('plus')}<span>Добавить сервер</span></button></div>
+      </div>
+      <p class="c-foot">${ic('lock')} Разговоры и экран шифруются на устройствах участников. Сервер их не видит.</p>
+    </div><div class="overlay" id="ov"></div></div>`;
+  }
+  function createDialogHTML() {
+    const err = (on, text) => `<p class="hint ${on ? 'err' : ''}">${on ? `${ic('x')} ${text}` : ''}</p>`;
+    return `<div class="back" data-act="close"><form class="dialog narrow" id="cform-create" role="dialog" aria-label="Создать сервер"><h2>Создать сервер</h2><p class="lead">Ссылку на новый сервер вы возьмёте в меню сервера — «Пригласить по ссылке».</p>
+      <div class="dlg-field"><label class="f-label" for="srv-name">Имя сервера</label><div class="field"><input id="srv-name" value="${esc(S.newName)}" maxlength="64" placeholder="Например, Штаб"></div>${err(S.createBadName, 'Введите имя сервера')}</div>
+      <div class="dlg-field"><label class="f-label" for="srv-secret">Секрет организатора</label><div class="field"><input id="srv-secret" type="password" value="${esc(S.newSecret)}" autocomplete="off"></div>${err(S.createBadSecret, 'Неверный секрет организатора')}</div>
+      <div class="dlg-field"><label class="f-label" for="srv-url">Адрес сервера</label><div class="field"><input id="srv-url" value="${esc(S.newUrl)}" spellcheck="false" autocomplete="off"></div></div>
+      ${S.createNoServer ? `<p class="hint err dlg-status">${ic('x')} Сервер недоступен<button class="retry" type="button" data-act="retryCreate">Повторить</button></p>` : ''}
+      <div class="dlg-actions"><button class="btn" type="button" data-act="close">Отмена</button><button class="btn primary" type="submit">Создать</button></div></form></div>`;
+  }
+  // «Добавить сервер»: ссылка и имя; создание сервера — здесь же
   function connectHTML() {
+    const link = `<div class="c-row"><label class="f-label" for="link">Ссылка на сервер</label><div class="field"><input id="link" value="${esc(S.link)}" spellcheck="false" autocomplete="off"></div><p class="hint ${hintTone()}" id="linkHint">${linkHintHTML()}</p></div>`;
+    const name = `<div class="c-row"><label class="f-label" for="name">Ваше имя</label><div class="field"><input id="name" value="${esc(P.me.name)}" maxlength="64"></div><p class="hint">Так вас видят остальные.</p></div>`;
+    const actions = `<div class="c-actions"><button class="btn primary" type="submit" ${canEnter() ? '' : 'disabled'}>Войти</button><button class="btn" type="button" data-act="create">${ic('plus')}<span>Создать сервер</span></button><button class="btn ghost" type="button" data-act="back">Назад</button></div>`;
     return `<div class="wbody"><div class="connect">
       <form class="c-form" id="cform">
         <span class="mark lg"></span>
-        <h1>Вход по ссылке</h1>
-        <p class="lead">Вставьте ссылку на сервер. Её присылает организатор.</p>
-        <div class="c-row"><label class="f-label" for="link">Ссылка на сервер</label><div class="field"><input id="link" value="https://<service-domain>/j#r=aB3xYzQwEr12&e=1764163200&s=…&k=…" spellcheck="false"></div><p class="hint ${S.badLink ? 'err' : ''}" id="linkHint">${linkHintHTML()}</p></div>
-        <div class="c-row"><label class="f-label" for="name">Ваше имя</label><div class="field"><input id="name" value="${P.me.name}" maxlength="64"></div><p class="hint">Так вас видят остальные.</p></div>
-        <div class="c-actions"><button class="btn primary" type="submit">Войти</button></div>
+        <h1>Добавить сервер</h1>
+        <p class="lead">Вставьте ссылку на сервер. Её присылает любой участник.</p>
+        ${link}${name}${actions}
       </form>
       <p class="c-foot">${ic('lock')} Разговоры и экран шифруются на устройствах участников. Сервер их не видит.</p>
     </div><div class="overlay" id="ov"></div></div>`;
+  }
+  // вход на сервер: клик по списку, «Войти» или только что созданный сервер
+  function enterServer(s) {
+    // сервер встаёт наверх списка — новый добавляется
+    S.server = s;
+    S.servers = [s, ...S.servers.filter((x) => x.id !== s.id)];
+    S.firstRun = S.manyServers = false;
+    S.screen = 'app';
+    S.view = 'lobby';
   }
 
   // ---------- окно сервера ----------
@@ -466,7 +566,7 @@ button.tsub:hover{text-decoration:underline}
     const anyRec = ids.some(recording);
     const [status, off] = S.view !== 'room' ? ['Вы не в комнате', false] : S.micOff ? ['Микрофон выключен', true] : S.nsOff ? ['Без шумоподавления', false] : ['В комнате Default', false];
     return `<aside class="side">
-      <header class="server"><button class="server-btn" data-pop="server" data-tip="Меню сервера" data-tip-down><span class="sicon">Ш</span><span>Штаб</span>${ic('chevron-down')}</button></header>
+      <header class="server"><button class="server-btn" data-pop="server" data-tip="Меню сервера" data-tip-down><span class="sicon">${esc(S.server.name[0])}</span><span>${esc(S.server.name)}</span>${ic('chevron-down')}</button></header>
       <div class="rooms">
         <div class="rhead">Комнаты<button class="mini" data-tip="В первой версии одна комната" aria-label="Добавить комнату">+</button></div>
         <div class="room ${S.view === 'room' ? 'active' : ''}">${ic('volume-2')}<b>Default</b><span class="rflags">${anyShare ? ic('monitor-up') : ''}${anyRec ? '<i class="recdot"></i>' : ''}</span></div>
@@ -553,6 +653,15 @@ button.tsub:hover{text-decoration:underline}
       return `<div class="back" data-act="close"><div class="dialog" role="dialog" aria-label="Что показать"><h2>Что показать</h2><p class="lead">Участники увидят только выбранный экран или окно.</p>${PICK.map(([group, items], gi) => `<div class="pgroup">${group}</div><div class="prow2">${items.map((it, i) => `<button class="pick ${S.pick === it ? 'on' : ''}" data-pick="${gi}:${i}" aria-pressed="${S.pick === it}">${thumb(it)}<small>${it.label}</small></button>`).join('')}</div>`).join('')}<div class="dlg-actions"><button class="btn" data-act="close">Отмена</button><button class="btn primary" data-act="pick-ok" ${S.pick ? '' : 'disabled'}>Показывать</button></div></div></div>`;
     }
 
+    // «Забыть» в списке серверов спрашивает подтверждение: сервис не вернёт ссылку
+    if (S.forgetAsk) {
+      const s = S.servers.find((x) => x.id === S.forgetId);
+      if (s) return `<div class="back" data-act="close"><div class="dialog narrow" role="dialog" aria-label="Забыть сервер"><h2>Забыть сервер «${esc(s.name)}»?</h2><p class="lead">Сервис не вернёт ссылку на него — её придётся попросить у участников сервера.</p><div class="dlg-actions"><button class="btn" data-act="close">Отмена</button><button class="btn danger" data-act="forgetOk">Забыть</button></div></div></div>`;
+    }
+    if (S.create) return createDialogHTML();
+    // запись, закрытая возвратом в комнату, — тост стоит, пока открыто состояние
+    if (S.reenter && S.screen === 'app') return `<div class="toasts"><div class="toast">${recToast()}</div></div>`;
+
     return '';
   }
   function devHTML() {
@@ -586,7 +695,7 @@ button.tsub:hover{text-decoration:underline}
   function openServerMenu() {
     const anchor = $('[data-pop="server"]');
     if (!anchor) return;
-    showPop(`<button class="pd-item pd-menu-item" data-act="invite">${ic('link')}<span>Пригласить по ссылке</span></button><button class="pd-item pd-menu-item danger" data-act="forget">${ic('log-out')}<span>Выйти с сервера</span></button>`, 'pop-menu', (pop) => {
+    showPop(`<button class="pd-item pd-menu-item" data-act="invite">${ic('link')}<span>Пригласить по ссылке</span></button><button class="pd-item pd-menu-item danger" data-act="leaveServer">${ic('log-out')}<span>Выйти с сервера</span></button>`, 'pop-menu', (pop) => {
       const a = localRect(anchor);
       pop.style.left = `${a.left}px`;
       pop.style.top = `${a.top + a.height + 4}px`;
@@ -629,12 +738,25 @@ button.tsub:hover{text-decoration:underline}
 
   // ---------- сценарий в адресе ----------
   // #room,anna,preview — открывает нужное состояние; панель выше пишет тот же формат.
+  // #servers — «Ваши серверы», #connect — «Добавить сервер», #room,anna,preview — комната.
+  // #servers,badLink — запуск с неверной ссылкой; #connect,badLink — неверная ссылка в поле.
+  const syncServers = () => { S.servers = S.firstRun ? [] : S.manyServers ? SERVERS.slice() : SERVERS.slice(0, 2); };
+  // папка записи называется по имени сервера
+  const recToast = () => `Запись остановлена. Файлы: Документы\\Kiotalk\\2026-11-26 14.02 ${S.server.name}`;
+  // переподключение не удалось — клиент входит в комнату заново: запись закрыта, показ снят, просмотр сброшен
+  function stageReenter() {
+    if (!S.reenter) return;
+    S.reconnect = true;
+    S.meShare = null;
+    S.meRecAt = 0;
+    S.watching = null;
+  }
   function readHash() {
     const tokens = (location.hash || '').replace(/^#/, '').split(',').filter(Boolean);
     const first = tokens[0];
-    if (first === 'connect' || first === 'lobby' || first === 'room') {
-      S.screen = first === 'connect' ? 'connect' : 'app';
-      S.view = first === 'connect' ? 'lobby' : first;
+    if (['servers', 'connect', 'lobby', 'room'].includes(first)) {
+      S.screen = first === 'lobby' || first === 'room' ? 'app' : first;
+      S.view = first === 'room' ? 'room' : 'lobby';
     }
     for (const k of tokens.slice(1)) {
       if (typeof S[k] === 'boolean') S[k] = true;
@@ -647,36 +769,37 @@ button.tsub:hover{text-decoration:underline}
     }
     if (S.view === 'room' && !S.watching) S.watching = S.anna ? 'anna' : S.boris ? 'boris' : null;
     if (S.preview) { S.anna = true; S.watching = null; }
+    stageReenter();
+    syncServers();
+    if (S.forgetAsk && !S.servers.some((x) => x.id === S.forgetId)) S.forgetId = S.servers[0]?.id;
   }
   function writeHash() {
-    const cur = S.screen === 'connect' ? 'connect' : S.view;
+    const cur = S.screen === 'app' ? S.view : S.screen;
     const extra = [S.meShare && 'meShare', S.meRecAt && 'meRec', S.picker && 'picker', S.micPop && 'micPop', S.serverMenu && 'serverMenu', S.nameOpen && 'nameOpen'].filter(Boolean);
-    history.replaceState(null, '', `#${[cur, ...FLAGS.filter(([k]) => S[k]).map(([k]) => k), ...extra].join(',')}`);
+    history.replaceState(null, '', `#${[cur, ...[...FLAGS, ...LOGIN].filter(([k]) => S[k]).map(([k]) => k), ...extra].join(',')}`);
   }
 
   // ---------- отрисовка ----------
   function toolbar() {
-    const cur = S.screen === 'connect' ? 'connect' : S.view;
+    const cur = S.screen === 'app' ? S.view : S.screen;
+    const chip = ([k, l]) => `<button class="chip" data-flag="${k}" aria-pressed="${!!S[k]}">${l}</button>`;
+    // на экранах входа — их состояния, на сервере — состояния комнаты
+    const flags = S.screen === 'app' ? FLAGS : [FLAGS.find(([k]) => k === 'sim'), ...LOGIN];
     $('#nav').innerHTML = '<label>Экран</label>' + NAV.map(([k, l]) => `<button class="chip" data-nav="${k}" aria-pressed="${k === cur}">${l}</button>`).join('');
-    $('#flags').innerHTML = '<label>Состояние</label>' + FLAGS.map(([k, l]) => `<button class="chip" data-flag="${k}" aria-pressed="${!!S[k]}">${l}</button>`).join('');
+    $('#flags').innerHTML = '<label>Состояние</label>' + flags.map(chip).join('');
   }
   function fitZoom() {
     S.zoom = Math.min(1, (window.innerWidth - 48) / win.offsetWidth);
     win.style.setProperty('--zoom', S.zoom.toFixed(4));
   }
   function render() {
-    if (S.screen === 'connect' && win.dataset.screen === 'connect') {
-      $('#linkHint').innerHTML = linkHintHTML();
-      $('#linkHint').className = `hint ${S.badLink ? 'err' : ''}`;
-      toolbar();
-      writeHash();
-      return;
-    }
     win.dataset.screen = S.screen;
-    win.style.setProperty('--ww', S.screen === 'connect' ? '760px' : '1280px');
-    win.style.setProperty('--wh', S.screen === 'connect' ? '600px' : '800px');
-    const caption = `<div class="titlebar"><span class="tb-app"><span class="mark"></span>${S.screen === 'connect' ? 'kiotalk' : 'Штаб — kiotalk'}</span><span class="tb-btns"><span>${ic('minus')}</span><span>${ic('square')}</span><span>${ic('x')}</span></span></div>`;
-    win.innerHTML = caption + (S.screen === 'connect' ? connectHTML() : appHTML());
+    const app = S.screen === 'app';
+    // экраны входа — окно 760×600
+    win.style.setProperty('--ww', app ? '1280px' : '760px');
+    win.style.setProperty('--wh', app ? '800px' : '600px');
+    const caption = `<div class="titlebar"><span class="tb-app"><span class="mark"></span>${app ? `${S.server.name} — kiotalk` : 'kiotalk'}</span><span class="tb-btns"><span>${ic('minus')}</span><span>${ic('square')}</span><span>${ic('x')}</span></span></div>`;
+    win.innerHTML = caption + (app ? appHTML() : S.screen === 'connect' ? connectHTML() : serversHTML());
     toolbar();
     fitZoom();
     $('#ov').innerHTML = overlaysHTML();
@@ -701,15 +824,26 @@ button.tsub:hover{text-decoration:underline}
       S.anna = true;
       S.watching = null;
     }
+    if (k === 'reenter') stageReenter();
+    // состояния строки ссылки исключают друг друга
+    if (LINK_STATES.includes(k) && S[k]) for (const o of LINK_STATES) if (o !== k) S[o] = false;
+    if (k === 'firstRun' || k === 'manyServers') {
+      if (S[k]) S[k === 'firstRun' ? 'manyServers' : 'firstRun'] = false;
+      syncServers();
+    }
+    // ошибки диалога создания показывают сам диалог
+    if (CREATE_ERR.includes(k) && S[k]) S.create = true;
+    if (k === 'create' && !S[k]) S.createBadSecret = S.createBadName = S.createNoServer = false;
   }
-  function act(a, e) {
+  function act(a, el) {
     switch (a) {
       case 'login': {
-        if (S.badLink) return;
+        // Enter во время проверки дожидается её результата
+        if (S.checking) { S.enterWhenChecked = true; break; }
+        if (!canEnter()) break;
         const name = $('#name')?.value.trim();
         if (name) P.me.name = name;
-        S.screen = 'app';
-        S.view = 'lobby';
+        enterServer(SERVERS[0]);
         break;
       }
       case 'ns': S.nsOff = !S.nsOff; break;
@@ -723,7 +857,33 @@ button.tsub:hover{text-decoration:underline}
         break;
       }
       case 'closename': S.nameOpen = false; break;
-      case 'forget': S.screen = 'connect'; break;
+      // «Выйти с сервера» возвращает к списку серверов, сервер остаётся в списке
+      case 'leaveServer':
+        S.screen = 'servers';
+        S.link = '';
+        S.checking = S.unreadable = S.badLink = S.noServer = false;
+        closePops();
+        break;
+      // «Назад» и повторное «Добавить сервер» сохраняют то, что уже ввели в поле ссылки
+      case 'addServer': S.screen = 'connect'; break;
+      case 'back': S.screen = 'servers'; break;
+      case 'openServer': { const s = S.servers.find((x) => x.id === el.dataset.id); if (s) enterServer(s); break; }
+      case 'askForget': S.forgetId = el.dataset.id; S.forgetAsk = true; break;
+      case 'forgetOk':
+        S.servers = S.servers.filter((s) => s.id !== S.forgetId);
+        S.forgetAsk = false;
+        S.firstRun = S.manyServers = false;
+        break;
+      case 'create': S.create = true; break;
+      case 'createServer':
+        // ошибки полей показаны флагами стенда; пустое имя проверяет сам прототип
+        if (!S.newName.trim()) S.createBadName = true;
+        if (CREATE_ERR.some((k) => S[k])) break;
+        S.create = false;
+        enterServer({ id: `new-${Date.now()}`, name: S.newName.trim() });
+        break;
+      case 'retry': S.noServer = false; break;
+      case 'retryCreate': S.createNoServer = false; break;
       case 'join': S.view = 'room'; break;
       case 'leave': S.view = 'lobby'; S.micPop = false; S.meShare = null; S.meRecAt = 0; S.watching = null; break;
       case 'mic': S.micOff = !S.micOff; break;
@@ -733,41 +893,69 @@ button.tsub:hover{text-decoration:underline}
       case 'rec':
         if (S.meRecAt) {
           S.meRecAt = 0;
-          setTimeout(() => toast('Запись остановлена. Файлы: Документы\\Kiotalk\\2026-11-25 14.02 Default'), 0);
+          setTimeout(() => toast(recToast()), 0);
         } else S.meRecAt = Date.now();
         break;
       case 'invite': setTimeout(() => toast('Ссылка скопирована'), 0); break;
-      case 'close': S.picker = false; closePops(); break;
+      case 'close': S.picker = false; closePops(); S.forgetAsk = S.create = false; break;
       case 'unwatch': S.watching = null; break;
       case 'people': S.peopleOpen = !S.peopleOpen; break;
     }
     render();
   }
 
+  // проверка ссылки по мере ввода: после паузы ссылка либо читается, либо нет
+  let checkT = 0;
   document.addEventListener('input', (e) => {
     if (e.target.id === 'link') {
-      $('#linkHint').innerHTML = linkHintHTML();
-      $('#linkHint').className = `hint ${S.badLink && e.target.value.trim() ? 'err' : ''}`;
+      clearTimeout(checkT);
+      S.link = e.target.value;
+      S.checking = S.unreadable = S.badLink = S.noServer = false;
+      S.enterWhenChecked = false;
+      refreshHint();
+      if (!S.link.trim()) { writeHash(); return; }
+      S.checking = true;
+      refreshHint();
+      checkT = setTimeout(() => {
+        S.checking = false;
+        if (S.screen !== 'connect') return;
+        S.unreadable = !LINK_RE.test(S.link.trim());
+        refreshHint();
+        writeHash();
+        if (S.enterWhenChecked && !S.unreadable) act('login');
+      }, 450);
+    }
+    if (e.target.id === 'name') P.me.name = e.target.value;
+    // в диалоге создания правка поля снимает его ошибку
+    if (e.target.id.startsWith('srv-')) {
+      const [key, err] = { 'srv-name': ['newName', 'createBadName'], 'srv-secret': ['newSecret', 'createBadSecret'], 'srv-url': ['newUrl'] }[e.target.id];
+      S[key] = e.target.value;
+      if (err && S[err]) {
+        S[err] = false;
+        const h = e.target.closest('.dlg-field').querySelector('.hint');
+        h.className = 'hint';
+        h.innerHTML = '';
+      }
     }
   });
   document.addEventListener('submit', (e) => {
     e.preventDefault();
-    act('login', e);
+    act(e.target.id === 'cform-create' ? 'createServer' : 'login', e.target);
   });
   document.addEventListener('click', (e) => {
     const target = e.target.closest('button, [data-act]');
     if (!target) return;
     if (target.dataset.pop) { const key = POP[target.dataset.pop]; const was = S[key]; closePops(); if (!was) S[key] = true; render(); return; }
     if (!target.closest('.pop') && !target.closest('.back')) closePops();
-    if (target.dataset.nav) { closePops(); if (target.dataset.nav === 'connect') S.screen = 'connect'; else { S.screen = 'app'; S.view = target.dataset.nav; } render(); return; }
+    if (target.dataset.nav) { closePops(); if (target.dataset.nav === 'servers' || target.dataset.nav === 'connect') S.screen = target.dataset.nav; else { S.screen = 'app'; S.view = target.dataset.nav; } render(); return; }
     if (target.dataset.flag) { toggleFlag(target.dataset.flag); render(); return; }
     if (target.dataset.pick) { const [g, i] = target.dataset.pick.split(':'); S.pick = PICK[g][1][i]; render(); return; }
     if (target.dataset.dev) { const [kind, i] = target.dataset.dev.split(':'); if (kind === 'mic') S.micDev = +i; else S.outDev = +i; render(); return; }
     if (target.dataset.watch) { const id = target.dataset.watch; S.watching = S.watching === id ? null : id; render(); return; }
     if (target.dataset.act) {
-      if (target.dataset.act === 'close' && target.closest('.back') && !e.target.closest('.dialog')) { act('close', e); return; }
+      if (target.dataset.act === 'close' && target.closest('.back') && !e.target.closest('.dialog')) { act('close', target); return; }
       if (target.dataset.act === 'close' && target.closest('.dialog') === null) return;
-      act(target.dataset.act, e);
+      act(target.dataset.act, target);
     }
   });
 
