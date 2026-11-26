@@ -155,6 +155,9 @@ pub struct App {
     settings: Settings,
     settings_path: PathBuf,
     screen: Screen,
+    /// Состояние экрана «Добавить сервер» между посещениями: «Назад» и повторное
+    /// «Добавить сервер» сохраняют уже введённое (зонтик, шаг 2, п. 4).
+    connect: Option<Connect>,
     /// Ссылка, ушедшая в последнюю проверку при запуске или «Повторить»: её ждёт ответ.
     pending_link: Option<Link>,
     /// Выбор устройств: селекты лобби и комнаты пишут его, вход в комнату применяет
@@ -210,6 +213,7 @@ impl App {
             settings,
             settings_path,
             screen: Screen::Servers(Servers::default()),
+            connect: None,
             pending_link: None,
             choice: DeviceChoice::default(),
             toasts: Toasts::default(),
@@ -436,7 +440,8 @@ impl App {
     }
 
     /// Войти не удалось (8.6): неверная ссылка уводит с сервера — она больше не ведёт
-    /// никуда; прочий отказ остаётся в лобби под кнопкой.
+    /// никуда; прочий отказ остаётся в лобби под кнопкой, а брошенное на входе аудио
+    /// лобби строится заново: микрофон в настройках не менялся.
     fn join_failed(&mut self, error: JoinError) {
         if matches!(error, JoinError::InvalidLink) {
             let link = match &self.screen {
@@ -445,10 +450,23 @@ impl App {
             };
             return self.fail_server(link, ApiError::InvalidLink);
         }
+        let on_lobby = matches!(&self.screen, Screen::Server(state) if matches!(state.view, ServerView::Lobby(_)));
+        if !on_lobby {
+            return;
+        }
+        // Аудио лобби при входе было брошено: без пересборки — «Микрофон выключен».
+        let audio_gone = matches!(
+            &self.screen,
+            Screen::Server(state) if matches!(&state.view, ServerView::Lobby(lobby) if lobby.audio.is_none())
+        );
+        let audio = audio_gone.then(|| self.lobby_audio());
         let Screen::Server(state) = &mut self.screen else { return };
         let ServerView::Lobby(lobby) = &mut state.view else { return };
         lobby.joining = false;
         lobby.join_error = Some(error);
+        if let Some(audio) = audio {
+            lobby.audio = Some(audio);
+        }
     }
 
     /// Встреча закончилась: после подтверждённого выхода окно закрывается; из комнаты
@@ -634,7 +652,11 @@ impl App {
         };
         let Some((secret, name, link, info)) = success else { return };
         self.settings.organizer_secret = secret;
-        self.settings.name = name;
+        // «Создать» сохраняет имя, как «Войти» (решение 12), — но у диалога нет поля
+        // для отказа: пустое имя после trim просто остаётся прежним.
+        if !name.is_empty() {
+            self.settings.name = name;
+        }
         self.open_server(link, info);
     }
 
@@ -643,6 +665,11 @@ impl App {
     fn join_room(&mut self) {
         let Screen::Server(state) = &mut self.screen else { return };
         let ServerView::Lobby(lobby) = &mut state.view else { return };
+        // Вход уже идёт (токен берётся до 10 секунд): клик по строке комнаты и второй
+        // «Присоединиться» не спавнят вторую сессию.
+        if lobby.joining {
+            return;
+        }
         lobby.joining = true;
         lobby.join_error = None;
         lobby.poll.stop();
@@ -685,8 +712,9 @@ impl App {
         self.rebuild_lobby();
     }
 
-    /// «Выйти с сервера»: лобби бросается вместе с опросом, окно возвращается к
-    /// «Ваших серверах» без строки состояния; сервер остаётся в списке.
+    /// «Выйти с сервера»: лобби бросается вместе с опросом — останавливать его отдельно
+    /// (`poll.stop()`) незачем, бросается весь вид; окно возвращается к «Ваших серверах»
+    /// без строки состояния, сервер остаётся в списке.
     fn exit_server(&mut self) {
         self.commands = None;
         self.pending_link = None;
@@ -701,18 +729,36 @@ impl App {
             },
             ServersAction::OpenConnect => {
                 self.pending_link = None;
-                self.screen = Screen::Connect(Connect {
+                // Повторное «Добавить сервер» открывается с уже введённым (зонтик, шаг 2);
+                // впервые — свежий экран с именем из настроек.
+                let connect = self.connect.take().unwrap_or_else(|| Connect {
                     link_text: String::new(),
                     check: LinkCheck::default(),
                     name: self.settings.name.clone(),
                     name_error: None,
                     create: None,
                 });
+                self.screen = Screen::Connect(connect);
             }
             // Вопрос о забывании экран ставит сам (`state.forget`): вариант остаётся
             // зарезервированным, машина состояний снимает вопрос по `Forget`/`CancelForget`.
             ServersAction::ForgetAsk(_) => {}
             ServersAction::Forget(id) => {
+                // Забытый сервер, чья проверка ещё идёт (запуск или «Повторить»), ответа
+                // не ждёт: ссылка снимается с проверки, и поздний ответ отбрасывается
+                // сам — иначе он открыл бы лобби и вернул сервер в список.
+                let forgotten_link = self
+                    .settings
+                    .servers
+                    .iter()
+                    .find(|server| server.id == id)
+                    .and_then(|server| Link::parse(&server.url).ok());
+                if self.pending_link.is_some() && self.pending_link.as_ref() == forgotten_link.as_ref() {
+                    self.pending_link = None;
+                    if let Screen::Servers(servers) = &mut self.screen {
+                        servers.status = Status::None;
+                    }
+                }
                 self.settings.forget_server(&id);
                 self.save_settings();
                 if let Screen::Servers(servers) = &mut self.screen {
@@ -743,7 +789,12 @@ impl App {
         match action {
             ConnectAction::Back => {
                 self.pending_link = None;
-                self.screen = Screen::Servers(Servers::default());
+                // Введённое переживает «Назад»: экран целиком уходит в хранилище, а не
+                // выбрасывается (зонтик, шаг 2, п. 4).
+                let screen = std::mem::replace(&mut self.screen, Screen::Servers(Servers::default()));
+                if let Screen::Connect(connect) = screen {
+                    self.connect = Some(connect);
+                }
             }
             ConnectAction::Join { name, link, info } => {
                 // Имя запоминается: при следующем запуске оно уже стоит в поле (8.4).
@@ -788,7 +839,10 @@ impl App {
             LobbyAction::Join | LobbyAction::RoomRow => self.join_room(),
             LobbyAction::ExitServer => self.exit_server(),
             LobbyAction::CopyLink => {
-                let Screen::Server(state) = &self.screen else { return };
+                let Screen::Server(state) = &mut self.screen else { return };
+                let ServerView::Lobby(lobby) = &mut state.view else { return };
+                // Пункт меню закрывает его: иначе меню остаётся раскрытым поверх лобби.
+                lobby.menu_open = false;
                 let url = state.link.url();
                 self.ctx.copy_text(url);
                 self.toasts.push("Ссылка скопирована".to_string());
@@ -1093,7 +1147,7 @@ mod tests {
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
-        time::Instant,
+        time::{Duration, Instant},
     };
 
     use super::*;
@@ -1161,6 +1215,7 @@ mod tests {
             settings: Settings::default(),
             settings_path: settings_path(),
             screen: Screen::Servers(Servers::default()),
+            connect: None,
             pending_link: None,
             choice: DeviceChoice::default(),
             toasts: Toasts::default(),
@@ -1385,6 +1440,59 @@ mod tests {
         assert!(app.commands.is_none(), "сессия закрыта");
     }
 
+    /// После неудачного входа лобби снова с аудио: брошенный на входе тракт построен
+    /// заново, потому что в настройках микрофон не выключали.
+    #[test]
+    fn failed_join_rebuilds_the_lobby_audio() {
+        let mut app = app_in_lobby();
+        app.settings.microphone_on = true;
+        app.join_room();
+        let _ = app.tx.send(UiEvent::JoinFailed(JoinError::Unavailable));
+        app.pump_events();
+        let Screen::Server(state) = &app.screen else { panic!("остаёмся на сервере") };
+        let ServerView::Lobby(lobby) = &state.view else { panic!("ожидается лобби") };
+        assert!(lobby.audio.is_some(), "аудио лобби построено заново");
+        // В отрисовке нет «Микрофон выключен»: тракт снова живой, селект микрофона на месте.
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let Screen::Server(state) = &mut app.screen else { panic!("ожидается сервер") };
+        let ServerView::Lobby(lobby) = &mut state.view else { panic!("ожидается лобби") };
+        ctx.run_ui(input.clone(), |ui| {
+            let _ = crate::lobby_screen::show(ui, &ctx, lobby);
+        })
+        .drop_without_applying_deltas();
+        let mut output = ctx.run_ui(input, |ui| {
+            let _ = crate::lobby_screen::show(ui, &ctx, lobby);
+        });
+        let shapes: Vec<_> = output.shapes.drain(..).collect();
+        output.drop_without_applying_deltas();
+        assert!(
+            !shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(t) if t.galley.text() == "Микрофон выключен")),
+            "«Микрофон выключен» не показан"
+        );
+        assert!(
+            shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(t) if t.galley.text() == "Микрофон")),
+            "селект микрофона на месте"
+        );
+    }
+
+    #[test]
+    fn second_join_does_not_start_a_second_session() {
+        let mut app = app_in_lobby();
+        app.join_room();
+        let frames = Arc::clone(&app.frames);
+        // Вход уже идёт: клик по строке комнаты и второй «Присоединиться» сессию не
+        // перезапускают — очередь кадров осталась та же.
+        app.join_room();
+        assert!(Arc::ptr_eq(&frames, &app.frames), "вторая сессия не спавнилась");
+        let Screen::Server(state) = &app.screen else { panic!("ожидается сервер") };
+        let ServerView::Lobby(lobby) = &state.view else { panic!("ожидается лобби") };
+        assert!(lobby.joining, "вход по-прежнему идёт");
+    }
+
     #[test]
     fn leaving_the_room_returns_to_the_lobby_without_waiting_for_the_network() {
         let mut app = app_in_room();
@@ -1401,8 +1509,16 @@ mod tests {
     #[test]
     fn copy_link_shows_the_toast() {
         let mut app = app_in_lobby();
+        {
+            let Screen::Server(state) = &mut app.screen else { panic!("ожидается сервер") };
+            let ServerView::Lobby(lobby) = &mut state.view else { panic!("ожидается лобби") };
+            lobby.menu_open = true;
+        }
         app.handle_lobby_action(LobbyAction::CopyLink);
         assert!(app.toasts.texts(Instant::now()).iter().any(|t| *t == "Ссылка скопирована"));
+        let Screen::Server(state) = &app.screen else { panic!("ожидается сервер") };
+        let ServerView::Lobby(lobby) = &state.view else { panic!("ожидается лобби") };
+        assert!(!lobby.menu_open, "меню сервера закрылось по клику пункта");
         // Буфер обмена проверяется живой приёмкой: без окна вставки нет.
     }
 
@@ -1434,6 +1550,23 @@ mod tests {
         assert_eq!(app.settings.server_url, SERVICE, "адрес сервиса — из первого созданного");
         assert!(matches!(app.screen, Screen::Server(ServerState { view: ServerView::Lobby(_), .. })));
         assert_eq!(app.settings.servers.first().map(|s| s.name.as_str()), Some("Штаб"));
+    }
+
+    #[test]
+    fn create_does_not_save_an_empty_name() {
+        let mut app = app_in_connect();
+        let Screen::Connect(connect) = &mut app.screen else { panic!("ожидается «Добавить сервер»") };
+        connect.name = "   ".into();
+        app.settings.name = "Анна".into();
+        let created = Created {
+            server: ServerBrief { id: "Ab3xYzQwEr12".into(), name: "Штаб".into() },
+            rooms: vec![room()],
+            url: URL.into(),
+        };
+        let _ = app.created_tx.send(Ok(created));
+        app.pump_events();
+        assert_eq!(app.settings.name, "Анна", "пустое имя после trim не сохраняется");
+        assert!(matches!(app.screen, Screen::Server(ServerState { view: ServerView::Lobby(_), .. })), "сервер открывается");
     }
 
     #[test]
@@ -1573,6 +1706,42 @@ mod tests {
         let view = app.room_view().expect("встреча открыта");
         assert_eq!(view.watching.as_deref(), Some("b"));
         assert_eq!(view.screen.size(), None, "кадр прежнего экрана сброшен");
+    }
+
+    #[test]
+    fn forgetting_the_server_being_checked_ignores_the_late_answer() {
+        let mut app = app_at_launch();
+        let remembered = app.settings.servers[0].clone();
+        let pending = app.pending_link().unwrap();
+        // Проверка запуска ещё идёт, а пользователь уже забыл сервер.
+        app.handle_servers_action(ServersAction::Forget(remembered.id.clone()));
+        assert!(app.settings.servers.is_empty(), "сервер забыт");
+        assert_eq!(app.pending_link(), None, "проверка снята");
+        let Screen::Servers(servers) = &app.screen else { panic!("ожидается «Ваши серверы»") };
+        assert_eq!(servers.status, Status::None, "строка состояния снята");
+        // Поздний ответ не открывает лобби и не возвращает сервер в список.
+        let _ = app.lookup_tx.send(LookupOutcome { link: pending, result: Ok(server()) });
+        app.pump_events();
+        assert!(matches!(app.screen, Screen::Servers(_)), "лобби не открылось");
+        assert!(app.settings.servers.is_empty(), "сервер не вернулся в список");
+    }
+
+    #[test]
+    fn back_and_back_into_connect_keeps_the_typed_link() {
+        let mut app = app();
+        app.handle_servers_action(ServersAction::OpenConnect);
+        let Screen::Connect(connect) = &mut app.screen else { panic!("ожидается «Добавить сервер»") };
+        connect.link_text = URL.into();
+        connect.name = "Дима".into();
+        connect.check.on_edit(URL, Instant::now());
+        app.handle_connect_action(ConnectAction::Back);
+        app.handle_servers_action(ServersAction::OpenConnect);
+        let Screen::Connect(connect) = &mut app.screen else { panic!("ожидается «Добавить сервер»") };
+        assert_eq!(connect.link_text, URL, "введённая ссылка на месте");
+        assert_eq!(connect.name, "Дима", "имя тоже сохранилось");
+        // Проверка продолжается с того же места: созревшая ссылка уйдёт в запрос.
+        let link = connect.check.due(Instant::now() + Duration::from_millis(400));
+        assert_eq!(link.map(|l| l.url()), Some(URL.to_string()), "состояние проверки сохранено");
     }
 
     #[test]
