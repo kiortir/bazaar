@@ -7,16 +7,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::files;
 
+/// Запомненный сервер: на него уже входили по этой ссылке.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RememberedServer {
+    pub id: String,
+    pub name: String,
+    /// Ссылка на сервер целиком: `https://<адрес сервиса>/j#s=<секрет>`.
+    pub url: String,
+}
+
 /// Настройки приложения. Хранятся в `%APPDATA%\kiotalk\config.toml`.
 /// Отсутствующие ключи читаются как пустые строки, поэтому файл можно дописывать руками.
+///
+/// Файл получает ту же чувствительность, что и сама ссылка: в нём лежат ссылки на серверы,
+/// а ссылка открывает доступ к разговорам.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Имя участника.
     pub name: String,
-    /// Адрес сервиса ссылок, например `http://127.0.0.1:8080`.
+    /// Адрес сервиса ссылок, например `http://127.0.0.1:8080`. Заполняется из первой ссылки,
+    /// по которой вошли, или из первого созданного сервера.
     pub server_url: String,
-    /// Секрет организатора. Лежит открытым текстом: он только разрешает создавать встречи.
+    /// Секрет организатора. Лежит открытым текстом: он только разрешает создавать серверы.
     pub organizer_secret: String,
     /// Включён ли микрофон при входе. Запоминается при переключении во время встречи:
     /// вход сразу публикует или не публикует трек, без публикации с немедленным снятием.
@@ -24,6 +37,8 @@ pub struct Settings {
     /// Подавление шума микрофона (RNNoise, шаг 9). Запоминается при переключении
     /// во время встречи; действует на старт тракта следующей сессии.
     pub noise_suppression_on: bool,
+    /// Запомненные серверы. Первый — последний открытый; уникальны по `id`.
+    pub servers: Vec<RememberedServer>,
 }
 
 impl Default for Settings {
@@ -37,6 +52,7 @@ impl Default for Settings {
             organizer_secret: String::new(),
             microphone_on: true,
             noise_suppression_on: true,
+            servers: Vec::new(),
         }
     }
 }
@@ -86,6 +102,28 @@ impl Settings {
         fs::create_dir_all(dir).map_err(|error| SettingsError::Write(dir.to_path_buf(), error))?;
         files::replace_file(path, text.as_bytes()).map_err(|error| SettingsError::Write(path.to_path_buf(), error))
     }
+
+    /// Ставит сервер первым в списке — новый добавляет. Имя и ссылку обновляет по аргументам:
+    /// имя в списке — то, что ответил сервис. Возвращает `true`, если список изменился.
+    pub fn touch_server(&mut self, id: &str, name: &str, url: &str) -> bool {
+        let known = self.servers.iter().position(|server| server.id == id);
+        let fresh = RememberedServer { id: id.to_string(), name: name.to_string(), url: url.to_string() };
+        if let Some(index) = known {
+            if index == 0 && self.servers[0] == fresh {
+                return false;
+            }
+            self.servers.remove(index);
+        }
+        self.servers.insert(0, fresh);
+        true
+    }
+
+    /// Убирает сервер из списка. Возвращает `true`, если он там был.
+    pub fn forget_server(&mut self, id: &str) -> bool {
+        let before = self.servers.len();
+        self.servers.retain(|server| server.id != id);
+        self.servers.len() != before
+    }
 }
 
 #[cfg(test)]
@@ -106,6 +144,19 @@ mod tests {
         std::env::temp_dir().join(unique).join("kiotalk").join("config.toml")
     }
 
+    const SECRET_A: &str = "Ab3xYzQwEr12Cd5LmNo9Pq";
+    const SECRET_B: &str = "Kl9mNopQrSt8Uv7Wx6Yz5Q";
+    const URL_A: &str = "https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq";
+    const URL_B: &str = "https://<service-domain>/j#s=Kl9mNopQrSt8Uv7Wx6Yz5Q";
+
+    fn server(id: &str, name: &str, secret: &str) -> RememberedServer {
+        RememberedServer { id: id.to_string(), name: name.to_string(), url: format!("https://<service-domain>/j#s={secret}") }
+    }
+
+    fn ids(settings: &Settings) -> Vec<&str> {
+        settings.servers.iter().map(|server| server.id.as_str()).collect()
+    }
+
     #[test]
     fn round_trip_keeps_all_fields() {
         let settings = Settings {
@@ -114,6 +165,7 @@ mod tests {
             organizer_secret: "s3cret".into(),
             microphone_on: false,
             noise_suppression_on: true,
+            servers: Vec::new(),
         };
         assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
     }
@@ -160,6 +212,54 @@ mod tests {
     }
 
     #[test]
+    fn servers_survive_round_trip_and_keep_order() {
+        let settings = Settings {
+            name: "Дима".into(),
+            servers: vec![server("b", "Кладовка", SECRET_B), server("a", "Штаб", SECRET_A)],
+            ..Default::default()
+        };
+        let text = settings.to_toml().unwrap();
+        assert!(text.contains("[[servers]]"), "{text}");
+        assert_eq!(Settings::parse(&text).unwrap(), settings);
+    }
+
+    #[test]
+    fn old_file_without_servers_reads_as_empty_list() {
+        let parsed = Settings::parse("name = \"Борис\"\nserver_url = \"https://<service-domain>\"\n").unwrap();
+        assert!(parsed.servers.is_empty());
+    }
+
+    #[test]
+    fn opened_server_comes_first_and_a_new_one_is_added() {
+        let mut settings = Settings::default();
+        assert!(settings.touch_server("a", "Штаб", URL_A));
+        assert!(settings.touch_server("b", "Кладовка", URL_B));
+        assert_eq!(ids(&settings), ["b", "a"], "последний открытый — первый");
+        assert!(settings.touch_server("a", "Штаб", URL_A));
+        assert_eq!(ids(&settings), ["a", "b"], "вошедший сервер встал первым");
+        assert!(!settings.touch_server("a", "Штаб", URL_A), "тот же сервер первым — список не изменился");
+        assert_eq!(settings.servers.len(), 2, "тот же сервер не дублируется");
+    }
+
+    #[test]
+    fn reopened_server_takes_the_new_name_and_link() {
+        let mut settings = Settings::default();
+        settings.touch_server("a", "Штаб", URL_A);
+        assert!(settings.touch_server("a", "Штаб квартиры", URL_B));
+        assert_eq!(settings.servers, vec![server("a", "Штаб квартиры", SECRET_B)]);
+    }
+
+    #[test]
+    fn forgetting_removes_only_that_server() {
+        let mut settings = Settings::default();
+        settings.touch_server("a", "Штаб", URL_A);
+        settings.touch_server("b", "Кладовка", URL_B);
+        assert!(settings.forget_server("a"));
+        assert!(!settings.forget_server("a"), "его уже нет");
+        assert_eq!(settings.servers, vec![server("b", "Кладовка", SECRET_B)]);
+    }
+
+    #[test]
     fn broken_file_is_reported() {
         let error = Settings::parse("name = ").unwrap_err();
         assert!(matches!(error, SettingsError::Parse(_)), "{error}");
@@ -174,7 +274,11 @@ mod tests {
     #[test]
     fn save_creates_directories_and_load_reads_back() {
         let path = temp_path();
-        let settings = Settings { organizer_secret: "dev-organizer-secret".into(), ..Default::default() };
+        let settings = Settings {
+            organizer_secret: "dev-organizer-secret".into(),
+            servers: vec![server("Ab3xYzQwEr12", "Штаб", SECRET_A)],
+            ..Default::default()
+        };
         settings.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("organizer_secret = \"dev-organizer-secret\""), "{text}");
