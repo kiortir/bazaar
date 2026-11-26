@@ -1,3 +1,4 @@
 /target
 /.worktrees/
 /webrtc-prebuilt/
+/deploy/docker/data/
