@@ -157,6 +157,48 @@ pub struct ParticipantRow {
     pub screen_codec: String,
 }
 
+/// Отказ входа в комнату (спека сервера 8.6): почему не пустило и стоит ли повторять.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JoinError {
+    /// Секрета ссылки нет в базе сервиса: ссылкой повторять нечего.
+    InvalidLink,
+    /// Сеть, таймаут или 5xx: сервис не ответил.
+    Unavailable,
+    /// Рукопожатие с сервером LiveKit не прошло; в значении — причина.
+    Handshake(String),
+    /// Код ответа сервиса, который клиент не разбирает.
+    Status(u16),
+}
+
+impl JoinError {
+    /// Переводит отказ сервиса ссылок в отказ входа: текст и «Повторить» наследуются.
+    fn from_api(error: api::ApiError) -> Self {
+        match error {
+            api::ApiError::InvalidLink => Self::InvalidLink,
+            api::ApiError::ServerUnavailable => Self::Unavailable,
+            api::ApiError::UnexpectedStatus(code) => Self::Status(code),
+            // Создание сервера к входу отношения не имеет: `fetch_token` так не отказывает.
+            api::ApiError::BadOrganizerSecret => Self::Handshake(error.text()),
+            api::ApiError::BadResponse => Self::Handshake("сервис вернул нечитаемый ответ".to_string()),
+        }
+    }
+
+    /// Сообщение для окна.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Unavailable => "Сервер недоступен".to_string(),
+            Self::InvalidLink => "Ссылка неверна. Попросите её у участников сервера.".to_string(),
+            Self::Handshake(cause) => format!("Не удалось войти в комнату: {cause}"),
+            Self::Status(code) => format!("Сервер вернул ошибку {code}"),
+        }
+    }
+
+    /// «Повторить» показывается у всех отказов, кроме неверной ссылки: по ней повторять нечего.
+    pub fn retryable(&self) -> bool {
+        !matches!(self, Self::InvalidLink)
+    }
+}
+
 #[derive(Debug)]
 pub enum UiEvent {
     /// Комната открыта; `room` — её имя, каким его знает пользователь.
@@ -186,8 +228,8 @@ pub enum UiEvent {
     EnhancedNoiseSuppression(bool),
     /// Встреча закончилась: участник вышел сам (`notice` пуста) или соединение оборвалось.
     Left { notice: String },
-    /// Войти не удалось. При `retryable` окно показывает кнопку «Повторить».
-    Failed { text: String, retryable: bool },
+    /// Войти не удалось: отказ называет причину и решает, показывать ли «Повторить».
+    JoinFailed(JoinError),
 }
 
 /// Берёт токен у сервиса по секрету ссылки и проводит встречу. Всё в одной tokio-задаче.
@@ -204,16 +246,21 @@ pub fn spawn(
     rt.spawn(async move {
         let SessionSink { events, repaint, frame, screen, cursor } = sink;
         let tx = events.clone();
-        let failed = |text: String, retryable: bool| {
-            let _ = tx.send(UiEvent::Failed { text, retryable });
+        let failed = |error: JoinError| {
+            let _ = tx.send(UiEvent::JoinFailed(error));
         };
 
         let (link, room_id) = (target.link.clone(), target.room_id.clone());
         let request = tokio::task::spawn_blocking(move || api::fetch_token(&link, &room_id, &name));
         let fetched = match request.await {
             Ok(Ok(fetched)) => fetched,
-            Ok(Err(error)) => return failed(error.text(), error.retryable()),
-            Err(error) => return failed(format!("Сервер недоступен: {error}"), true),
+            Ok(Err(error)) => return failed(JoinError::from_api(error)),
+            // Задача запроса прервалась (паника в блокирующем потоке): для участника это тот же
+            // молчащий сервис — «Сервер недоступен» с «Повторить».
+            Err(error) => {
+                log::warn!("запрос токена прерван: {error}");
+                return failed(JoinError::Unavailable);
+            }
         };
 
         // Ключ шифрования берётся из ответа и живёт, пока живёт сессия.
@@ -223,8 +270,7 @@ pub fn spawn(
             run(params, &target, microphone_on, noise_suppression_on, enhanced_noise_suppression_on, sink, commands)
                 .await
         {
-            let (text, retryable) = join_failure(&format!("{error:#}"));
-            failed(text, retryable);
+            failed(JoinError::Handshake(format!("{error:#}")));
         }
     })
 }
@@ -1041,12 +1087,6 @@ fn interruption_notice(reason: InterruptReason, folder: &Path) -> String {
     format!("Запись остановлена: {reason}. Файлы: {}", folder.display())
 }
 
-/// Переводит ошибку подключения к комнате в сообщение окна и признак кнопки «Повторить».
-/// Предела участников у комнаты нет, поэтому любой отказ — временный.
-fn join_failure(error_text: &str) -> (String, bool) {
-    (format!("Не удалось войти в комнату: {error_text}"), true)
-}
-
 /// Собирает список участников: первым идёт сам участник, остальные — по имени.
 fn participants_event(
     local_identity: &str,
@@ -1291,6 +1331,7 @@ mod tests {
     use livekit::prelude::{DisconnectReason, TrackSource};
 
     use super::*;
+    use crate::api::ApiError;
 
     fn row(identity: &str, name: &str) -> ParticipantRow {
         ParticipantRow {
@@ -1309,16 +1350,29 @@ mod tests {
     }
 
     #[test]
-    fn join_failures_can_be_retried() {
-        // Предела участников нет: отказ с кодом 500 на рукопожатии — не «комната заполнена».
-        let full_like = "signal failure: handshake error: 500 Internal Server Error";
+    fn join_errors_name_their_texts_and_retryability() {
+        assert_eq!(JoinError::Unavailable.text(), "Сервер недоступен");
+        assert!(JoinError::Unavailable.retryable());
         assert_eq!(
-            join_failure(full_like),
-            ("Не удалось войти в комнату: signal failure: handshake error: 500 Internal Server Error".to_string(), true)
+            JoinError::InvalidLink.text(),
+            "Ссылка неверна. Попросите её у участников сервера."
         );
-        let (text, retryable) = join_failure("signal failure: transport connection error: отказано");
-        assert_eq!(text, "Не удалось войти в комнату: signal failure: transport connection error: отказано");
-        assert!(retryable);
+        assert!(!JoinError::InvalidLink.retryable(), "по ссылке повторять нечего");
+        assert_eq!(JoinError::Handshake("тик".into()).text(), "Не удалось войти в комнату: тик");
+        assert!(JoinError::Handshake("тик".into()).retryable());
+        assert_eq!(JoinError::Status(500).text(), "Сервер вернул ошибку 500");
+        assert!(JoinError::Status(400).retryable()); // «как сейчас»: прочие коды тоже дают «Повторить»
+    }
+
+    #[test]
+    fn api_errors_map_to_join_errors() {
+        assert_eq!(JoinError::from_api(ApiError::InvalidLink), JoinError::InvalidLink);
+        assert_eq!(JoinError::from_api(ApiError::ServerUnavailable), JoinError::Unavailable);
+        assert_eq!(JoinError::from_api(ApiError::UnexpectedStatus(404)), JoinError::Status(404));
+        assert_eq!(
+            JoinError::from_api(ApiError::BadResponse),
+            JoinError::Handshake("сервис вернул нечитаемый ответ".into())
+        );
     }
 
     #[test]

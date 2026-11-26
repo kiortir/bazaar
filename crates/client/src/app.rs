@@ -252,7 +252,7 @@ impl App {
                 self.back_to_start(notice, false);
                 self.closing |= self.exit_by.take().is_some();
             }
-            UiEvent::Failed { text, retryable } => self.back_to_start(text, retryable),
+            UiEvent::JoinFailed(error) => self.back_to_start(error.text(), error.retryable()),
         }
     }
 
