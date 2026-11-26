@@ -46,25 +46,30 @@ pub fn parse(bytes: &[u8]) -> Option<Sample> {
 
 #[derive(Debug, Default)]
 pub struct CursorState {
-    entries: Mutex<HashMap<String, Sample>>,
+    entries: Mutex<HashMap<String, (Sample, Instant)>>,
 }
 
 impl CursorState {
     /// Принимает новейший образец отправителя. Устаревший по `seq` (Lossy-канал не
     /// гарантирует порядок) — отброс: возвращает `false` и не трогает хранящееся.
-    pub fn update(&self, identity: &str, sample: Sample) -> bool {
+    /// Запись старше `STALE` считается умершей и любой образец принимается.
+    pub fn update(&self, identity: &str, sample: Sample, now: Instant) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match entries.get(identity) {
-            Some(current) if !newer(sample.seq, current.seq) => return false,
-            _ => {}
+        let fresh = match entries.get(identity) {
+            Some((current, at)) if now.duration_since(*at) < STALE => newer(sample.seq, current.seq),
+            _ => true,
+        };
+        if fresh {
+            entries.insert(identity.to_string(), (sample, now));
         }
-        entries.insert(identity.to_string(), sample);
-        true
+        fresh
     }
 
-    /// Последний образец отправителя.
-    pub fn get(&self, identity: &str) -> Option<Sample> {
-        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(identity).copied()
+    /// Последний образец отправителя; запись старше `STALE` не отдаётся.
+    pub fn get(&self, identity: &str, now: Instant) -> Option<Sample> {
+        let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (sample, at) = entries.get(identity)?;
+        (now.duration_since(*at) < STALE).then_some(*sample)
     }
 
     /// Отправитель вышел или приём его экрана сброшен: курсор больше не рисуют.
@@ -78,7 +83,7 @@ impl CursorState {
     }
 }
 
-/// `candidate` старше `current` по кольцу u32: разница вперёд меньше половины круга.
+/// `candidate` новее `current` по кольцу u32: разница вперёд меньше половины круга.
 fn newer(candidate: u32, current: u32) -> bool {
     candidate != current && candidate.wrapping_sub(current) < u32::MAX / 2
 }
@@ -87,6 +92,9 @@ use std::time::{Duration, Instant};
 
 /// Столько образец может молчать: дольше — курсор прячется (потери или остановившийся отправитель).
 const ALIVE: Duration = Duration::from_secs(1);
+/// Запись старше этого считается умершей: отправитель перезапустился или событие сброса
+/// потеряно; новый образец принимается любым seq. Значение совпадает с зрительским ALIVE.
+const STALE: Duration = Duration::from_secs(1);
 /// Постоянная времени сглаживания: подтягивание позиции к цели.
 const TAU: f32 = 0.04;
 /// Дальше этого (в долях ширины кадра, по любой оси) новый образец — перенос, не движение.
@@ -114,12 +122,12 @@ impl CursorView {
     pub fn observe(&mut self, identity: Option<&str>, state: &CursorState) {
         let identity = identity.map(str::to_string);
         if self.identity != identity {
-            let sample = identity.as_deref().and_then(|id| state.get(id));
+            let sample = identity.as_deref().and_then(|id| state.get(id, Instant::now()));
             let pos = sample.map_or((0.0, 0.0), |sample| (sample.x, sample.y));
             *self = Self { identity, pos, sample, at: sample.map(|_| Instant::now()), last_tick: None };
             return;
         }
-        let Some(sample) = self.identity.as_deref().and_then(|id| state.get(id)) else {
+        let Some(sample) = self.identity.as_deref().and_then(|id| state.get(id, Instant::now())) else {
             // Образца у текущего показывающего нет (выход, сброс приёма): скрыть.
             self.sample = None;
             self.at = None;
@@ -187,36 +195,70 @@ mod tests {
     #[test]
     fn state_accepts_only_newer_samples_per_sender() {
         let state = CursorState::default();
-        assert!(state.update("a", Sample { seq: 5, visible: true, x: 0.1, y: 0.1 }));
-        assert_eq!(state.get("a").expect("образец хранится").seq, 5);
+        let now = Instant::now();
+        assert!(state.update("a", Sample { seq: 5, visible: true, x: 0.1, y: 0.1 }, now));
+        assert_eq!(state.get("a", now).expect("образец хранится").seq, 5);
         // Перестановка Lossy-каналом: устаревший и тот же — отброс.
-        assert!(!state.update("a", Sample { seq: 4, visible: false, x: 0.2, y: 0.2 }));
-        assert!(!state.update("a", Sample { seq: 5, visible: false, x: 0.2, y: 0.2 }));
-        assert_eq!(state.get("a").expect("образец не тронут").x, 0.1);
+        assert!(!state.update("a", Sample { seq: 4, visible: false, x: 0.2, y: 0.2 }, now));
+        assert!(!state.update("a", Sample { seq: 5, visible: false, x: 0.2, y: 0.2 }, now));
+        assert_eq!(state.get("a", now).expect("образец не тронут").x, 0.1);
         // Чужие отправители не мешают.
-        assert!(state.update("b", Sample { seq: 1, visible: true, x: 0.3, y: 0.3 }));
+        assert!(state.update("b", Sample { seq: 1, visible: true, x: 0.3, y: 0.3 }, now));
         // Первый образец принимается любым номером.
-        assert!(state.update("c", Sample { seq: 9_000, visible: true, x: 0.0, y: 0.0 }));
+        assert!(state.update("c", Sample { seq: 9_000, visible: true, x: 0.0, y: 0.0 }, now));
     }
 
     #[test]
     fn seq_order_survives_wrap() {
         let state = CursorState::default();
-        assert!(state.update("a", Sample { seq: u32::MAX - 2, visible: true, x: 0.0, y: 0.0 }));
-        assert!(state.update("a", Sample { seq: 1, visible: true, x: 0.1, y: 0.1 }), "через переполнение номер старше");
-        assert!(!state.update("a", Sample { seq: u32::MAX - 1, visible: true, x: 0.2, y: 0.2 }), "устаревший до переполнения");
+        let now = Instant::now();
+        assert!(state.update("a", Sample { seq: u32::MAX - 2, visible: true, x: 0.0, y: 0.0 }, now));
+        assert!(
+            state.update("a", Sample { seq: 1, visible: true, x: 0.1, y: 0.1 }, now),
+            "через переполнение номер старше"
+        );
+        assert!(
+            !state.update("a", Sample { seq: u32::MAX - 1, visible: true, x: 0.2, y: 0.2 }, now),
+            "устаревший до переполнения"
+        );
     }
 
     #[test]
     fn forget_and_clear_drop_entries() {
         let state = CursorState::default();
-        state.update("a", Sample { seq: 1, visible: true, x: 0.0, y: 0.0 });
-        state.update("b", Sample { seq: 1, visible: true, x: 0.0, y: 0.0 });
+        let now = Instant::now();
+        state.update("a", Sample { seq: 1, visible: true, x: 0.0, y: 0.0 }, now);
+        state.update("b", Sample { seq: 1, visible: true, x: 0.0, y: 0.0 }, now);
         state.forget("a");
-        assert_eq!(state.get("a"), None, "показывающий вышел или приём сброшен");
-        assert!(state.get("b").is_some());
+        assert_eq!(state.get("a", now), None, "показывающий вышел или приём сброшен");
+        assert!(state.get("b", now).is_some());
         state.clear();
-        assert_eq!(state.get("b"), None);
+        assert_eq!(state.get("b", now), None);
+    }
+
+    #[test]
+    fn stale_entry_accepts_any_seq_after_a_second() {
+        let state = CursorState::default();
+        let now1 = Instant::now();
+        state.update("a", at(100, 0.5, 0.5), now1);
+        // Показ перезапустился (seq начался с малого), запись успела протухнуть: её seq
+        // больше не отбрасывает новые пакеты.
+        let now2 = now1 + std::time::Duration::from_secs(2);
+        assert!(state.update("a", at(1, 0.6, 0.6), now2), "протухшая запись принимает любой seq");
+        assert_eq!(state.get("a", now2).expect("свежий образец хранится").x, 0.6);
+    }
+
+    #[test]
+    fn stale_entry_is_not_served() {
+        let state = CursorState::default();
+        let now1 = Instant::now();
+        state.update("a", at(9, 0.5, 0.5), now1);
+        assert_eq!(state.get("a", now1 + std::time::Duration::from_millis(500)).map(|s| s.x), Some(0.5));
+        assert_eq!(
+            state.get("a", now1 + std::time::Duration::from_secs(2)),
+            None,
+            "протухшая запись не отдаётся"
+        );
     }
 
     /// Образец с полями по умолчанию: видимый, в точке (x, y).
@@ -227,7 +269,7 @@ mod tests {
     #[test]
     fn first_sample_snaps_and_is_drawn() {
         let state = CursorState::default();
-        state.update("a", at(1, 0.5, 0.5));
+        state.update("a", at(1, 0.5, 0.5), Instant::now());
         let mut view = CursorView::default();
         view.observe(Some("a"), &state);
         assert_eq!(view.tick(Instant::now()), Some((0.5, 0.5)), "первый образец — мгновенный перенос");
@@ -238,7 +280,7 @@ mod tests {
         let state = CursorState::default();
         let mut view = CursorView::default();
         assert_eq!(view.tick(Instant::now()), None, "образцов нет");
-        state.update("a", at(1, 0.5, 0.5));
+        state.update("a", at(1, 0.5, 0.5), Instant::now());
         view.observe(Some("a"), &state);
         assert_eq!(view.tick(Instant::now()), Some((0.5, 0.5)));
         // «Смотрю» сменился на нового показывающего без образцов: рисовать нечего.
@@ -249,11 +291,11 @@ mod tests {
     #[test]
     fn invisible_sample_hides_immediately() {
         let state = CursorState::default();
-        state.update("a", at(1, 0.5, 0.5));
+        state.update("a", at(1, 0.5, 0.5), Instant::now());
         let mut view = CursorView::default();
         view.observe(Some("a"), &state);
         assert_eq!(view.tick(Instant::now()), Some((0.5, 0.5)));
-        state.update("a", Sample { seq: 2, visible: false, x: 0.5, y: 0.5 });
+        state.update("a", Sample { seq: 2, visible: false, x: 0.5, y: 0.5 }, Instant::now());
         view.observe(Some("a"), &state);
         assert_eq!(view.tick(Instant::now()), None, "курсор системы скрыт — и у зрителя скрыт");
     }
@@ -261,13 +303,13 @@ mod tests {
     #[test]
     fn movement_is_smoothed_toward_the_target() {
         let state = CursorState::default();
-        state.update("a", at(1, 0.0, 0.0));
+        state.update("a", at(1, 0.0, 0.0), Instant::now());
         let mut view = CursorView::default();
         view.observe(Some("a"), &state);
         let mut now = Instant::now();
         assert_eq!(view.tick(now), Some((0.0, 0.0)));
         // Цель уехала в пределах порога скачка: позиция подтягивается, не переносится.
-        state.update("a", at(2, 0.04, 0.0));
+        state.update("a", at(2, 0.04, 0.0), Instant::now());
         view.observe(Some("a"), &state);
         now += std::time::Duration::from_millis(16);
         let (x, _) = view.tick(now).expect("курсор виден");
@@ -285,12 +327,12 @@ mod tests {
     #[test]
     fn jump_beyond_threshold_is_instant() {
         let state = CursorState::default();
-        state.update("a", at(1, 0.1, 0.1));
+        state.update("a", at(1, 0.1, 0.1), Instant::now());
         let mut view = CursorView::default();
         view.observe(Some("a"), &state);
         let now = Instant::now();
         view.tick(now);
-        state.update("a", at(2, 0.9, 0.1));
+        state.update("a", at(2, 0.9, 0.1), Instant::now());
         view.observe(Some("a"), &state);
         assert_eq!(view.tick(now + std::time::Duration::from_millis(1)), Some((0.9, 0.1)), "далёкий скачок переносится");
     }
@@ -298,7 +340,7 @@ mod tests {
     #[test]
     fn stale_sample_hides_after_a_second_of_silence() {
         let state = CursorState::default();
-        state.update("a", at(1, 0.5, 0.5));
+        state.update("a", at(1, 0.5, 0.5), Instant::now());
         let mut view = CursorView::default();
         view.observe(Some("a"), &state);
         let now = Instant::now();
@@ -310,8 +352,8 @@ mod tests {
     #[test]
     fn switching_presenter_resets_the_drawn_position() {
         let state = CursorState::default();
-        state.update("a", at(1, 0.9, 0.9));
-        state.update("b", at(3, 0.1, 0.1));
+        state.update("a", at(1, 0.9, 0.9), Instant::now());
+        state.update("b", at(3, 0.1, 0.1), Instant::now());
         let mut view = CursorView::default();
         view.observe(Some("a"), &state);
         let now = Instant::now();

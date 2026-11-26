@@ -142,7 +142,7 @@ fn prepare_thread() {}
 
 /// Показ своего экрана: захват и опубликованный трек.
 pub struct ScreenShare {
-    /// Поля перечислены в порядке удаления: первым останавливается захват, затем трек.
+    /// Поля capture, cursor, track: `stop` гасит capture → track → cursor до unpublish.
     capture: Capture,
     /// Отправитель курсора отдельным слоем; гаснет вместе с показом.
     cursor: CursorSender,

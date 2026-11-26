@@ -771,7 +771,7 @@ mod tests {
         let screen = loaded_screen(&ctx);
         let mut cursor_view = CursorView::default();
         let samples = CursorState::default();
-        samples.update("a", screen_cursor::Sample { seq: 1, visible: true, x: 0.5, y: 0.5 });
+        samples.update("a", screen_cursor::Sample { seq: 1, visible: true, x: 0.5, y: 0.5 }, Instant::now());
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
             ..Default::default()

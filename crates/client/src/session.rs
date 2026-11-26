@@ -471,6 +471,9 @@ async fn run(
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
                         note_screen(&mut remote_rows, &identity, &publication);
                         if publication.source() == TrackSource::Screenshare {
+                            // Новая публикация — новое поколение курсора: образцы прежнего
+                            // показа с их seq не должны блокировать пакеты нового.
+                            cursor.forget(&identity);
                             if watch.identity() == Some(identity.as_str()) {
                                 // Зритель смотрел этот экран до переподключения или рестарта
                                 // показа: подписка возобновляется сразу.
@@ -617,7 +620,9 @@ async fn run(
                         // Курсор показа: Lossy-пакет, устаревшие отбрасываются по seq.
                         if topic.as_deref() == Some(screen_cursor::TOPIC) {
                             if let Some(sample) = screen_cursor::parse(&payload) {
-                                if cursor.update(&identity, sample) && watch.identity() == Some(identity.as_str()) {
+                                if cursor.update(&identity, sample, Instant::now())
+                                    && watch.identity() == Some(identity.as_str())
+                                {
                                     repaint.request_repaint_after(CURSOR_REPAINT);
                                 }
                             }
