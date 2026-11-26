@@ -18,6 +18,9 @@ mod screen_capture;
 mod screen_cursor;
 mod screen_view;
 mod session;
+// Временно, до задачи 10: экран «Ваши серверы» ещё не подключён.
+#[allow(dead_code)]
+mod servers_screen;
 mod start_screen;
 // Временно, до задачи 10: тема и виджеты ещё не подключены к экранам.
 #[allow(dead_code)]
