@@ -5,7 +5,93 @@
 //! keep-alive раз в 200 мс, чтобы зритель отличал покой от потерь. Источник координат
 //! опознаётся один раз при старте показа (HWND окна, HMONITOR монитора).
 
-use crate::screen_capture::{CaptureKind, CaptureTarget};
+use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+
+use livekit::{DataPacket, prelude::LocalParticipant};
+
+use crate::screen_capture::CaptureTarget;
+use crate::screen_cursor::{TOPIC, encode};
+
+/// Шаг опроса: 60 пакетов в секунду при движении.
+const POLL: Duration = Duration::from_millis(16);
+/// Покой: keep-alive, чтобы зритель отличал «мышь на месте» от «пакеты потерялись».
+const KEEPALIVE: Duration = Duration::from_millis(200);
+
+/// Правило отправки: изменилась позиция или видимость — пакет; покой — не чаще keep-alive.
+fn should_send(last: &Option<(Instant, bool, f32, f32)>, at: Instant, visible: bool, x: f32, y: f32) -> bool {
+    match *last {
+        None => true,
+        Some((sent, last_visible, last_x, last_y)) => {
+            (last_visible, last_x, last_y) != (visible, x, y) || at.duration_since(sent) >= KEEPALIVE
+        }
+    }
+}
+
+/// Отправитель курсора показа. Живёт, пока опубликован трек: владелец — `ScreenShare`,
+/// при его падении задача завершается не позже следующего тика опроса.
+pub struct CursorSender {
+    stop: Arc<AtomicBool>,
+}
+
+impl CursorSender {
+    /// Стартует задачу отправки. `frame` — размер первого кадра захвата без потолка
+    /// 2560: по нему опознаётся источник координат.
+    #[cfg(windows)]
+    pub fn start(local: LocalParticipant, target: CaptureTarget, frame: (u32, u32)) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        tokio::spawn(async move {
+            imp::ensure_pm2();
+            let source = imp::resolve_source(&target, frame);
+            if matches!(source, imp::SourceRef::Unknown) {
+                log::warn!("курсор: источник показа не опознан, курсор не отправляется");
+                return;
+            }
+            let mut seq: u32 = 0;
+            let mut last: Option<(Instant, bool, f32, f32)> = None;
+            let mut tick = tokio::time::interval(POLL);
+            loop {
+                tick.tick().await;
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(((x, y), visible)) = imp::read_cursor(&source) else {
+                    continue;
+                };
+                if !should_send(&last, Instant::now(), visible, x, y) {
+                    continue;
+                }
+                seq = seq.wrapping_add(1);
+                let packet = DataPacket {
+                    payload: encode(seq, visible, x, y),
+                    topic: Some(TOPIC.to_string()),
+                    reliable: false,
+                    destination_identities: Vec::new(),
+                };
+                if let Err(error) = local.publish_data(packet).await {
+                    // Комната закрылась или связь оборвалась: показывающий и так останавливается.
+                    log::warn!("курсор не ушёл, отправитель остановлен: {error}");
+                    return;
+                }
+                last = Some((Instant::now(), visible, x, y));
+            }
+        });
+        Self { stop }
+    }
+
+    /// Без Win32 отправлять нечего: задача не запускается.
+    #[cfg(not(windows))]
+    pub fn start(_local: LocalParticipant, _target: CaptureTarget, _frame: (u32, u32)) -> Self {
+        Self { stop: Arc::new(AtomicBool::new(false)) }
+    }
+}
+
+impl Drop for CursorSender {
+    /// Просит задачу остановиться; до конца тика она видит флаг и завершается сама.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Позиция курсора в долях источника показа: деление по физическим пикселям источника.
 fn normalize(point: (i32, i32), origin: (i32, i32), size: (u32, u32)) -> (f32, f32) {
@@ -62,6 +148,21 @@ mod tests {
         assert!(!window_visible((500, 400), rect, false), "над окном другое окно — курсора нет");
         assert!(!window_visible((500, 700), rect, true), "нижняя граница — вне окна");
         assert!(!window_visible((99, 400), rect, true));
+    }
+
+    #[test]
+    fn send_rule_changes_and_keepalive() {
+        let mut last: Option<(Instant, bool, f32, f32)> = None;
+        let mut at = Instant::now() - std::time::Duration::from_secs(10);
+        // Первое чтение уходит всегда.
+        assert!(should_send(&last, at, true, 0.1, 0.2));
+        at = Instant::now();
+        last = Some((at, true, 0.1, 0.2));
+        assert!(!should_send(&last, at, true, 0.1, 0.2), "покой, keep-alive не пора");
+        assert!(should_send(&last, at, true, 0.3, 0.2), "позиция изменилась");
+        assert!(should_send(&last, at, false, 0.1, 0.2), "видимость изменилась");
+        let later = at + KEEPALIVE + std::time::Duration::from_millis(1);
+        assert!(should_send(&last, later, true, 0.1, 0.2), "пора keep-alive");
     }
 }
 
@@ -142,8 +243,8 @@ mod imp {
 
     fn window_matches(hwnd: isize, label: &str, frame: (u32, u32)) -> bool {
         let mut buf = [0u16; 512];
-        let len = unsafe { GetWindowTextW(hwnd as HWND, &mut buf, buf.len() as i32) } as usize;
-        if len == 0 || len > label.len() || !buf[..len].iter().eq(label.encode_utf16().take(len)) {
+        let len = unsafe { GetWindowTextW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32) } as usize;
+        if len == 0 || len > label.len() || !buf[..len].iter().copied().eq(label.encode_utf16().take(len)) {
             return false;
         }
         let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -163,14 +264,14 @@ mod imp {
     unsafe fn enum_windows(check: &mut dyn FnMut(isize) -> bool) -> Option<isize> {
         let mut probe = Probe { check, found: None };
         unsafe extern "system" fn procedure(hwnd: HWND, lparam: LPARAM) -> i32 {
-            let probe = unsafe { &mut *(lparam.0 as *mut Probe) };
+            let probe = unsafe { &mut *(lparam as *mut Probe) };
             if (probe.check)(hwnd as isize) {
                 probe.found = Some(hwnd as isize);
                 return 0; // 0 останавливает перечисление
             }
             1
         }
-        unsafe { EnumWindows(Some(procedure), LPARAM(&mut probe as *mut Probe as isize)) };
+        unsafe { EnumWindows(Some(procedure), &mut probe as *mut Probe as LPARAM) };
         probe.found
     }
 
@@ -178,14 +279,14 @@ mod imp {
     unsafe fn enum_monitors(check: &mut dyn FnMut(isize) -> bool) -> Option<isize> {
         let mut probe = Probe { check, found: None };
         unsafe extern "system" fn procedure(hmonitor: HMONITOR, _hdc: HDC, _rect: *mut RECT, lparam: LPARAM) -> i32 {
-            let probe = unsafe { &mut *(lparam.0 as *mut Probe) };
+            let probe = unsafe { &mut *(lparam as *mut Probe) };
             if (probe.check)(hmonitor as isize) {
                 probe.found = Some(hmonitor as isize);
                 return 0;
             }
             1
         }
-        unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(procedure), LPARAM(&mut probe as *mut Probe as isize)) };
+        unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(procedure), &mut probe as *mut Probe as LPARAM) };
         probe.found
     }
 
