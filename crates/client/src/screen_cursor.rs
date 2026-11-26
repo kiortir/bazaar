@@ -83,6 +83,78 @@ fn newer(candidate: u32, current: u32) -> bool {
     candidate != current && candidate.wrapping_sub(current) < u32::MAX / 2
 }
 
+use std::time::{Duration, Instant};
+
+/// Столько образец может молчать: дольше — курсор прячется (потери или остановившийся отправитель).
+const ALIVE: Duration = Duration::from_secs(1);
+/// Постоянная времени сглаживания: подтягивание позиции к цели.
+const TAU: f32 = 0.04;
+/// Дальше этого (в долях ширины кадра, по любой оси) новый образец — перенос, не движение.
+const SNAP: f32 = 0.05;
+
+/// Курсор на экране зрителя: нарисованная позиция и её подтягивание к новейшему образцу.
+/// Живёт в окне; состояние отправителей приходит из `CursorState` сессии.
+#[derive(Default)]
+pub struct CursorView {
+    /// Чей курсор рисуется: при смене показывающего состояние обнуляется.
+    identity: Option<String>,
+    /// Нарисованная позиция, доли источника.
+    pos: (f32, f32),
+    /// Последний принятый образец.
+    sample: Option<Sample>,
+    /// Момент его приёма.
+    at: Option<Instant>,
+    /// Момент предыдущего тика: шаг сглаживания.
+    last_tick: Option<Instant>,
+}
+
+impl CursorView {
+    /// Забирает свежий образец зрителя. Первый образец нового показывающего и далёкий
+    /// скачок переносят позицию мгновенно; близкие обновления оставляют сглаживание.
+    pub fn observe(&mut self, identity: Option<&str>, state: &CursorState) {
+        let identity = identity.map(str::to_string);
+        if self.identity != identity {
+            let sample = identity.as_deref().and_then(|id| state.get(id));
+            let pos = sample.map_or((0.0, 0.0), |sample| (sample.x, sample.y));
+            *self = Self { identity, pos, sample, at: sample.map(|_| Instant::now()), last_tick: None };
+            return;
+        }
+        let Some(sample) = self.identity.as_deref().and_then(|id| state.get(id)) else {
+            // Образца у текущего показывающего нет (выход, сброс приёма): скрыть.
+            self.sample = None;
+            self.at = None;
+            return;
+        };
+        let fresh = self.sample.as_ref() != Some(&sample);
+        if fresh {
+            let jumped = (sample.x - self.pos.0).abs() > SNAP || (sample.y - self.pos.1).abs() > SNAP;
+            if jumped || self.sample.is_none() {
+                self.pos = (sample.x, sample.y);
+            }
+            self.sample = Some(sample);
+            self.at = Some(Instant::now());
+        }
+    }
+
+    /// Позиция курсора для этого кадра отрисовки; `None` — рисовать нечего.
+    pub fn tick(&mut self, now: Instant) -> Option<(f32, f32)> {
+        let sample = self.sample?;
+        if !sample.visible {
+            return None;
+        }
+        let at = self.at?;
+        if now.duration_since(at) > ALIVE {
+            return None;
+        }
+        let dt = now.duration_since(self.last_tick.unwrap_or(now)).as_secs_f32();
+        self.last_tick = Some(now);
+        let pull = 1.0 - (-dt / TAU).exp();
+        self.pos.0 += (sample.x - self.pos.0) * pull;
+        self.pos.1 += (sample.y - self.pos.1) * pull;
+        Some(self.pos)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +217,106 @@ mod tests {
         assert!(state.get("b").is_some());
         state.clear();
         assert_eq!(state.get("b"), None);
+    }
+
+    /// Образец с полями по умолчанию: видимый, в точке (x, y).
+    fn at(seq: u32, x: f32, y: f32) -> Sample {
+        Sample { seq, visible: true, x, y }
+    }
+
+    #[test]
+    fn first_sample_snaps_and_is_drawn() {
+        let state = CursorState::default();
+        state.update("a", at(1, 0.5, 0.5));
+        let mut view = CursorView::default();
+        view.observe(Some("a"), &state);
+        assert_eq!(view.tick(Instant::now()), Some((0.5, 0.5)), "первый образец — мгновенный перенос");
+    }
+
+    #[test]
+    fn nothing_without_a_sample_or_outside_watching() {
+        let state = CursorState::default();
+        let mut view = CursorView::default();
+        assert_eq!(view.tick(Instant::now()), None, "образцов нет");
+        state.update("a", at(1, 0.5, 0.5));
+        view.observe(Some("a"), &state);
+        assert_eq!(view.tick(Instant::now()), Some((0.5, 0.5)));
+        // «Смотрю» сменился на нового показывающего без образцов: рисовать нечего.
+        view.observe(None, &state);
+        assert_eq!(view.tick(Instant::now()), None, "курсор скрыт после смены показывающего");
+    }
+
+    #[test]
+    fn invisible_sample_hides_immediately() {
+        let state = CursorState::default();
+        state.update("a", at(1, 0.5, 0.5));
+        let mut view = CursorView::default();
+        view.observe(Some("a"), &state);
+        assert_eq!(view.tick(Instant::now()), Some((0.5, 0.5)));
+        state.update("a", Sample { seq: 2, visible: false, x: 0.5, y: 0.5 });
+        view.observe(Some("a"), &state);
+        assert_eq!(view.tick(Instant::now()), None, "курсор системы скрыт — и у зрителя скрыт");
+    }
+
+    #[test]
+    fn movement_is_smoothed_toward_the_target() {
+        let state = CursorState::default();
+        state.update("a", at(1, 0.0, 0.0));
+        let mut view = CursorView::default();
+        view.observe(Some("a"), &state);
+        let mut now = Instant::now();
+        assert_eq!(view.tick(now), Some((0.0, 0.0)));
+        // Цель уехала в пределах порога скачка: позиция подтягивается, не переносится.
+        state.update("a", at(2, 0.04, 0.0));
+        view.observe(Some("a"), &state);
+        now += std::time::Duration::from_millis(16);
+        let (x, _) = view.tick(now).expect("курсор виден");
+        assert!(x > 0.0 && x < 0.04, "позиция между старой и целью: {x}");
+        // Достаточно тиков — позиция сходится к цели (50×16 мс = 800 мс, в пределах
+        // секунды тишины, иначе врато ALIVE спрячет курсор раньше сходимости).
+        for _ in 0..50 {
+            now += std::time::Duration::from_millis(16);
+            view.tick(now);
+        }
+        let (x, _) = view.tick(now).expect("курсор виден");
+        assert!((x - 0.04).abs() < 1e-3, "позиция сошлась к цели: {x}");
+    }
+
+    #[test]
+    fn jump_beyond_threshold_is_instant() {
+        let state = CursorState::default();
+        state.update("a", at(1, 0.1, 0.1));
+        let mut view = CursorView::default();
+        view.observe(Some("a"), &state);
+        let now = Instant::now();
+        view.tick(now);
+        state.update("a", at(2, 0.9, 0.1));
+        view.observe(Some("a"), &state);
+        assert_eq!(view.tick(now + std::time::Duration::from_millis(1)), Some((0.9, 0.1)), "далёкий скачок переносится");
+    }
+
+    #[test]
+    fn stale_sample_hides_after_a_second_of_silence() {
+        let state = CursorState::default();
+        state.update("a", at(1, 0.5, 0.5));
+        let mut view = CursorView::default();
+        view.observe(Some("a"), &state);
+        let now = Instant::now();
+        assert_eq!(view.tick(now), Some((0.5, 0.5)));
+        assert_eq!(view.tick(now + std::time::Duration::from_millis(900)), Some((0.5, 0.5)), "пока жив — рисуется");
+        assert_eq!(view.tick(now + std::time::Duration::from_millis(1100)), None, "тишина дольше секунды — скрыт");
+    }
+
+    #[test]
+    fn switching_presenter_resets_the_drawn_position() {
+        let state = CursorState::default();
+        state.update("a", at(1, 0.9, 0.9));
+        state.update("b", at(3, 0.1, 0.1));
+        let mut view = CursorView::default();
+        view.observe(Some("a"), &state);
+        let now = Instant::now();
+        assert_eq!(view.tick(now), Some((0.9, 0.9)));
+        view.observe(Some("b"), &state);
+        assert_eq!(view.tick(now), Some((0.1, 0.1)), "чужая позиция не переехала по экрану: перенос");
     }
 }
