@@ -1,8 +1,11 @@
 //! Окно встречи: верхняя панель, «Смотрю», список участников и основная область с экраном.
 
+use std::time::Instant;
+
 use kiotalk_core::screen;
 
 use crate::screen_capture::{CaptureKind, CaptureTarget};
+use crate::screen_cursor::{CursorState, CursorView};
 use crate::screen_view::{LatestFrame, ScreenTarget};
 use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingState, Sharing};
 
@@ -85,6 +88,8 @@ pub fn show(
     picker: &mut SourcePicker,
     screen: &ScreenTexture,
     screen_target: &ScreenTarget,
+    cursor_state: &CursorState,
+    cursor_view: &mut CursorView,
 ) -> Vec<RoomAction> {
     let mut actions = Vec::new();
     let reconnecting = state.connection != CONNECTION_CONNECTED;
@@ -221,13 +226,27 @@ pub fn show(
                 // Выбор переживает конец показа: пока показывающий не показывает, в области стоит последний кадр.
                 let ended = (!row.screen_on).then_some(" (последний кадр)").unwrap_or_default();
                 ui.label(format!("Экран: {}, {height}p{codec}{ended}", row.name));
-                screen.show(ui, ui.available_rect_before_wrap(), screen_target);
+                let rect = screen.show(ui, ui.available_rect_before_wrap(), screen_target);
+                if let Some(rect) = rect {
+                    cursor_view.observe(state.watching, cursor_state);
+                    if let Some((x, y)) = cursor_view.tick(Instant::now()) {
+                        let pp = ui.ctx().pixels_per_point();
+                        paint_cursor(ui, egui::pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height()), pp);
+                    }
+                }
             }
             // Выбран, но первый кадр ещё не пришёл.
             Some(row) => placeholder(ui, format!("Ждём экран: {}", row.name)),
             // Показывающий вышел: последний кадр остаётся до смены выбора, имени уже нет.
             None if state.watching.is_some() && screen.size().is_some() => {
-                screen.show(ui, ui.available_rect_before_wrap(), screen_target);
+                let rect = screen.show(ui, ui.available_rect_before_wrap(), screen_target);
+                if let Some(rect) = rect {
+                    cursor_view.observe(state.watching, cursor_state);
+                    if let Some((x, y)) = cursor_view.tick(Instant::now()) {
+                        let pp = ui.ctx().pixels_per_point();
+                        paint_cursor(ui, egui::pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height()), pp);
+                    }
+                }
             }
             // Выбран, но показывающего нет в списке: зритель переподключается и ждёт его возвращения.
             None if state.watching.is_some() => placeholder(ui, "Ждём экран…".to_string()),
@@ -377,20 +396,21 @@ impl ScreenTexture {
         self.source = None;
     }
 
-    /// Рисует кадр по пиксельной сетке: помещающийся — в натуральном размере, по центру;
-    /// прямоугольник показа уходит задаче приёма целью уменьшения.
-    fn show(&self, ui: &egui::Ui, area: egui::Rect, target: &ScreenTarget) {
+    /// Рисует кадр по пиксельной сетке и возвращает его прямоугольник в поинтах —
+    /// по нему ложится курсор отдельным слоем. `None` — текстуры нет.
+    fn show(&self, ui: &egui::Ui, area: egui::Rect, target: &ScreenTarget) -> Option<egui::Rect> {
         let Some(texture) = &self.texture else {
-            return;
+            return None;
         };
         let Some(source) = self.source else {
-            return;
+            return None;
         };
         let (rect, target_size) =
             screen_rect(area, (source.0 as u32, source.1 as u32), ui.ctx().pixels_per_point());
         target.set(Some(target_size));
         let size = texture.size_vec2();
         egui::Image::from_texture(egui::load::SizedTexture::new(texture, size)).paint_at(ui, rect);
+        Some(rect)
     }
 }
 
@@ -411,6 +431,33 @@ fn screen_rect(area: egui::Rect, source: (u32, u32), pixels_per_point: f32) -> (
         egui::vec2(fit.width as f32 / pixels_per_point, fit.height as f32 / pixels_per_point),
     );
     (rect, (fit.width, fit.height))
+}
+
+/// Классический указатель: белый с чёрной обводкой, кончик — точка курсора.
+/// Координаты контура — в физических пикселях устройства, как у системного курсора.
+const ARROW_OUTLINE: &[(f32, f32)] = &[
+    (0.0, 0.0),
+    (0.0, 16.0),
+    (3.5, 12.5),
+    (6.0, 18.0),
+    (8.0, 17.0),
+    (5.5, 11.5),
+    (10.0, 11.5),
+];
+
+fn paint_cursor(ui: &egui::Ui, tip: egui::Pos2, pixels_per_point: f32) {
+    let points = ARROW_OUTLINE
+        .iter()
+        .map(|(dx, dy)| tip + egui::vec2(dx * pixels_per_point, dy * pixels_per_point))
+        .collect();
+    // В epaint 0.37 конструктора `PathShape::new` нет: та же структура задаётся литералом
+    // (замкнутый заполненный контур; веер триангуляции растёт из кончика — первой точки).
+    ui.painter().add(egui::Shape::Path(egui::epaint::PathShape {
+        points,
+        closed: true,
+        fill: egui::Color32::WHITE,
+        stroke: egui::Stroke::new(1.0, egui::Color32::BLACK).into(),
+    }));
 }
 
 /// Кнопка «Запись», а пока идёт запись — индикатор и кнопка «Остановить запись».
@@ -467,6 +514,7 @@ fn device_picker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen_cursor;
 
     #[test]
     fn screen_rect_maps_the_area_to_whole_device_pixels() {
@@ -549,14 +597,15 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
             ..Default::default()
         };
+        let mut cursor_view = CursorView::default();
         // Первым кадром верхняя панель узнаёт свою высоту и обрезает нижние ряды; смотрим второй.
         ctx.run_ui(input.clone(), |ui| {
-            show(ui, state, picker, screen, &ScreenTarget::default());
+            show(ui, state, picker, screen, &ScreenTarget::default(), &CursorState::default(), &mut cursor_view);
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
         let mut output =
-            ctx.run_ui(input, |ui| actions = show(ui, state, picker, screen, &ScreenTarget::default()));
+            ctx.run_ui(input, |ui| actions = show(ui, state, picker, screen, &ScreenTarget::default(), &CursorState::default(), &mut cursor_view));
         let shapes: Vec<egui::epaint::ClippedShape> = output.shapes.drain(..).collect();
         output.drop_without_applying_deltas();
         let texts = shapes
@@ -706,6 +755,42 @@ mod tests {
         let center = image.center();
         assert!((center.x - 500.0).abs() < 15.0, "по центру области: {image:?}");
         assert!(image.left() >= 0.0 && image.right() <= 1000.0, "не заезжает на правую панель: {image:?}");
+    }
+
+    #[test]
+    fn cursor_is_painted_over_the_frame_rect() {
+        // Курсор в центре кадра 400×300 в области 800×600: рисуется внутри прямоугольника кадра.
+        let ctx = egui::Context::default();
+        let mut anna = row("a", "Анна");
+        anna.screen_on = true;
+        let participants = [row("me", "Я"), anna];
+        let base = state(&participants, &Sharing::Idle, Some("a"));
+        let screen = loaded_screen(&ctx);
+        let mut cursor_view = CursorView::default();
+        let samples = CursorState::default();
+        samples.update("a", screen_cursor::Sample { seq: 1, visible: true, x: 0.5, y: 0.5 });
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input.clone(), |ui| {
+            show(ui, base, &mut SourcePicker::Closed, &screen, &ScreenTarget::default(), &samples, &mut cursor_view);
+        })
+        .drop_without_applying_deltas();
+        let output = ctx.run_ui(input, |ui| {
+            show(ui, base, &mut SourcePicker::Closed, &screen, &ScreenTarget::default(), &samples, &mut cursor_view);
+        });
+        let arrow = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Path(path) if path.closed && path.fill == egui::Color32::WHITE => {
+                Some(egui::Rect::from_points(&path.points))
+            }
+            _ => None,
+        });
+        let arrow = arrow.expect("стрелка курсора нарисована");
+        let frame = image_rect(&output.shapes).expect("кадр нарисован");
+        assert!(arrow.intersects(frame), "курсор внутри кадра: {arrow:?} против {frame:?}");
+        let center = frame.center();
+        assert!((arrow.center().x - center.x).abs() < 20.0, "кончик у центра кадра: {arrow:?}");
     }
 
     #[test]

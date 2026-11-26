@@ -23,6 +23,7 @@ use crate::{
     recording_indicator::{self, Recorders, Signal},
     recorder::Recorder,
     screen_capture::{self, CaptureTarget, NOT_CONNECTED, ScreenShare},
+    screen_cursor::{self, CursorState},
     screen_view::{LatestFrame, ScreenTarget, Viewer, Watch},
 };
 
@@ -39,6 +40,8 @@ const CHOICE_GRACE: Duration = Duration::from_secs(3);
 /// Столько зритель живого показа ждёт кадры, прежде чем журнал предупредит: подписка
 /// держится, поэтому пауза — это сеть или сервер, приём восстанавливается сам.
 const WATCH_STALL: Duration = Duration::from_secs(10);
+/// Ритм перерисовки окна, пока курсор показа едет: ~60 кадров в секунду.
+const CURSOR_REPAINT: Duration = Duration::from_millis(16);
 /// Подписочные сообщения SDK шлёт из отдельных задач, поэтому два встречных запроса подряд
 /// доходят до сервера в произвольном порядке и побеждает последний (шаг 5: так терялся выбор;
 /// 2026-11-24: так сторож сам рвал подписку true/false в одном тике). Развороты разводим по
@@ -71,6 +74,8 @@ pub struct SessionSink {
     pub frame: Arc<LatestFrame>,
     /// Цель уменьшения кадров показа; окно пишет её, задача приёма читает.
     pub screen: Arc<ScreenTarget>,
+    /// Последние образцы курсора по отправителям; окно читает при отрисовке.
+    pub cursor: Arc<CursorState>,
 }
 
 /// Команда сессии. Окно отправляет её после `UiEvent::Connected`.
@@ -182,7 +187,7 @@ pub fn spawn_by_link(
     rt: &tokio::runtime::Handle,
 ) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
-        let SessionSink { events, repaint, frame, screen } = sink;
+        let SessionSink { events, repaint, frame, screen, cursor } = sink;
         let tx = events.clone();
         let failed = |text: String, retryable: bool| {
             let _ = tx.send(UiEvent::Failed { text, retryable });
@@ -209,7 +214,7 @@ pub fn spawn_by_link(
         };
 
         let params = JoinParams { url: fetched.url, token: fetched.token, key: key.to_vec() };
-        let sink = SessionSink { events, repaint, frame, screen };
+        let sink = SessionSink { events, repaint, frame, screen, cursor };
         if let Err(error) = run(params, microphone_on, noise_suppression_on, sink, commands).await {
             let (text, retryable) = join_failure(&format!("{error:#}"));
             failed(text, retryable);
@@ -225,7 +230,7 @@ async fn run(
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
 ) -> anyhow::Result<()> {
-    let SessionSink { events: tx, repaint, frame, screen } = sink;
+    let SessionSink { events: tx, repaint, frame, screen, cursor } = sink;
     let key_provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), params.key);
     let mut options = RoomOptions::default();
     // Режим одного peer connection (дефолт SDK 0.12) портит переговоры: SDK подмешивает
@@ -353,6 +358,7 @@ async fn run(
             drop(viewer.take());
             frame.clear();
             screen.set(None);
+            cursor.clear();
             let _ = tx.send(UiEvent::Watching(watch.identity().map(str::to_string)));
         };
     }
@@ -361,6 +367,9 @@ async fn run(
     macro_rules! detach_viewing {
         () => {
             drop(viewer.take());
+            if let Some(identity) = watch.identity() {
+                cursor.forget(identity);
+            }
         };
     }
     // Смена выбора: кадр прежнего экрана не должен остаться на месте нового.
@@ -436,6 +445,8 @@ async fn run(
                         // Показывающий вышел: приём сбрасывается, выбор и последний кадр остаются.
                         if watch.identity() == Some(identity.as_str()) {
                             detach_viewing!();
+                            // Показывающий вышел: образцы его курсора больше не нужны.
+                            cursor.forget(&identity);
                         }
                         remote_rows.retain(|row| row.identity != identity);
                         speaking.remove(&identity);
@@ -602,10 +613,17 @@ async fn run(
                         }
                     }
                     RoomEvent::DataReceived { payload, topic, participant: Some(participant), .. } => {
-                        if let Some((signal, name)) =
+                        let identity = participant.identity().to_string();
+                        // Курсор показа: Lossy-пакет, устаревшие отбрасываются по seq.
+                        if topic.as_deref() == Some(screen_cursor::TOPIC) {
+                            if let Some(sample) = screen_cursor::parse(&payload) {
+                                if cursor.update(&identity, sample) && watch.identity() == Some(identity.as_str()) {
+                                    repaint.request_repaint_after(CURSOR_REPAINT);
+                                }
+                            }
+                        } else if let Some((signal, name)) =
                             recording_indicator::parse(topic.as_deref(), &payload, &participant.name())
                         {
-                            let identity = participant.identity().to_string();
                             match signal {
                                 Signal::Started => recorders.started(&identity, &name),
                                 Signal::Stopped => recorders.stopped(&identity),

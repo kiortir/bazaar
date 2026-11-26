@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::api::{ApiError, CreatedRoom};
 use crate::room_screen::{self, ExitAction, RoomAction, RoomState, ScreenTexture, SourcePicker};
+use crate::screen_cursor::{CursorState, CursorView};
 use crate::screen_view::{LatestFrame, ScreenTarget};
 use crate::session::{
     self, Device, ParticipantRow, RecordingState, SessionCommand, SessionSink, Sharing, UiEvent,
@@ -52,6 +53,8 @@ struct RoomView {
     picker: SourcePicker,
     /// Кадр показываемого экрана в текстуре.
     screen: ScreenTexture,
+    /// Нарисованный курсор: сглаживание и скрытие.
+    cursor_view: CursorView,
     notice: Option<String>,
 }
 
@@ -72,6 +75,7 @@ impl RoomView {
             watching: None,
             picker: SourcePicker::Closed,
             screen: ScreenTexture::default(),
+            cursor_view: CursorView::default(),
             notice: None,
         }
     }
@@ -85,6 +89,8 @@ pub struct App {
     frames: Arc<LatestFrame>,
     /// Цель уменьшения кадров показа; её окно пишет, задача приёма читает.
     screen_target: Arc<ScreenTarget>,
+    /// Последние образцы курсора показа; сессия пишет, окно читает.
+    cursor: Arc<CursorState>,
     tx: mpsc::UnboundedSender<UiEvent>,
     rx: mpsc::UnboundedReceiver<UiEvent>,
     create_tx: mpsc::UnboundedSender<CreateResult>,
@@ -134,6 +140,7 @@ impl App {
             ctx,
             frames: Arc::default(),
             screen_target: Arc::default(),
+            cursor: Arc::default(),
             tx,
             rx,
             create_tx,
@@ -322,8 +329,9 @@ impl App {
         self.frames = frames.clone();
         let screen_target = Arc::new(ScreenTarget::default());
         self.screen_target = screen_target.clone();
-        let sink =
-            SessionSink { events: self.tx.clone(), repaint: self.ctx.clone(), frame: frames, screen: screen_target };
+        let cursor = Arc::new(CursorState::default());
+        self.cursor = cursor.clone();
+        let sink = SessionSink { events: self.tx.clone(), repaint: self.ctx.clone(), frame: frames, screen: screen_target, cursor };
         // Микрофон входит в сохранённом состоянии: выключенный не публикуется вовсе,
         // вместо публикации с немедленным снятием.
         session::spawn_by_link(
@@ -585,6 +593,8 @@ impl eframe::App for App {
                     &mut view.picker,
                     &view.screen,
                     &self.screen_target,
+                    &self.cursor,
+                    &mut view.cursor_view,
                 );
             }
         }
@@ -724,6 +734,7 @@ mod tests {
             ctx: egui::Context::default(),
             frames: Arc::default(),
             screen_target: Arc::default(),
+            cursor: Arc::default(),
             tx,
             rx,
             create_tx,
