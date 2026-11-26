@@ -790,6 +790,9 @@ async fn run(
                 // Канал не закрывается: передатчик живёт до конца сессии.
                 let Some(error) = error else { continue };
                 log::warn!("улучшенное шумоподавление: {error}");
+                // DFN упал: локальный тумблер сбрасывается, как в обработчике команды, —
+                // иначе включение микрофона в этой же встрече поднимет тракт со старым true.
+                enhanced_noise_suppression = false;
                 let _ = tx.send(UiEvent::Notice(format!("Улучшенное шумоподавление недоступно: {error}")));
                 let _ = tx.send(UiEvent::EnhancedNoiseSuppression(false));
             }
