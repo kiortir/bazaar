@@ -1,0 +1,180 @@
+//! Тема приложения: палитра 7.1, гарнитура Golos Text, «уменьшить движение».
+
+use egui::epaint::text::VariationCoords;
+use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, FontTweak, TextStyle, Visuals};
+
+/// Вариативный Golos Text (OFL): начертания задаются осью `wght`.
+const GOLOS_TEXT: &[u8] = include_bytes!("../assets/fonts/GolosText[wght].ttf");
+
+pub const WINDOW: Color32 = Color32::from_rgb(0x11, 0x12, 0x14);
+pub const SIDEBAR: Color32 = Color32::from_rgb(0x17, 0x18, 0x1B);
+pub const SURFACE: Color32 = Color32::from_rgb(0x24, 0x26, 0x2B);
+pub const RAISED: Color32 = Color32::from_rgb(0x2B, 0x2E, 0x34);
+/// Фон полей ввода — «темнее» из 7.1.
+pub const FIELD: Color32 = Color32::from_rgb(0x0F, 0x10, 0x12);
+/// Линии: белый с прозрачностью 7 % и 13 % (7.1) — рамки и разделители.
+/// `from_white_alpha` в ecolor 0.37 не const — премультипликованный белый равен ему байт в байт.
+pub const LINE: Color32 = Color32::from_rgba_premultiplied(0x13, 0x13, 0x13, 0x13);
+pub const LINE_STRONG: Color32 = Color32::from_rgba_premultiplied(0x21, 0x21, 0x21, 0x21);
+pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF0, 0xEB);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xAF, 0xB3, 0xB9);
+pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(0x86, 0x8A, 0x92);
+pub const TEXT_TERTIARY_RAISED: Color32 = Color32::from_rgb(0xA0, 0xA4, 0xAC);
+/// Слоновая кость: основные кнопки и рамка фокуса; текст на ней — тёмный.
+pub const IVORY: Color32 = Color32::from_rgb(0xF2, 0xF0, 0xEB);
+pub const IVORY_TEXT: Color32 = Color32::from_rgb(0x15, 0x16, 0x1A);
+pub const GREEN: Color32 = Color32::from_rgb(0x3D, 0xD6, 0x8C);
+pub const BLUE: Color32 = Color32::from_rgb(0x5B, 0xAA, 0xF2);
+pub const RED: Color32 = Color32::from_rgb(0xFF, 0x5D, 0x57);
+
+/// Пастельные диски аватаров: цвет выбирается по identity участника (7.1).
+pub const AVATAR_COLORS: [Color32; 8] = [
+    Color32::from_rgb(0xD9, 0xA5, 0xA0),
+    Color32::from_rgb(0xD8, 0xC0, 0x8A),
+    Color32::from_rgb(0x9F, 0xC9, 0xB4),
+    Color32::from_rgb(0xA7, 0xBF, 0xE0),
+    Color32::from_rgb(0xB9, 0xA6, 0xD6),
+    Color32::from_rgb(0xC9, 0xA3, 0x9B),
+    Color32::from_rgb(0xA9, 0xC9, 0xD2),
+    Color32::from_rgb(0xB9, 0xBF, 0xC7),
+];
+
+/// Семейство с начертанием 600: заголовки экранов и диалогов, имена, сервер в шапке (7.2).
+/// `RichText::strong()` в egui 0.37 меняет только цвет, поэтому вес — отдельным семейством.
+pub fn heavy_family() -> FontFamily {
+    FontFamily::Name("golos-heavy".into())
+}
+
+/// Грузит Golos Text и настраивает цвета и типографику 7.2.
+pub fn install(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
+    // Палитра только тёмная: закрепляем тёмную тему, иначе egui 0.37 следует за системой.
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        // Заголовок экрана 30–32 px 600; основной текст и кнопки 14 px; мелкие 13 px.
+        style.text_styles = [
+            (TextStyle::Heading, FontId::new(30.0, heavy_family())),
+            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Small, FontId::new(13.0, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(14.0, FontFamily::Monospace)),
+        ]
+        .into();
+        apply_palette(&mut style.visuals);
+        // Сетка 4 px: радиусы 6 у полей, 10 у кнопок (7.3).
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.visuals.window_corner_radius = (14.0).into();
+        style.visuals.menu_corner_radius = (14.0).into();
+    });
+}
+
+fn font_definitions() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    for (name, weight) in [("golos-400", 400.0), ("golos-500", 500.0), ("golos-600", 600.0)] {
+        let data = FontData::from_static(GOLOS_TEXT).tweak(FontTweak {
+            coords: VariationCoords::new([(b"wght", weight)]),
+            ..Default::default()
+        });
+        fonts.font_data.insert(name.to_string(), data.into());
+    }
+    // Основной — 400, системные — запасные (Segoe UI добавляет eframe).
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "golos-500".into());
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "golos-400".into());
+    fonts
+        .families
+        .entry(heavy_family())
+        .or_default()
+        .extend(["golos-600".to_string(), "golos-400".to_string()]);
+    fonts
+}
+
+fn apply_palette(visuals: &mut Visuals) {
+    visuals.dark_mode = true;
+    visuals.panel_fill = WINDOW;
+    visuals.window_fill = RAISED;
+    visuals.extreme_bg_color = FIELD;
+    visuals.faint_bg_color = SURFACE;
+    visuals.selection.bg_fill = BLUE.gamma_multiply(0.35);
+    visuals.window_stroke = egui::Stroke::new(1.0, LINE_STRONG);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, LINE);
+    visuals.widgets.inactive.bg_fill = SURFACE;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, LINE);
+    visuals.widgets.hovered.bg_fill = RAISED;
+    visuals.widgets.active.bg_fill = RAISED;
+    visuals.override_text_color = Some(TEXT);
+    visuals.warn_fg_color = RED;
+    // Рамка фокуса — 2 px слоновой кости (7.6).
+    visuals.selection.stroke = egui::Stroke::new(2.0, IVORY);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, LINE_STRONG);
+}
+
+/// Системная настройка «уменьшить движение»: TRUE, когда анимации окон отключены.
+/// Параметра в egui нет — читается напрямую (зонтик, «Что сверено»).
+pub fn reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        let mut animation: windows_sys::core::BOOL = 0;
+        let ok = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+                windows_sys::Win32::UI::WindowsAndMessaging::SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut animation as *mut _) as *mut core::ffi::c_void,
+                0,
+            )
+        };
+        ok != 0 && animation == 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_tokens_match_the_specification() {
+        assert_eq!(WINDOW, Color32::from_rgb(0x11, 0x12, 0x14));
+        assert_eq!(SIDEBAR, Color32::from_rgb(0x17, 0x18, 0x1B));
+        assert_eq!(SURFACE, Color32::from_rgb(0x24, 0x26, 0x2B));
+        assert_eq!(RAISED, Color32::from_rgb(0x2B, 0x2E, 0x34));
+        assert_eq!(IVORY, Color32::from_rgb(0xF2, 0xF0, 0xEB));
+        assert_eq!(IVORY_TEXT, Color32::from_rgb(0x15, 0x16, 0x1A));
+        assert_eq!(GREEN, Color32::from_rgb(0x3D, 0xD6, 0x8C));
+        assert_eq!(BLUE, Color32::from_rgb(0x5B, 0xAA, 0xF2));
+        assert_eq!(RED, Color32::from_rgb(0xFF, 0x5D, 0x57));
+        assert_eq!(AVATAR_COLORS.len(), 8);
+    }
+
+    #[test]
+    fn golos_text_is_embedded_with_three_weights() {
+        let fonts = font_definitions();
+        for name in ["golos-400", "golos-500", "golos-600"] {
+            assert!(fonts.font_data.contains_key(name), "{name} не загружен");
+        }
+        let proportional = &fonts.families[&FontFamily::Proportional];
+        assert_eq!(proportional.first().map(String::as_str), Some("golos-400"), "основной — 400");
+        let heavy = &fonts.families[&heavy_family()];
+        assert_eq!(heavy.first().map(String::as_str), Some("golos-600"), "тяжёлое семейство — 600");
+    }
+
+    #[test]
+    fn install_sets_the_specified_type_scale() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let style = ctx.style_of(egui::Theme::Dark);
+        let heading = &style.text_styles[&TextStyle::Heading];
+        assert_eq!((heading.size, &heading.family), (30.0, &heavy_family()));
+        assert_eq!(style.text_styles[&TextStyle::Body].size, 14.0);
+        assert_eq!(style.text_styles[&TextStyle::Small].size, 13.0);
+    }
+
+    #[test]
+    fn reduced_motion_is_a_bool_on_every_platform() {
+        // Значение зависит от машины: проверяем только, что вызов завершается.
+        let _ = reduced_motion();
+    }
+}
