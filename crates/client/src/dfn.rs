@@ -6,6 +6,7 @@
 //! кадры за интерфейс `EnhancedStage`, машина состояний `DfnFilter` ведёт прогрев,
 //! задержку выхода и переходы без щелчков (спека A9, раздел 4).
 
+use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -207,6 +208,250 @@ impl EnhancedStage for ThreadStage {
     }
 }
 
+/// Чем создавать нить: рабочая `ThreadStage::spawn` или подмена в тестах.
+pub(crate) type StageFactory = fn() -> Box<dyn EnhancedStage>;
+
+/// Фаза машины состояний улучшенного шумоподавления (спека A9, раздел 4). Нить держится
+/// отдельно — так фазы меняются без заимствования стадии.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    /// Улучшенное шумоподавление неактивно: воздух — как без него.
+    Off,
+    /// Нить создаёт модель; кадры нити не отдаются.
+    Creating,
+    /// Кадры отдаются, выходы нити (первые 100 — прогрев) выбрасываются ею; в значении —
+    /// сколько уже подано.
+    Warmup(usize),
+    /// Три кадра не уходят сразу: копятся выходы RNNoise для смесей перехода.
+    Holding(usize),
+    /// Три кадра смеси выходов RNNoise и DFN, вес DFN растёт.
+    ToDfn(usize),
+    /// Воздух — выход DFN.
+    On,
+    /// Три кадра смеси, вес DFN падает; затем накопленные выходы RNNoise подряд.
+    ToRn(usize),
+}
+
+/// Вес выхода DFN в смеси кадра перехода: линейно по трём кадрам — 1/4, 1/2, 3/4 при
+/// включении и 3/4, 1/2, 1/4 при выключении (спека A9, раздел 4).
+fn dfn_weight(step: usize, rising: bool) -> f32 {
+    let step = step as f32;
+    if rising {
+        (step + 1.0) / (LAG_FRAMES as f32 + 1.0)
+    } else {
+        (LAG_FRAMES as f32 - step) / (LAG_FRAMES as f32 + 1.0)
+    }
+}
+
+/// Смешивает кадры по отсчётам: `dfn_share` — вес выхода DFN.
+fn mix(rn: &[i16], dfn: &[i16; FRAME], dfn_share: f32) -> Vec<i16> {
+    rn.iter()
+        .zip(dfn)
+        .map(|(&rn_sample, &dfn_sample)| {
+            pcm_i16(f32::from(rn_sample) * (1.0 - dfn_share) + f32::from(dfn_sample) * dfn_share)
+        })
+        .collect()
+}
+
+/// Машина состояний улучшенного шумоподавления. RNNoise в тракте работает всегда: его
+/// выход (`rn_out`) уходит в эфир, пока DFN не готов, и входит в смеси переходов; его
+/// вероятность речи (`prob`) — детектор гейта A5, в режимах DFN она берётся того кадра,
+/// которому соответствует выход DFN, то есть на `LAG_FRAMES` раньше.
+pub(crate) struct DfnFilter {
+    phase: Phase,
+    /// Нить с моделью; `None` — улучшенное шумоподавление выключено или упало.
+    stage: Option<Box<dyn EnhancedStage>>,
+    /// Выходы RNNoise с вероятностями речи поданных кадров, до `LAG_FRAMES` пар: выход
+    /// DFN для кадра N смешивается с RNNoise кадра N, гейт берёт вероятность кадра N.
+    history: VecDeque<(Vec<i16>, f32)>,
+    /// Просьба владельца: галочка «Улучшенное шумоподавление».
+    requested: bool,
+    factory: StageFactory,
+    /// Ошибка нити, забирается `take_failure`.
+    failure: Option<String>,
+}
+
+impl DfnFilter {
+    pub(crate) fn new(factory: StageFactory) -> Self {
+        Self {
+            phase: Phase::Off,
+            stage: None,
+            history: VecDeque::new(),
+            requested: false,
+            factory,
+            failure: None,
+        }
+    }
+
+    /// Галочка «Улучшенное шумоподавление». Нить создаётся при включении и завершается
+    /// при выключении; команды во время перехода вступают в силу после него.
+    pub(crate) fn set_requested(&mut self, on: bool) {
+        self.requested = on;
+    }
+
+    /// Нить живёт (улучшенное шумоподавление активно).
+    pub(crate) fn is_active(&self) -> bool {
+        self.stage.is_some()
+    }
+
+    /// Смена микрофона: нить продолжается, её состояние сходится за секунду; история
+    /// кадров прежнего устройства сбрасывается (спека A9, раздел 4). Вызов появится
+    /// вместе с проводкой машины в тракт — пока метод никто не вызывает.
+    #[allow(dead_code)]
+    pub(crate) fn on_device_switch(&mut self) {
+        self.history.clear();
+    }
+
+    /// Ошибка нити, если та случилась при обработке последнего кадра.
+    pub(crate) fn take_failure(&mut self) -> Option<String> {
+        self.failure.take()
+    }
+
+    /// Путь ошибки: нить остановлена, тумблер считается выключенным, тракт остаётся
+    /// на RNNoise — эфир не менялся, текущий кадр уходит как обычно (спека A9, раздел 4).
+    fn fail(&mut self, message: String, rn_out: &[i16], prob: f32) -> Vec<(Vec<i16>, f32)> {
+        if let Some(stage) = self.stage.take() {
+            stage.shutdown();
+        }
+        self.history.clear();
+        self.phase = Phase::Off;
+        self.requested = false;
+        self.failure = Some(message);
+        vec![(rn_out.to_vec(), prob)]
+    }
+
+    /// Обрабатывает входной кадр; возвращает кадры для эфира в порядке ухода с
+    /// вероятностью речи каждого. `suppression_on` — состояние «Шумоподавления»:
+    /// эффективный фильтр — DFN только при обоих включённых тумблерах.
+    pub(crate) fn process(
+        &mut self,
+        frame: &[i16; FRAME],
+        rn_out: &[i16],
+        prob: f32,
+        suppression_on: bool,
+    ) -> Vec<(Vec<i16>, f32)> {
+        let effective = suppression_on && self.requested;
+        // Включение: нить создаётся с приходом тумблера, модель — в ней.
+        if effective && self.stage.is_none() {
+            self.stage = Some((self.factory)());
+            self.phase = Phase::Creating;
+        }
+        // Выключение при создании модели и прогреве — сразу: в эфире ничего не менялось.
+        if !effective && matches!(self.phase, Phase::Creating | Phase::Warmup(_)) {
+            if let Some(stage) = self.stage.take() {
+                stage.shutdown();
+            }
+            self.phase = Phase::Off;
+        }
+        match self.phase {
+            Phase::Off | Phase::Creating => {
+                if let Phase::Creating = self.phase {
+                    let poll = self.stage.as_mut().expect("стадия при создании есть").poll();
+                    match poll {
+                        StagePoll::Ready => {
+                            // Модель готова: кадр уходит в прогрев в этом же вызове —
+                            // иначе подача и отставание сдвинутся на вызов, и выход DFN
+                            // не совпадёт с накопленным при «Накоплении» кадром RNNoise.
+                            let stage = self.stage.as_mut().expect("стадия при создании есть");
+                            stage.feed(frame);
+                            self.phase =
+                                if WARMUP_FRAMES > 1 { Phase::Warmup(1) } else { Phase::Holding(0) };
+                            return vec![(rn_out.to_vec(), prob)];
+                        }
+                        StagePoll::Building => {}
+                        StagePoll::Failed(message) => return self.fail(message, rn_out, prob),
+                    }
+                }
+                vec![(rn_out.to_vec(), prob)]
+            }
+            Phase::Warmup(submitted) => {
+                self.stage.as_mut().expect("стадия при прогреве есть").feed(frame);
+                if submitted + 1 >= WARMUP_FRAMES {
+                    self.phase = Phase::Holding(0);
+                } else {
+                    self.phase = Phase::Warmup(submitted + 1);
+                }
+                vec![(rn_out.to_vec(), prob)]
+            }
+            Phase::Holding(held) => {
+                // Три кадра не уходят сразу: копятся для смесей (спека A9, раздел 4).
+                self.stage.as_mut().expect("стадия при накоплении есть").feed(frame);
+                self.history.push_back((rn_out.to_vec(), prob));
+                if held + 1 >= LAG_FRAMES {
+                    self.phase = Phase::ToDfn(0);
+                } else {
+                    self.phase = Phase::Holding(held + 1);
+                }
+                Vec::new()
+            }
+            Phase::ToDfn(mixed) => {
+                let stage = self.stage.as_mut().expect("стадия при переходе на DFN есть");
+                stage.feed(frame);
+                match stage.take() {
+                    StageReply::Frame(enhanced) => {
+                        let (rn_old, prob_old) =
+                            self.history.pop_front().expect("история при переходе не пуста");
+                        self.history.push_back((rn_out.to_vec(), prob));
+                        if mixed + 1 >= LAG_FRAMES {
+                            self.phase = Phase::On;
+                        } else {
+                            self.phase = Phase::ToDfn(mixed + 1);
+                        }
+                        vec![(mix(&rn_old, &enhanced, dfn_weight(mixed, true)), prob_old)]
+                    }
+                    StageReply::Failed(message) => self.fail(message, rn_out, prob),
+                }
+            }
+            Phase::On => {
+                let stage = self.stage.as_mut().expect("стадия в DFN есть");
+                stage.feed(frame);
+                match stage.take() {
+                    StageReply::Frame(enhanced) => {
+                        // RNNoise-кадр выбрасывается: в эфир уходит чистый выход DFN.
+                        let (_rn_old, prob_old) =
+                            self.history.pop_front().expect("история в DFN не пуста");
+                        self.history.push_back((rn_out.to_vec(), prob));
+                        if !effective {
+                            // Выключение вступает в силу после DFN: три кадра смеси назад
+                            // на RNNoise — нити нужен её выход, чтобы смешать кадры обратно.
+                            self.phase = Phase::ToRn(0);
+                        }
+                        vec![(enhanced.to_vec(), prob_old)]
+                    }
+                    StageReply::Failed(message) => self.fail(message, rn_out, prob),
+                }
+            }
+            Phase::ToRn(mixed) => {
+                let stage = self.stage.as_mut().expect("стадия при переходе на RNNoise есть");
+                stage.feed(frame);
+                match stage.take() {
+                    StageReply::Frame(enhanced) => {
+                        let (rn_old, prob_old) =
+                            self.history.pop_front().expect("история при переходе не пуста");
+                        self.history.push_back((rn_out.to_vec(), prob));
+                        let mut aired =
+                            vec![(mix(&rn_old, &enhanced, dfn_weight(mixed, false)), prob_old)];
+                        if mixed + 1 >= LAG_FRAMES {
+                            // Нить больше не нужна: после трёх смешанных накопленные
+                            // выходы RNNoise уходят подряд (спека A9, раздел 4).
+                            // `shutdown` владеет нитью — забираем её из машины.
+                            let stage =
+                                self.stage.take().expect("стадия при переходе на RNNoise есть");
+                            stage.shutdown();
+                            self.phase = Phase::Off;
+                            aired.extend(self.history.drain(..));
+                        } else {
+                            self.phase = Phase::ToRn(mixed + 1);
+                        }
+                        aired
+                    }
+                    StageReply::Failed(message) => self.fail(message, rn_out, prob),
+                }
+            }
+        }
+    }
+}
+
 /// Подмена для тестов: выполняет контракт стадии без нити и модели — очередь, первые
 /// 100 выходов выброшены, выход отстаёт на 3 подачи. Выход — тот же поданный кадр,
 /// поэтому тесты машин состояний идут на предсказуемом материале (спека A9, раздел 9).
@@ -310,5 +555,173 @@ mod tests {
             }
         }
         stage.shutdown();
+    }
+
+    /// Кадр с маркером-номером: первый отсчёт равен k, остальные — фону 500.
+    fn marker_frame(k: i32) -> [i16; FRAME] {
+        let mut frame = [500i16; FRAME];
+        frame[0] = k as i16;
+        frame
+    }
+
+    /// Прогоняет кадры 0..n: выход RNNoise всегда [700; 480], вероятность речи — k/1000.
+    fn run(machine: &mut DfnFilter, n: usize, suppression: bool) -> Vec<(Vec<i16>, f32)> {
+        let mut aired = Vec::new();
+        let rn: Vec<i16> = vec![700; FRAME];
+        for k in 0..n {
+            aired.extend(machine.process(&marker_frame(k as i32), &rn, k as f32 / 1000.0, suppression));
+        }
+        aired
+    }
+
+    #[test]
+    fn air_is_ordered_and_each_frame_once() {
+        let mut machine = DfnFilter::new(FakeStage::new);
+        machine.set_requested(true);
+        let aired = run(&mut machine, 150, true);
+        // 150 входов → 147 кадров эфира: 100 прогревных, 3 смеси, 44 чистых DFN,
+        // выходы входов 147–149 ещё в полёте (отставание 3 кадра).
+        assert_eq!(aired.len(), 147);
+        for (k, (frame, prob)) in aired[..100].iter().enumerate() {
+            assert_eq!(frame[0], 700, "прогрев: воздух — выход RNNoise");
+            assert!((prob - k as f32 / 1000.0).abs() < 1e-6);
+        }
+        // Смеси: вес DFN растёт 1/4, 1/2, 3/4 против накопленных входов 100–102.
+        for (step, share) in [0.25f32, 0.5, 0.75].iter().enumerate() {
+            let (frame, prob) = &aired[100 + step];
+            let expected = pcm_i16(700.0 * (1.0 - share) + (100 + step) as f32 * share);
+            assert_eq!(frame[0], expected, "смесь {step}: вес DFN {share}");
+            assert!((prob - (100 + step) as f32 / 1000.0).abs() < 1e-6, "вероятность входа {}", 100 + step);
+        }
+        // DFN: выход FakeStage — отложенный вход, маркеры идут по порядку, каждый один раз.
+        for (slot, (frame, prob)) in aired[103..].iter().enumerate() {
+            let input_index = 103 + slot;
+            assert_eq!(frame[0], input_index as i16, "слот {slot}");
+            assert!((prob - input_index as f32 / 1000.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn gate_probability_lags_three_frames_in_dfn() {
+        // Гейт получает вероятность того кадра, которому соответствует выход DFN.
+        let mut machine = DfnFilter::new(FakeStage::new);
+        machine.set_requested(true);
+        let aired = run(&mut machine, 140, true);
+        for (slot, (_, prob)) in aired[103..].iter().enumerate() {
+            let input_index = 103 + slot;
+            assert!(
+                (prob - input_index as f32 / 1000.0).abs() < 1e-6,
+                "слот {slot}: prob {} против входа {}", prob * 1000.0, input_index
+            );
+        }
+    }
+
+    #[test]
+    fn turning_off_during_creating_and_warmup_keeps_the_stream() {
+        let mut machine = DfnFilter::new(FakeStage::new);
+        machine.set_requested(true);
+        let mut aired = run(&mut machine, 50, true); // создание модели → часть прогрева
+        assert!(machine.is_active());
+        machine.set_requested(false); // выключение при прогреве — сразу
+        // Второй отрезок — вручную: `run` считает k с нуля, а поток должен продолжиться
+        // (кадры 50–99 со своими вероятностями), чтобы проверить «по кадру на вход».
+        let rn: Vec<i16> = vec![700; FRAME];
+        for k in 50..100 {
+            aired.extend(machine.process(&marker_frame(k), &rn, k as f32 / 1000.0, true));
+        }
+        assert!(!machine.is_active(), "нить остановлена");
+        // Эфир не менялся: по кадру на вход, выход RNNoise со своей вероятностью.
+        assert_eq!(aired.len(), 100);
+        for (k, (frame, prob)) in aired.iter().enumerate() {
+            assert_eq!(frame[0], 700);
+            assert!((prob - k as f32 / 1000.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn turning_off_from_dfn_mixes_back_and_flushes_rnnoise() {
+        let mut machine = DfnFilter::new(FakeStage::new);
+        machine.set_requested(true);
+        let mut aired = run(&mut machine, 120, true); // DFN установился (117 кадров эфира)
+        assert_eq!(aired.len(), 117);
+        machine.set_requested(false);
+        let rn: Vec<i16> = vec![700; FRAME];
+        // Команда вступает в силу после DFN: кадр 120 ещё уходит чистым DFN (выход входа 117).
+        aired.extend(machine.process(&marker_frame(120), &rn, 0.120, true));
+        aired.extend(machine.process(&marker_frame(121), &rn, 0.121, true));
+        aired.extend(machine.process(&marker_frame(122), &rn, 0.122, true));
+        let flushed = machine.process(&marker_frame(123), &rn, 0.123, true);
+        // Обратные смеси: вес DFN падает 3/4, 1/2, 1/4 против накопленных входов 118–120.
+        let expected_mix = |input: f32, share: f32| pcm_i16(700.0 * (1.0 - share) + input * share);
+        assert_eq!(aired[117].0[0], 117, "последний чистый DFN — выход входа 117");
+        assert_eq!(aired[118].0[0], expected_mix(118.0, 0.75));
+        assert_eq!(aired[119].0[0], expected_mix(119.0, 0.5));
+        // Последний вызов перехода: смесь 1/4 и три накопленных выхода RNNoise подряд.
+        assert_eq!(flushed.len(), 4, "смесь и накопленные RNNoise — в одном кадре обработки");
+        assert_eq!(flushed[0].0[0], expected_mix(120.0, 0.25));
+        for (step, (frame, prob)) in flushed[1..].iter().enumerate() {
+            assert_eq!(frame[0], 700, "накопленный RNNoise {step}");
+            assert!((prob - (121 + step) as f32 / 1000.0).abs() < 1e-6);
+        }
+        assert!(!machine.is_active(), "нить завершена");
+        // Дальше — обычный путь: по кадру на вход.
+        let after = run(&mut machine, 3, true);
+        assert_eq!(after.len(), 3);
+        assert!(after.iter().all(|(frame, _)| frame[0] == 700));
+    }
+
+    #[test]
+    fn dfn_is_effective_only_with_noise_suppression_on() {
+        // Эффективный фильтр — DFN только при обоих включённых тумблерах (спека A9, раздел 4).
+        let mut machine = DfnFilter::new(FakeStage::new);
+        machine.set_requested(true);
+        let aired = run(&mut machine, 5, false);
+        assert!(!machine.is_active(), "без «Шумоподавления» нить не создаётся");
+        assert_eq!(aired.len(), 5, "эфир — как без улучшенного шумоподавления");
+        let _ = run(&mut machine, 1, true);
+        assert!(machine.is_active(), "«Шумоподавление» включили — нить создаётся");
+        let _ = run(&mut machine, 130, true); // до состояния DFN
+        let aired = run(&mut machine, 6, false); // «Шумоподавление» выключили при живом DFN
+        assert!(!machine.is_active(), "обратный переход завершён, нить остановлена");
+        assert_eq!(aired.len(), 9, "три смеси и накопленные RNNoise, затем обычный путь");
+    }
+
+    /// Подмена-поломка: нить отвечает ошибкой на первый же забор выхода.
+    struct BrokenStage;
+
+    impl EnhancedStage for BrokenStage {
+        fn poll(&mut self) -> StagePoll {
+            StagePoll::Ready
+        }
+
+        fn feed(&mut self, _frame: &[i16; FRAME]) {}
+
+        fn take(&mut self) -> StageReply {
+            StageReply::Failed("модель сломалась".to_string())
+        }
+
+        fn shutdown(self: Box<Self>) {}
+    }
+
+    #[test]
+    fn thread_failure_returns_to_rnnoise() {
+        let mut machine = DfnFilter::new(|| Box::new(BrokenStage));
+        machine.set_requested(true);
+        let rn: Vec<i16> = vec![700; FRAME];
+        let mut aired = Vec::new();
+        for k in 0..110 {
+            aired.extend(machine.process(&marker_frame(k), &rn, k as f32 / 1000.0, true));
+            if machine.take_failure().is_some() {
+                break;
+            }
+        }
+        assert!(machine.take_failure().is_none(), "ошибка забирается один раз");
+        assert!(!machine.is_active(), "нить остановлена");
+        assert_eq!(aired.last().map(|(frame, _)| frame[0]), Some(700), "кадр ошибки ушёл как RNNoise");
+        // Тумблер считается выключенным: нить не создаётся заново.
+        let aired = run(&mut machine, 5, true);
+        assert!(!machine.is_active());
+        assert_eq!(aired.len(), 5);
+        assert!(aired.iter().all(|(frame, _)| frame[0] == 700));
     }
 }
