@@ -6,10 +6,10 @@ pub struct Config {
     pub livekit_api: String,
     pub livekit_key: String,
     pub livekit_secret: String,
-    pub link_secret: Vec<u8>,
     pub organizer_secret: String,
-    pub link_ttl_secs: u64,
     pub token_ttl_secs: u64,
+    /// Путь к файлу базы SQLite (`KIOTALK_DB`): серверы, комнаты и ключи шифрования.
+    pub db: String,
 }
 
 impl Config {
@@ -29,9 +29,9 @@ impl Config {
             livekit_api: required("KIOTALK_LIVEKIT_API")?,
             livekit_key: required("KIOTALK_LIVEKIT_KEY")?,
             livekit_secret: required("KIOTALK_LIVEKIT_SECRET")?,
-            link_secret: required("KIOTALK_LINK_SECRET")?.into_bytes(),
             organizer_secret: required("KIOTALK_ORGANIZER_SECRET")?,
-            link_ttl_secs: secs("KIOTALK_LINK_TTL_SECS", 86_400)?,
+            db: required("KIOTALK_DB")?,
+            // Срок токена — параметр транспорта и сессию не ограничивает: 6 часов, как раньше.
             token_ttl_secs: secs("KIOTALK_TOKEN_TTL_SECS", 21_600)?,
         })
     }
@@ -52,8 +52,8 @@ mod tests {
         ("KIOTALK_LIVEKIT_API", "http://127.0.0.1:7880"),
         ("KIOTALK_LIVEKIT_KEY", "key"),
         ("KIOTALK_LIVEKIT_SECRET", "secret"),
-        ("KIOTALK_LINK_SECRET", "link"),
         ("KIOTALK_ORGANIZER_SECRET", "organizer"),
+        ("KIOTALK_DB", "/var/lib/kiotalk/link.db"),
     ];
 
     fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -64,25 +64,36 @@ mod tests {
 
     #[test]
     fn missing_variable_is_named() {
-        let pairs: Vec<_> = REQUIRED.iter().copied().filter(|(key, _)| *key != "KIOTALK_LINK_SECRET").collect();
+        let pairs: Vec<_> = REQUIRED.iter().copied().filter(|(key, _)| *key != "KIOTALK_DB").collect();
         let error = Config::from_lookup(lookup(&pairs)).unwrap_err();
-        assert!(error.contains("KIOTALK_LINK_SECRET"), "{error}");
+        assert!(error.contains("KIOTALK_DB"), "{error}");
     }
 
     #[test]
     fn defaults_are_applied() {
         let cfg = Config::from_lookup(lookup(&REQUIRED)).unwrap();
         assert_eq!(cfg.listen, "127.0.0.1:8080");
-        assert_eq!(cfg.link_ttl_secs, 86_400);
+        // Шесть часов: срок токена не ограничивает сессию, сервер сам шлёт обновления.
         assert_eq!(cfg.token_ttl_secs, 21_600);
-        assert_eq!(cfg.link_secret, b"link".to_vec());
+        assert_eq!(cfg.db, "/var/lib/kiotalk/link.db");
+    }
+
+    #[test]
+    fn old_link_variables_are_ignored() {
+        // Срок и подпись ссылки ушли вместе с переменными: оставшиеся в окружении
+        // переменные не читаются и ошибкой не становятся.
+        let mut leftover: Vec<_> = REQUIRED.to_vec();
+        leftover.push(("KIOTALK_LINK_SECRET", "unused"));
+        leftover.push(("KIOTALK_LINK_TTL_SECS", "soon"));
+        let cfg = Config::from_lookup(lookup(&leftover)).unwrap();
+        assert_eq!(cfg.token_ttl_secs, 21_600);
     }
 
     #[test]
     fn bad_number_is_reported() {
         let mut pairs: Vec<_> = REQUIRED.to_vec();
-        pairs.push(("KIOTALK_LINK_TTL_SECS", "soon"));
+        pairs.push(("KIOTALK_TOKEN_TTL_SECS", "soon"));
         let error = Config::from_lookup(lookup(&pairs)).unwrap_err();
-        assert!(error.contains("KIOTALK_LINK_TTL_SECS"), "{error}");
+        assert!(error.contains("KIOTALK_TOKEN_TTL_SECS"), "{error}");
     }
 }
