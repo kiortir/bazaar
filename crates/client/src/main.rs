@@ -1,6 +1,9 @@
 mod api;
 mod app;
 mod capture;
+// Временно, до задачи 10: экран «Добавить сервер» ещё не подключён.
+#[allow(dead_code)]
+mod connect_screen;
 mod cursor_sender;
 // Временно, до задачи 10: лобби ещё не подключено.
 #[allow(dead_code)]

@@ -43,7 +43,7 @@ pub fn field(
     value: &mut String,
 ) -> egui::Response {
     ui.label(RichText::new(label).small().color(theme::TEXT_TERTIARY));
-    ui.add(
+    let response = ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint.unwrap_or_default().to_owned())
             .id_salt(id_salt)
@@ -58,7 +58,14 @@ pub fn field(
             // Поле на всю ширину: из доступного вычитаются внутренние поля рамки (8 + 8),
             // иначе внешняя рамка вылезает за отведённое место.
             .desired_width(ui.available_width() - 16.0),
-    )
+    );
+    // Своя рамка поля перекрывает штатное кольцо фокуса, поэтому рисуем его сами:
+    // 2 px слоновой кости по 7.6, вровень с радиусом поля.
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(response.rect, 6.0, Stroke::new(2.0, theme::IVORY), StrokeKind::Inside);
+    }
+    response
 }
 
 /// Строка состояния 13 px; спиннер — когда ожидание ещё крутится.
