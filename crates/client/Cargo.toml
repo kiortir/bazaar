@@ -15,6 +15,13 @@ env_logger.workspace = true
 futures-util.workspace = true
 livekit = { version = "0.12", features = ["rustls-tls-webpki-roots"] }
 nnnoiseless = "0.5.2"
+# Улучшенное шумоподавление (спека A9): DeepFilterNet 3. На crates.io только версия
+# 2022 года без DFN3 — берём по git-тегу. Lib-таргет крейта называется `df`:
+# в коде `use df::tract::…`. Модель DeepFilterNet3_onnx вшивается в бинарь (~8 МБ)
+# фичей `default-model`, движок `tract` — чистый Rust, нативных библиотек нет.
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", tag = "v0.5.6", default-features = false, features = ["tract", "default-model"] }
+# `DfTract::process` принимает и возвращает `ndarray` — версия та же, что тянет deep_filter.
+ndarray = "0.15"
 log.workspace = true
 eframe = "0.37"
 egui = "0.37"
