@@ -510,6 +510,15 @@ impl App {
                     }
                     SessionCommand::SetNoiseSuppression(self.settings.noise_suppression_on)
                 }
+                RoomAction::ToggleEnhancedNoiseSuppression => {
+                    // Состояние запоминается: следующий вход стартует тракт с тем же тумблером.
+                    self.settings.enhanced_noise_suppression_on = !self.settings.enhanced_noise_suppression_on;
+                    self.save_settings();
+                    if let Screen::InRoom(view) = &mut self.screen {
+                        view.enhanced_noise_suppression = self.settings.enhanced_noise_suppression_on;
+                    }
+                    SessionCommand::SetEnhancedNoiseSuppression(self.settings.enhanced_noise_suppression_on)
+                }
             RoomAction::SelectMicrophone(id) => SessionCommand::SelectMicrophone(id),
             RoomAction::SelectOutput(id) => SessionCommand::SelectOutput(id),
             RoomAction::Leave => SessionCommand::Leave,
@@ -592,6 +601,7 @@ impl eframe::App for App {
                         microphone: view.microphone.as_deref(),
                         output: view.output.as_deref(),
                         noise_suppression: view.noise_suppression,
+                        enhanced_noise_suppression: view.enhanced_noise_suppression,
                         recording: &view.recording,
                         recorders: &view.recorders,
                         sharing: &view.sharing,
