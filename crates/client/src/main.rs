@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod capture;
+mod cursor_sender;
 mod dfn;
 mod mic_tract;
 mod audio_stats;
@@ -8,6 +9,7 @@ mod recording_indicator;
 mod recorder;
 mod room_screen;
 mod screen_capture;
+mod screen_cursor;
 mod screen_view;
 mod session;
 mod start_screen;
