@@ -3,6 +3,9 @@ mod app;
 mod capture;
 mod cursor_sender;
 mod dfn;
+// Временно, до задачи 10: экран «Добавить сервер» ещё не подключён.
+#[allow(dead_code)]
+mod link_check;
 mod mic_tract;
 mod audio_stats;
 mod recording_indicator;
