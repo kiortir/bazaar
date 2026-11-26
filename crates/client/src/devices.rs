@@ -1,0 +1,236 @@
+//! Устройства и уровень микрофона до входа в комнату (лобби).
+//!
+//! Пока участник не вошёл в комнату, окно показывает селекты микрофона и вывода и
+//! индикатор уровня. Платформенное аудио и свой тракт микрофона — те же, что в комнате
+//! (`session.rs`), но без публикации: тракт нужен только ради тапа обработанных кадров
+//! для индикатора. Выбор устройств (`DeviceChoice`) живёт, пока открыто приложение,
+//! и в `config.toml` не пишется (решение 10).
+
+use livekit::prelude::{PlatformAudio, PlayoutDeviceId};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::mic_tract::MicTract;
+use crate::session::Device;
+use crate::widgets::frame_level;
+
+/// Выбор устройств участника. `None` — системное устройство по умолчанию.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceChoice {
+    pub microphone: Option<String>,
+    pub output: Option<String>,
+}
+
+impl DeviceChoice {
+    /// Оставляет в выборе только устройства из списков: выбранного, которого в списках
+    /// больше нет, не бывает — выбор сбрасывается на системное. Пустой выбор не меняется.
+    pub fn retain(&mut self, microphones: &[Device], outputs: &[Device]) {
+        let listed =
+            |devices: &[Device], id: &Option<String>| id.as_deref().is_some_and(|id| devices.iter().any(|device| device.id == id));
+        if !listed(microphones, &self.microphone) {
+            self.microphone = None;
+        }
+        if !listed(outputs, &self.output) {
+            self.output = None;
+        }
+    }
+}
+
+/// Падение уровня индикатора за кадр 10 мс: полный спад 1…0 за секунду.
+const LEVEL_DECAY: f32 = 0.01;
+
+/// Накопитель уровня микрофона: уровень последнего громкого кадра, между кадрами
+/// линейно затухает — индикатор живой, а не мигает.
+#[derive(Default)]
+pub struct LevelMeter {
+    level: f32,
+}
+
+impl LevelMeter {
+    /// Учитывает кадр и возвращает текущий уровень. Громкий кадр поднимает уровень сразу,
+    /// тишина (и пустой срез — когда кадров не было) даёт линейное затухание.
+    pub fn push(&mut self, samples: &[i16]) -> f32 {
+        let fresh = frame_level(samples);
+        self.level = if fresh >= self.level { fresh } else { (self.level - LEVEL_DECAY).max(fresh) };
+        self.level
+    }
+
+    /// Текущий уровень 0…1.
+    pub fn level(&self) -> f32 {
+        self.level
+    }
+}
+
+/// Платформенное аудио и тракт микрофона лобби. Роняется вместе с собой: при уничтожении
+/// тракт останавливается (владение `Option<MicTract>`), платформенное аудио отключается
+/// от аудиоподсистемы.
+pub struct LobbyAudio {
+    /// Выбор устройств: селекты лобби читают его, `select_*` пишет.
+    pub choice: DeviceChoice,
+    /// Платформенное аудио; `None` — не открылось, устройства пусты, вывод не переключается.
+    audio: Option<PlatformAudio>,
+    /// Тракт микрофона; `None` — микрофон выключен (решение 6) или тракт остановился.
+    tract: Option<MicTract>,
+    /// Тап тракта — обработанные кадры для индикатора уровня.
+    tap: Option<std::sync::mpsc::Receiver<Vec<i16>>>,
+    /// Накопитель уровня из кадров тапа.
+    meter: LevelMeter,
+}
+
+impl LobbyAudio {
+    /// Стартует аудио лобби. Вызывается внутри tokio-контекста: и тракт, и задача отказов
+    /// спавнятся `tokio::spawn` из текущего контекста, как в `mic_tract.rs` (в окне —
+    /// под `_guard = rt.handle().enter()`).
+    pub fn start(microphone_on: bool, noise_suppression: bool, enhanced: bool) -> Self {
+        let audio = match PlatformAudio::new() {
+            Ok(audio) => Some(audio),
+            Err(error) => {
+                log::warn!("аудиоустройства недоступны: {error}");
+                None
+            }
+        };
+        let mut lobby = Self {
+            choice: DeviceChoice::default(),
+            audio,
+            tract: None,
+            tap: None,
+            meter: LevelMeter::default(),
+        };
+        if microphone_on {
+            lobby.start_tract(noise_suppression, enhanced);
+        }
+        lobby
+    }
+
+    /// Стартует тракт с выбранным микрофоном и открывает тап. Не открылся — причина
+    /// в журнале, лобби остаётся без тракта до следующего входа в комнату.
+    fn start_tract(&mut self, noise_suppression: bool, enhanced: bool) {
+        // Отказы тракта и улучшенного шумоподавления читает задача на текущем runtime.
+        let (failures, failures_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (enhanced_failures, enhanced_failures_rx) = tokio::sync::mpsc::unbounded_channel();
+        log_failures(failures_rx, enhanced_failures_rx);
+        match MicTract::start(self.choice.microphone.clone(), noise_suppression, enhanced, failures, enhanced_failures) {
+            Ok(tract) => {
+                self.tap = Some(tract.add_tap());
+                self.tract = Some(tract);
+            }
+            Err(error) => log::warn!("микрофон лобби: {error}"),
+        }
+    }
+
+    /// Списки микрофонов и устройств вывода. Без платформенного аудио оба пусты.
+    /// Выбранного, которого нет в списках (устройство отключили), больше нет —
+    /// выбор сбрасывается на системное.
+    pub fn devices(&mut self) -> (Vec<Device>, Vec<Device>) {
+        let lists = match &self.audio {
+            Some(audio) => (
+                audio
+                    .recording_devices()
+                    .map(|device| Device { id: device.id.as_str().to_string(), name: device.name })
+                    .collect(),
+                audio
+                    .playout_devices()
+                    .map(|device| Device { id: device.id.as_str().to_string(), name: device.name })
+                    .collect(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        self.choice.retain(&lists.0, &lists.1);
+        lists
+    }
+
+    /// Выбор микрофона: запоминается, живому тракту — переключение захвата. `None` —
+    /// системное по умолчанию.
+    pub fn select_microphone(&mut self, id: Option<String>) {
+        self.choice.microphone = id.clone();
+        if let Some(tract) = &self.tract {
+            tract.switch_device(id);
+        }
+    }
+
+    /// Выбор устройства вывода: как `SessionCommand::SelectOutput` в `session.rs` —
+    /// платформенному аудио `switch_playout_device`; ошибка — в журнал, выбор не меняется
+    /// (звучит по-прежнему прежнее устройство). `None` — системное по умолчанию:
+    /// вернуть платформенное аудио на него API не умеет, поэтому сбрасывается только выбор
+    /// (подействует при следующем входе в комнату).
+    pub fn select_output(&mut self, id: Option<String>) {
+        let Some(id) = id else {
+            self.choice.output = None;
+            return;
+        };
+        let switched = match &self.audio {
+            None => Err("аудиоустройства недоступны".to_string()),
+            Some(audio) => audio
+                .switch_playout_device(&PlayoutDeviceId::from_unchecked_guid(&id))
+                .map_err(|error| error.to_string()),
+        };
+        match switched {
+            Ok(()) => self.choice.output = Some(id),
+            Err(error) => log::warn!("устройство вывода: {error}"),
+        }
+    }
+
+    /// Текущий уровень микрофона 0…1 из тапа тракта. Тракта нет — ноль.
+    pub fn poll_level(&mut self) -> f32 {
+        let mut frames = 0;
+        if let Some(tap) = &self.tap {
+            // Сливаем тап целиком: за один опрос могли накопиться десятки кадров.
+            while let Ok(samples) = tap.try_recv() {
+                self.meter.push(&samples);
+                frames += 1;
+            }
+        }
+        if frames == 0 {
+            // Кадров не было (тракт молчит или остановился): уровень продолжает спадать,
+            // индикатор не замирает посреди шкалы.
+            self.meter.push(&[]);
+        }
+        self.meter.level()
+    }
+}
+
+/// Пишет отказы тракта в журнал; после отказа тракт считается остановленным, лобби
+/// показывает затухающий уровень. Каналы закрываются, когда тракт брошен, — задача
+/// завершается.
+fn log_failures(mut failures: UnboundedReceiver<String>, mut enhanced_failures: UnboundedReceiver<String>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                error = failures.recv() => match error {
+                    Some(error) => log::warn!("микрофон лобби остановлен: {error}"),
+                    None => return, // тракт брошен: канал отказов закрылся
+                },
+                error = enhanced_failures.recv() => match error {
+                    Some(error) => log::warn!("улучшенное шумоподавление лобби: {error}"),
+                    None => return,
+                },
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choice_keeps_only_devices_that_are_listed() {
+        let mut choice = DeviceChoice::default();
+        let microphones = vec![Device { id: "m1".into(), name: "Микрофон".into() }];
+        choice.retain(&microphones, &[]);
+        assert_eq!(choice.microphone.as_deref(), None, "пустой выбор не меняется");
+        choice.microphone = Some("m1".into());
+        choice.output = Some("gone".into());
+        choice.retain(&microphones, &[]);
+        assert_eq!(choice.microphone.as_deref(), Some("m1"));
+        assert_eq!(choice.output.as_deref(), None, "исчезнувшее устройство сброшено на системное");
+    }
+
+    #[test]
+    fn level_of_no_tract_is_zero() {
+        // LevelMeter — чистая часть: тракта нет, уровень ноль; кадры тишины его не поднимают.
+        let mut meter = LevelMeter::default();
+        assert_eq!(meter.push(&[0i16; 480]), 0.0);
+        let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
+        assert!(meter.push(&loud) > 0.9);
+    }
+}
