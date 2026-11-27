@@ -40,6 +40,9 @@ impl App {
         // Сообщение о прошлой встрече при входе в комнату снимается.
         lobby.exit_notice = None;
         lobby.poll.stop();
+        // Новая встреча — новый номер: её конечные события отличимы от поздних концов прежних.
+        self.session_seq += 1;
+        let session = self.session_seq;
         // Тракт лобби останавливается — микрофон комнаты откроет свой. Платформенное аудио
         // не роняется (одно на приложение, см. `App::shared_audio`): сессия пользуется им
         // по `Arc` — teardown инстанса отключает подсистему целиком, и лобби виснет
@@ -78,7 +81,8 @@ impl App {
             audio,
             sink,
             receiver,
-            self.rt.handle(),
+            session,
+            self.rt().handle(),
         );
     }
 
@@ -187,7 +191,7 @@ impl App {
             ConnectAction::OpenCreate | ConnectAction::CancelCreate => {}
             ConnectAction::Check(link) => {
                 let tx = self.check_tx.clone();
-                self.rt.spawn(async move {
+                self.rt().spawn(async move {
                     let checked = link.clone();
                     let result = tokio::task::spawn_blocking(move || crate::api::fetch_server(&checked))
                         .await
@@ -203,7 +207,7 @@ impl App {
                     create.busy = true;
                 }
                 let tx = self.created_tx.clone();
-                self.rt.spawn(async move {
+                self.rt().spawn(async move {
                     let result = tokio::task::spawn_blocking(move || crate::api::create_server(&base, &secret, &name))
                         .await
                         .unwrap_or(Err(ApiError::BadResponse));

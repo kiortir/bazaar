@@ -31,12 +31,17 @@ use crate::share::cursor;
 use crate::share::view::{PreviewSink, Viewer, Watch};
 
 use super::{
-    ANNOUNCE, ANNOUNCE_FLUSH, AUDIO_UNAVAILABLE, CHOICE_GRACE, CONNECTION_CONNECTED, CONNECTION_LOST, CURSOR_REPAINT,
-    DEVICES_REFRESH, JoinParams, LEVEL_TICK, MICROPHONE_UNAVAILABLE, ParticipantRow, RecordingState,
-    SOURCE_GONE_NOTICE, SessionCommand, SessionSink, Sharing, Target, UiEvent, WATCH_STALL,
+    ANNOUNCE, ANNOUNCE_FLUSH, AUDIO_UNAVAILABLE, CHOICE_GRACE, CLOSE_TIMEOUT, CONNECTION_CONNECTED, CONNECTION_LOST,
+    CURSOR_REPAINT, DEVICES_REFRESH, Device, JoinParams, LEVEL_TICK, MICROPHONE_UNAVAILABLE, ParticipantRow,
+    RECORD_STOP_TIMEOUT, RecordingState, SHARE_STOP_TIMEOUT, SOURCE_GONE_NOTICE, SOURCES_TIMEOUT,
+    SOURCES_TIMEOUT_NOTICE, SessionCommand, SessionSink, Sharing, Target, UiEvent, WATCH_STALL,
 };
 
 /// Подключается к комнате и обслуживает встречу, пока не случится `End`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "запуск встречи собирает разрозненные параметры; сворачивать их в struct — отдельный шаг"
+)]
 #[expect(
     clippy::too_many_lines,
     reason = "select-петля встречи — монолит по замыслу (conventions.md §4), состояние общее между ветвями"
@@ -49,6 +54,7 @@ pub(crate) async fn run(
     audio: Option<std::sync::Arc<PlatformAudio>>,
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
+    session: u64,
 ) -> anyhow::Result<()> {
     let SessionSink {
         events: tx,
@@ -167,8 +173,81 @@ pub(crate) async fn run(
     let mut sound_tick = tokio::time::interval(INTERVAL);
     let mut level_tick = tokio::time::interval(LEVEL_TICK);
     let mut sound_journal = Journal::default();
-    let mut devices_now = device_lists(audio.as_deref());
-    let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
+    // Списки устройств приходят из фоновой задачи: синхронный вызов ADM — это
+    // блокирующий `webrtc::BlockingCall`, который в гонке с teardown комнаты не
+    // обслуживается навсегда (инцидент 2026-11-27, два дампа). Петля встречи не может
+    // стоять в нём: в ней живут участники, команды и выход — иначе зависший запрос
+    // оставляет в комнате «призрака» и делает неработающими команды окна.
+    let (devices_tx, mut devices_rx) = mpsc::unbounded_channel::<(Vec<Device>, Vec<Device>)>();
+    let mut devices_pending = false;
+    let mut devices_now: (Vec<Device>, Vec<Device>) = (Vec::new(), Vec::new());
+    // Переключение устройства вывода уходит в сторону по той же причине: ADM-вызов.
+    // Последний клик побеждает: пока переключение в полёте, свежий выбор ждёт своей
+    // очереди в `output_queued`.
+    let (output_tx, mut output_rx) = mpsc::unbounded_channel::<(String, Result<(), String>)>();
+    let mut output_pending = false;
+    let mut output_queued: Option<String> = None;
+    macro_rules! request_devices {
+        () => {
+            match &audio {
+                None => {
+                    // Подсистемы нет: как в прежнем синхронном пути — один пустой отчёт.
+                    let empty: (Vec<Device>, Vec<Device>) = (Vec::new(), Vec::new());
+                    if empty != devices_now {
+                        devices_now = empty;
+                        let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
+                    }
+                }
+                Some(audio) => {
+                    if !devices_pending {
+                        devices_pending = true;
+                        let audio = std::sync::Arc::clone(audio);
+                        let devices_tx = devices_tx.clone();
+                        tokio::spawn(async move {
+                            let lists = tokio::task::spawn_blocking(move || device_lists(Some(&audio)))
+                                .await
+                                .unwrap_or_else(|error| {
+                                    log::warn!("перечисление устройств прервано: {error}");
+                                    (Vec::new(), Vec::new())
+                                });
+                            let _ = devices_tx.send(lists);
+                        });
+                    }
+                }
+            }
+        };
+    }
+    macro_rules! start_output_switch {
+        ($id:expr) => {
+            match &audio {
+                None => {
+                    let _ = tx.send(UiEvent::Notice(format!(
+                        "Не удалось переключить устройство вывода: {AUDIO_UNAVAILABLE}"
+                    )));
+                }
+                Some(audio) => {
+                    if output_pending {
+                        output_queued = Some($id);
+                    } else {
+                        output_pending = true;
+                        let audio = std::sync::Arc::clone(audio);
+                        let output_tx = output_tx.clone();
+                        tokio::spawn(async move {
+                            let device = $id.clone();
+                            let result = tokio::task::spawn_blocking(move || {
+                                audio.switch_playout_device(&PlayoutDeviceId::from_unchecked_guid(&device))
+                            })
+                            .await
+                            .map_err(|error| error.to_string())
+                            .and_then(|switched| switched.map_err(|error| error.to_string()));
+                            let _ = output_tx.send(($id, result));
+                        });
+                    }
+                }
+            }
+        };
+    }
+    request_devices!();
 
     macro_rules! send_participants {
         () => {
@@ -525,8 +604,8 @@ pub(crate) async fn run(
                             tract.switch_device(Some(id.clone()));
                         }
                         microphone = Some(id);
-                        devices_now = device_lists(audio.as_deref());
-                        let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
+                        // Списки прийдут из фоновой задачи: петля в ADM не встаёт.
+                        request_devices!();
                     }
                     SessionCommand::SetEnhancedNoiseSuppression(on) => {
                         enhanced_noise_suppression = on;
@@ -534,23 +613,7 @@ pub(crate) async fn run(
                             tract.set_enhanced_noise_suppression(on);
                         }
                     }
-                    SessionCommand::SelectOutput(id) => {
-                        let result = match &audio {
-                            None => Err(AUDIO_UNAVAILABLE.to_string()),
-                            Some(audio) => audio
-                                .switch_playout_device(&PlayoutDeviceId::from_unchecked_guid(&id))
-                                .map_err(|error| error.to_string()),
-                        };
-                        match result {
-                            Ok(()) => output = Some(id),
-                            Err(error) => {
-                                log::warn!("устройство вывода: {error}");
-                                let _ = tx.send(UiEvent::Notice(format!("Не удалось переключить устройство вывода: {error}")));
-                            }
-                        }
-                        devices_now = device_lists(audio.as_deref());
-                        let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
-                    }
+                    SessionCommand::SelectOutput(id) => start_output_switch!(id),
                     SessionCommand::StartRecording { parent } => {
                         if recording.is_none() {
                             match Recorder::start(&room, &remote_rows, &parent, &target.server_name, interrupted_tx.clone()) {
@@ -585,11 +648,17 @@ pub(crate) async fn run(
                     }
                     SessionCommand::ListCaptureSources => {
                         // Перечисление окон может занять время: оно идёт в стороне от цикла сессии.
+                        // Захватчик, который не ответил за тайм-аут (WGC-перечисление без
+                        // DispatcherQueue может молчать вечно), отвечает отказом, а не вечным
+                        // «Собираем список…».
                         let tx = tx.clone();
                         tokio::spawn(async move {
-                            let sources = tokio::task::spawn_blocking(capture::list_sources)
+                            let sources = match tokio::time::timeout(SOURCES_TIMEOUT, tokio::task::spawn_blocking(capture::list_sources))
                                 .await
-                                .unwrap_or_else(|error| Err(error.to_string()));
+                            {
+                                Ok(joined) => joined.unwrap_or_else(|error| Err(error.to_string())),
+                                Err(_) => Err(SOURCES_TIMEOUT_NOTICE.to_string()),
+                            };
                             let _ = tx.send(UiEvent::CaptureSources(sources));
                         });
                     }
@@ -632,6 +701,32 @@ pub(crate) async fn run(
                         }
                     }
                 }
+            }
+            // Ответ фоновой задачи со списками устройств: обновляем кэш и окно, только
+            // если состав изменился (не спамим событиями на каждый плановый запрос).
+            lists = devices_rx.recv() => {
+                let Some(lists) = lists else { continue };
+                devices_pending = false;
+                if lists != devices_now {
+                    devices_now = lists;
+                    let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
+                }
+            }
+            // Ответ переключения устройства вывода; следом применяется отложенный выбор.
+            switched = output_rx.recv() => {
+                let Some((id, result)) = switched else { continue };
+                output_pending = false;
+                match result {
+                    Ok(()) => output = Some(id),
+                    Err(error) => {
+                        log::warn!("устройство вывода: {error}");
+                        let _ = tx.send(UiEvent::Notice(format!("Не удалось переключить устройство вывода: {error}")));
+                    }
+                }
+                if let Some(next) = output_queued.take() {
+                    start_output_switch!(next);
+                }
+                request_devices!();
             }
             error = tract_failed_rx.recv() => {
                 let Some(error) = error else {
@@ -719,11 +814,7 @@ pub(crate) async fn run(
                 let _ = tx.send(UiEvent::Notice(interruption_notice(reason, &folder)));
             }
             _ = devices_tick.tick() => {
-                let lists = device_lists(audio.as_deref());
-                if lists != devices_now {
-                    devices_now = lists;
-                    let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
-                }
+                request_devices!();
                 // Экраны выравниваются: потерянная подписка на показ запрашивается вновь.
                 sync_screens!();
                 // Сторож застоя кадров: подписка держится, поэтому пауза — это сеть или
@@ -779,24 +870,44 @@ pub(crate) async fn run(
     if let Some(recorder) = recording.take() {
         announcer.announce(Signal::Stopped);
         let folder = recorder.folder().to_path_buf();
-        if let Err(error) = recorder.stop().await {
-            log::warn!("запись: {error}");
-            if notice.is_empty() {
-                notice = format!("Запись остановлена с ошибкой: {error}");
+        let stopped = tokio::time::timeout(RECORD_STOP_TIMEOUT, recorder.stop()).await;
+        match stopped {
+            Ok(Ok(())) => {
+                // Запись закрылась до выхода: тост уходит раньше `Left`, когда окно ещё в комнате,
+                // но рисуется уже в лобби — отступ тостов выбирается при отрисовке по `in_room()` (решение 23).
+                let _ = tx.send(UiEvent::NoticeFolder {
+                    text: recording_stopped_notice(&folder),
+                    folder,
+                });
             }
-        } else {
-            // Запись закрылась до выхода: тост уходит раньше `Left`, когда окно ещё в комнате,
-            // но рисуется уже в лобби — отступ тостов выбирается при отрисовке по `in_room()` (решение 23).
-            let _ = tx.send(UiEvent::NoticeFolder {
-                text: recording_stopped_notice(&folder),
-                folder,
-            });
+            Ok(Err(error)) => {
+                log::warn!("запись: {error}");
+                if notice.is_empty() {
+                    notice = format!("Запись остановлена с ошибкой: {error}");
+                }
+            }
+            Err(_) => {
+                // Писатель не закрыл файлы за отведённое время: бросаем Recorder — его Drop
+                // снимает чтение дорожек, писатель закрывает файлы, когда канал опустеет.
+                log::warn!(
+                    "запись не закрылась за {} с: файлы закроет Drop писателя",
+                    RECORD_STOP_TIMEOUT.as_secs()
+                );
+            }
         }
     }
     // Показ экрана снимается до выхода из комнаты; захват останавливается вместе с показом.
     if let Some(share) = share.take() {
-        if let Err(error) = share.stop(&room).await {
-            log::debug!("показ экрана не снят при выходе: {error}");
+        match tokio::time::timeout(SHARE_STOP_TIMEOUT, share.stop(&room)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log::debug!("показ экрана не снят при выходе: {error}"),
+            Err(_) => {
+                // Не снялся за отведённое время: бросаем — Drop захвата останавливает поток.
+                log::warn!(
+                    "показ экрана не снялся за {} с: захват бросается",
+                    SHARE_STOP_TIMEOUT.as_secs()
+                );
+            }
         }
     }
     // Идущий запуск показа останавливается; осиротевший после публикации трек снимается
@@ -808,8 +919,16 @@ pub(crate) async fn run(
     frame.clear();
     screen.set(None);
     announcer.finish(ANNOUNCE_FLUSH).await;
-    let _ = room.close().await;
-    let _ = tx.send(UiEvent::Left { notice });
+    if tokio::time::timeout(CLOSE_TIMEOUT, room.close()).await.is_err() {
+        // Зависший teardown иначе держит соединение открытым вечно: сервер продолжал бы
+        // числить участника в комнате «призраком» (инцидент 2026-11-27). Бросаем: при
+        // выходе из приложения сигнал оборвётся, и сервер увидит обрыв связи.
+        log::warn!(
+            "комната не закрылась за {} с: соединение бросается",
+            CLOSE_TIMEOUT.as_secs()
+        );
+    }
+    let _ = tx.send(UiEvent::Left { notice, session });
     Ok(())
 }
 

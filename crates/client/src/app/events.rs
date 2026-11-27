@@ -135,8 +135,8 @@ impl App {
                     view.screen_error = Some((name, reason));
                 }
             }
-            UiEvent::JoinFailed(error) => self.join_failed(error),
-            UiEvent::Left { notice } => self.meeting_left(notice),
+            UiEvent::JoinFailed { error, session } => self.join_failed(session, error),
+            UiEvent::Left { notice, session } => self.meeting_left(session, notice),
             // Сообщения сессии — тосты: прежний жёлтый блок с «Скрыть» ушёл.
             UiEvent::Notice(text) => self.toasts.push(text),
             UiEvent::NoticeFolder { text, folder } => self.toasts.push_folder(text, folder),
@@ -187,8 +187,12 @@ impl App {
     /// никуда; прочий отказ остаётся в лобби под кнопкой, остановленный на входе тракт
     /// строится заново (платформенное аудио общее, пересборка `LobbyAudio` подсистему
     /// не трогает), а опрос начинается по расписанию с начала — он продолжается, пока
-    /// открыто лобби (8.5).
-    fn join_failed(&mut self, error: JoinError) {
+    /// открыто лобби (8.5). Отказ прежней попытки входа отбрасывается: пока он шёл,
+    /// пользователь мог открыть новый лобби и войти снова.
+    fn join_failed(&mut self, session: u64, error: JoinError) {
+        if session != self.session_seq {
+            return;
+        }
         if matches!(error, JoinError::InvalidLink) {
             let link = match &self.screen {
                 Screen::Server(state) => state.link.clone(),
@@ -219,7 +223,12 @@ impl App {
     /// в комнате открывает лобби того же сервера, причина — тостом (вход заново придёт с
     /// шагом 5). Если пользователь уже вышел («Выйти», «Выйти с сервера»), причина конца
     /// встречи — сообщением в лобби под кнопкой (раздел 8: «Запись не закрылась при выходе»).
-    fn meeting_left(&mut self, notice: String) {
+    /// Конец прежней встречи отбрасывается: пока сессия дообиралась, окно могло открыть
+    /// следующую — поздний `Left` иначе обнуил бы её канал команд и выкинул из комнаты.
+    fn meeting_left(&mut self, session: u64, notice: String) {
+        if session != self.session_seq {
+            return;
+        }
         self.question = None;
         let exit_confirmed = self.exit_by.take().is_some();
         self.commands = None;
@@ -339,7 +348,7 @@ impl App {
             _ => return,
         };
         let tx = self.participants_tx.clone();
-        self.rt.spawn(async move {
+        self.rt().spawn(async move {
             let fetch_room = room_id.clone();
             let result = tokio::task::spawn_blocking(move || crate::api::fetch_participants(&link, &fetch_room))
                 .await

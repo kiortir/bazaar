@@ -30,6 +30,21 @@ use crate::share::view::{LatestFrame, ScreenTarget};
 
 /// Так часто обновляется список устройств: так подхватываются наушники, подключённые во встрече.
 const DEVICES_REFRESH: Duration = Duration::from_secs(2);
+/// Столько ждём закрытия комнаты при выходе. Зависший teardown иначе остаётся вечно живым
+/// на сервере: участник с новой случайной идентичностью числится в комнате «призраком»
+/// (инцидент 2026-11-27). Не закрылась — бросаем: сигнал всё равно оборвётся при выходе
+/// из приложения, а окно получает `Left` вовремя.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Столько ждём остановки записи при выходе, прежде чем бросить писателя (его Drop
+/// останавливает поток записи сам).
+const RECORD_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Столько ждём снятия показа при выходе, прежде чем бросить захват.
+const SHARE_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Столько ждём перечисления мониторов и окон: захват (WGC) отвечает за доли секунды,
+/// молчание дольше — отказ, а не вечное «Собираем список…».
+const SOURCES_TIMEOUT: Duration = Duration::from_secs(10);
+/// Перечисление источников не уложилось в тайм-аут: сообщение в «Что показать».
+const SOURCES_TIMEOUT_NOTICE: &str = "Список мониторов и окон не собран: захват не отвечает";
 /// Пока идёт запись, сообщение о ней повторяется так часто: его получают вошедшие позже
 /// и переподключившиеся участники.
 const ANNOUNCE: Duration = Duration::from_secs(5);
@@ -260,16 +275,25 @@ pub enum UiEvent {
     /// в окне выключается (спека A9, раздел 4).
     EnhancedNoiseSuppression(bool),
     /// Встреча закончилась: участник вышел сам (`notice` пуста) или соединение оборвалось.
+    /// `session` — номер встречи, чей это конец: пока сессия дообирается, окно могло уже
+    /// открыть следующую, и поздний конец прежней не должен выкидывать из новой.
     Left {
         notice: String,
+        session: u64,
     },
     /// Войти не удалось: отказ называет причину и решает, показывать ли «Повторить».
-    JoinFailed(JoinError),
+    /// `session` — номер попытки входа: поздний отказ прежней попытки не портит лобби.
+    JoinFailed {
+        error: JoinError,
+        session: u64,
+    },
 }
 
 /// Берёт токен у сервиса по секрету ссылки и проводит встречу. Всё в одной tokio-задаче.
 /// `audio` — общее платформенное аудио приложения (`App::shared_audio`): сессия пользуется
 /// им по `Arc` и не роняет — teardown инстанса отключает аудиоподсистему целиком.
+/// `session` — номер встречи: конечные события (`Left`, `JoinFailed`) несут его, чтобы
+/// окно отбрасывало запоздалые концы прежней встречи.
 #[expect(
     clippy::too_many_arguments,
     reason = "стартовая задача сессии собирает разрозненные параметры запуска; сворачивать их в struct — отдельный шаг"
@@ -282,6 +306,7 @@ pub fn spawn(
     audio: Option<Arc<PlatformAudio>>,
     sink: SessionSink,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
+    session: u64,
     rt: &tokio::runtime::Handle,
 ) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
@@ -296,7 +321,7 @@ pub fn spawn(
         } = sink;
         let tx = events.clone();
         let failed = |error: JoinError| {
-            let _ = tx.send(UiEvent::JoinFailed(error));
+            let _ = tx.send(UiEvent::JoinFailed { error, session });
         };
 
         let (link, room_id) = (target.link.clone(), target.room_id.clone());
@@ -335,6 +360,7 @@ pub fn spawn(
             audio,
             sink,
             commands,
+            session,
         )
         .await
         {

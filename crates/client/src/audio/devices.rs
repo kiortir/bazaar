@@ -79,16 +79,25 @@ impl LevelMeter {
 /// Период повторного запроса устройств в лобби (hot-plug: включили гарнитуру —
 /// селект обновится не позже этого срока).
 const DEVICES_REFRESH: Duration = Duration::from_secs(5);
+/// Столько ждём ответа фонового запроса устройств. ADM-запрос в гонке с teardown комнаты
+/// может висеть вечно (инцидент 2026-11-27); не ответивший запрос бросается, чтобы
+/// селекты не замирали навсегда.
+const DEAD_REQUEST_AFTER: Duration = Duration::from_secs(10);
+/// Столько зависших запросов подряд переживаем, дальше — подсистема не отвечает:
+/// повторов больше нет до пересборки аудио лобби. Ограничение держит очередь
+/// неотвеченных `BlockingCall` в ADM конечной.
+const MAX_DEAD_REQUESTS: u32 = 3;
 
 /// Тракт микрофона лобби и ссылка на общее платформенное аудио. Роняется вместе с собой:
 /// при уничтожении останавливается тракт (владение `Option<MicTract>`); платформенное
 /// аудио за `Arc` переживает лобби — им пользуется сессия комнаты.
 ///
-/// Запросы списков устройств не ходят из UI-потока: синхронный вызов ADM — это
-/// блокирующий `webrtc::BlockingCall`, который в гонке с teardown комнаты висит
-/// навсегда (инцидент 2026-11-27, два дампа: UI-поток в `AdmProxy::RecordingDeviceName`
-/// → `Event::Wait`, живые воркеры при этом в холостом цикле). Списки запрашиваются
-/// фоновым потоком и читаются из кэша.
+/// Запросы списков устройств и переключение вывода не ходят из UI-потока: синхронный
+/// вызов ADM — это блокирующий `webrtc::BlockingCall`, который в гонке с teardown
+/// комнаты висит навсегда (инцидент 2026-11-27, два дампа: UI-поток в
+/// `AdmProxy::RecordingDeviceName` → `Event::Wait`, живые воркеры при этом в холостом
+/// цикле). Списки запрашиваются фоновым потоком и читаются из кэша, вывод переключается
+/// фоновым потоком, ответ читается в `poll_devices`.
 pub struct LobbyAudio {
     /// Выбор устройств: селекты лобби читают его, `select_*` пишет.
     pub choice: DeviceChoice,
@@ -98,8 +107,18 @@ pub struct LobbyAudio {
     devices: (Vec<Device>, Vec<Device>),
     /// Приёмник выполняющегося запроса; `None` — запроса в полёте нет.
     devices_rx: Option<std::sync::mpsc::Receiver<(Vec<Device>, Vec<Device>)>>,
+    /// Момент ухода запроса в полёте: по нему запрос признаётся зависшим.
+    devices_requested_at: Option<Instant>,
+    /// Сколько зависших запросов подряд: превышение `MAX_DEAD_REQUESTS` останавливает запросы.
+    devices_dead: u32,
     /// Момент следующего планового запроса устройств.
     devices_refresh_at: Instant,
+    /// Приёмник выполняющегося переключения вывода; `None` — переключения в полёте нет.
+    output_rx: Option<std::sync::mpsc::Receiver<(String, Result<(), String>)>>,
+    /// Выбор вывода, отложенный до конца переключения в полёте: последний клик побеждает.
+    output_queued: Option<String>,
+    /// Причина последнего неудавшегося переключения вывода — лобби показывает её строкой.
+    output_error: Option<String>,
     /// Тракт микрофона; `None` — микрофон выключен (решение 6) или тракт остановился.
     tract: Option<MicTract>,
     /// Тракт жив: задача отказов сбрасывает флаг, когда захват или источник отказали.
@@ -121,7 +140,12 @@ impl LobbyAudio {
             audio,
             devices: (Vec::new(), Vec::new()),
             devices_rx: None,
+            devices_requested_at: None,
+            devices_dead: 0,
             devices_refresh_at: Instant::now(),
+            output_rx: None,
+            output_queued: None,
+            output_error: None,
             tract: None,
             alive: Arc::new(AtomicBool::new(true)),
             tap: None,
@@ -169,9 +193,13 @@ impl LobbyAudio {
 
     /// Заказывает фоновый запрос списков устройств, если запроса в полёте нет и подошёл
     /// срок. Запрос — отдельным потоком: синхронный вызов ADM из UI-потока виснет в гонке
-    /// с teardown (см. док вопроса структуры). Подвисший запрос больше запросов не
-    /// порождает — списки замрут, а UI останется живым.
+    /// с teardown (см. док вопроса структуры). Запрос, не ответивший за `DEAD_REQUEST_AFTER`,
+    /// бросается в `poll_devices`; после `MAX_DEAD_REQUESTS` зависших подряд запросы
+    /// прекращаются — подсистема считается неотвечающей.
     pub fn request_devices(&mut self) {
+        if self.devices_dead >= MAX_DEAD_REQUESTS {
+            return; // подсистема не отвечает: повторять бессмысленно
+        }
         if self.devices_rx.is_some() {
             return; // предыдущий запрос ещё в полёте
         }
@@ -182,6 +210,7 @@ impl LobbyAudio {
             return; // до планового срока рано
         }
         self.devices_refresh_at = Instant::now() + DEVICES_REFRESH;
+        self.devices_requested_at = Some(Instant::now());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let lists = (
@@ -205,9 +234,27 @@ impl LobbyAudio {
         self.devices_rx = Some(rx);
     }
 
-    /// Забирает ответ фонового запроса, если он пришёл: обновляет кэш и ужимает выбор
-    /// до существующих устройств. Дёргается каждый кадр лобби — неблокирующе.
+    /// Забирает ответы фоновых задач, если они пришли: обновляет кэш устройств и ужимает
+    /// выбор до существующих, применяет состоявшееся переключение вывода. Зависший запрос
+    /// устройств бросается по сроку — с повтором, пока не исчерпаны `MAX_DEAD_REQUESTS`.
+    /// Дёргается каждый кадр лобби — неблокирующе.
     pub fn poll_devices(&mut self) {
+        // Зависший запрос: приёмник бросается, счётчик растёт, следующий `request_devices`
+        // заведёт новый поток (пока счётчик не исчерпан).
+        if self.devices_rx.is_some()
+            && self
+                .devices_requested_at
+                .is_some_and(|at| at.elapsed() > DEAD_REQUEST_AFTER)
+        {
+            self.devices_rx = None;
+            self.devices_dead += 1;
+            log::warn!(
+                "запрос устройств не ответил за {} с ({} из {} подряд)",
+                DEAD_REQUEST_AFTER.as_secs(),
+                self.devices_dead,
+                MAX_DEAD_REQUESTS
+            );
+        }
         let arrived = match &self.devices_rx {
             Some(rx) => match rx.try_recv() {
                 Ok(lists) => Some(lists),
@@ -218,14 +265,52 @@ impl LobbyAudio {
         };
         if let Some(lists) = arrived {
             self.devices_rx = None;
+            self.devices_requested_at = None;
+            self.devices_dead = 0;
             self.devices = lists;
             self.choice.retain(&self.devices.0, &self.devices.1);
+        }
+        self.poll_output();
+    }
+
+    /// Ответ переключения вывода: успех запоминает выбор, отказ — причина для лобби.
+    /// Отложенный свежий выбор применяется следом (последний клик побеждает).
+    fn poll_output(&mut self) {
+        let arrived = match &self.output_rx {
+            Some(rx) => rx.try_recv().ok(),
+            None => None,
+        };
+        if let Some((id, result)) = arrived {
+            self.output_rx = None;
+            match result {
+                Ok(()) => {
+                    self.output_error = None;
+                    self.choice.output = Some(id);
+                }
+                Err(error) => {
+                    log::warn!("устройство вывода: {error}");
+                    self.output_error = Some(error);
+                }
+            }
+            if let Some(next) = self.output_queued.take() {
+                self.select_output(Some(next));
+            }
         }
     }
 
     /// Кэш списков устройств (последний ответ фонового запроса); без подсистемы пустые.
     pub fn devices(&self) -> &(Vec<Device>, Vec<Device>) {
         &self.devices
+    }
+
+    /// Запрос списков устройств в полёте: поповер селекта показывает «список обновляется».
+    pub fn devices_pending(&self) -> bool {
+        self.devices_rx.is_some()
+    }
+
+    /// Причина последнего неудавшегося переключения вывода, пока её не сменило новое.
+    pub fn output_error(&self) -> Option<&str> {
+        self.output_error.as_deref()
     }
 
     /// Выбор микрофона: запоминается, живому тракту — переключение захвата. `None` —
@@ -237,26 +322,40 @@ impl LobbyAudio {
         }
     }
 
-    /// Выбор устройства вывода: как `SessionCommand::SelectOutput` в `session.rs` —
-    /// платформенному аудио `switch_playout_device`; ошибка — в журнал, выбор не меняется
-    /// (звучит по-прежнему прежнее устройство). `None` — системное по умолчанию:
-    /// вернуть платформенное аудио на него API не умеет, поэтому сбрасывается только выбор
-    /// (подействует при следующем входе в комнату).
+    /// Выбор устройства вывода: переключение платформенного аудио уходит фоновым потоком.
+    /// Синхронный `switch_playout_device` из UI-потока — тот же блокирующий
+    /// `webrtc::BlockingCall`, что и запросы списков: в гонке с teardown комнаты зависает
+    /// навсегда (инцидент 2026-11-27, вис №3). Выбор применяется, когда переключение
+    /// удалось: до тех пор звучит прежнее устройство, и селект показывает то, что звучит;
+    /// отказ — в журнал и в `output_error` для строки лобби. Пока переключение в полёте,
+    /// свежий выбор откладывается — последний клик побеждает. `None` — системное
+    /// по умолчанию: вернуть платформенное аудио на него API не умеет, поэтому сбрасывается
+    /// только выбор (подействует при следующем входе в комнату).
     pub fn select_output(&mut self, id: Option<String>) {
         let Some(id) = id else {
             self.choice.output = None;
+            self.output_error = None;
             return;
         };
-        let switched = match &self.audio {
-            None => Err("аудиоустройства недоступны".to_string()),
-            Some(audio) => audio
-                .switch_playout_device(&PlayoutDeviceId::from_unchecked_guid(&id))
-                .map_err(|error| error.to_string()),
+        let Some(audio) = self.audio.clone() else {
+            let error = "аудиоустройства недоступны".to_string();
+            log::warn!("устройство вывода: {error}");
+            self.output_error = Some(error);
+            return;
         };
-        match switched {
-            Ok(()) => self.choice.output = Some(id),
-            Err(error) => log::warn!("устройство вывода: {error}"),
+        if self.output_rx.is_some() {
+            // Переключение уже идёт: свежий выбор применится следом в `poll_output`.
+            self.output_queued = Some(id);
+            return;
         }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let switched = audio
+                .switch_playout_device(&PlayoutDeviceId::from_unchecked_guid(&id))
+                .map_err(|error| error.to_string());
+            let _ = tx.send((id, switched));
+        });
+        self.output_rx = Some(rx);
     }
 
     /// Текущий уровень микрофона 0…1 из тапа тракта. Тракта нет — ноль.
@@ -333,6 +432,23 @@ mod tests {
             None,
             "исчезнувшее устройство сброшено на системное"
         );
+    }
+
+    #[test]
+    fn output_selection_without_audio_reports_the_error_and_reset_clears_it() {
+        // Подсистемы нет: выбор не меняется, причина остаётся для строки лобби;
+        // сброс на системное чистит и её.
+        let mut audio = LobbyAudio::start(false, false, None);
+        audio.select_output(Some("out1".into()));
+        assert_eq!(audio.choice.output.as_deref(), None, "переключиться было нечем");
+        assert_eq!(
+            audio.output_error(),
+            Some("аудиоустройства недоступны"),
+            "причина показана лобби"
+        );
+        audio.select_output(None);
+        assert_eq!(audio.choice.output.as_deref(), None);
+        assert_eq!(audio.output_error(), None, "сброс чистит причину");
     }
 
     #[test]

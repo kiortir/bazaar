@@ -67,7 +67,7 @@ fn app() -> App {
     let (participants_tx, participants_rx) = mpsc::unbounded_channel();
     let (created_tx, created_rx) = mpsc::unbounded_channel();
     App {
-        rt: tokio::runtime::Builder::new_current_thread().build().unwrap(),
+        rt: Some(tokio::runtime::Builder::new_current_thread().build().unwrap()),
         ctx: egui::Context::default(),
         media: RoomMedia::default(),
         question: None,
@@ -94,6 +94,7 @@ fn app() -> App {
         window: None,
         exit_by: None,
         closing: false,
+        session_seq: 0,
     }
 }
 
@@ -115,7 +116,7 @@ fn app_at_launch() -> App {
 fn app_in_lobby() -> App {
     let mut app = app();
     let audio = {
-        let _guard = app.rt.enter();
+        let _guard = app.rt().enter();
         LobbyAudio::start(false, false, None)
     };
     app.screen = Screen::Server(ServerState {
@@ -450,7 +451,10 @@ fn lobby_poll_answer_updates_the_participants_or_leaves_the_server() {
 fn join_failure_routes_by_kind() {
     let mut app = app_in_lobby();
     app.join_room(); // starting session: commands is Some
-    let _ = app.tx.send(UiEvent::JoinFailed(JoinError::Unavailable));
+    let _ = app.tx.send(UiEvent::JoinFailed {
+        error: JoinError::Unavailable,
+        session: 1,
+    });
     app.pump_events();
     let Screen::Server(state) = &app.screen else {
         panic!("остаёмся на сервере")
@@ -463,7 +467,10 @@ fn join_failure_routes_by_kind() {
 
     let mut app = app_in_lobby();
     app.join_room();
-    let _ = app.tx.send(UiEvent::JoinFailed(JoinError::InvalidLink));
+    let _ = app.tx.send(UiEvent::JoinFailed {
+        error: JoinError::InvalidLink,
+        session: 1,
+    });
     app.pump_events();
     let Screen::Servers(servers) = &app.screen else {
         panic!("403 ведёт на «Ваши серверы»")
@@ -492,7 +499,10 @@ fn failed_join_rebuilds_the_lobby_audio_and_poll() {
         panic!("ожидается лобби")
     };
     assert!(lobby.poll.stopped(), "на входе опрос остановлен");
-    let _ = app.tx.send(UiEvent::JoinFailed(JoinError::Unavailable));
+    let _ = app.tx.send(UiEvent::JoinFailed {
+        error: JoinError::Unavailable,
+        session: 1,
+    });
     app.pump_events();
     let Screen::Server(state) = &mut app.screen else {
         panic!("остаёмся на сервере")
@@ -547,7 +557,10 @@ fn leaving_while_reconnecting_returns_to_the_lobby_at_once() {
         "сессия жива: команда Leave ушла, комната закроется сама"
     );
     // Поздний конец встречи лобби не тревожит.
-    let _ = app.tx.send(UiEvent::Left { notice: String::new() });
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: 1,
+    });
     app.pump_events();
     assert!(matches!(
         app.screen,
@@ -557,6 +570,51 @@ fn leaving_while_reconnecting_returns_to_the_lobby_at_once() {
         })
     ));
     assert!(app.commands.is_none(), "встреча закончилась");
+}
+
+#[test]
+fn late_left_of_a_previous_session_is_dropped() {
+    // Пользователь вышел и тут же вошёл снова: пока прежняя сессия дообиралась, окно
+    // открыло новую. Поздний `Left` прежней не обнуляет канал команд новой и не
+    // выкидывает из комнаты (иначе повторный вход сразу «выпадал» бы в лобби).
+    let mut app = app_in_room();
+    app.session_seq = 2;
+    let _ = app.tx.send(UiEvent::Left {
+        notice: "Связь с комнатой потеряна".to_string(),
+        session: 1,
+    });
+    app.pump_events();
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Room(_),
+                ..
+            })
+        ),
+        "поздний конец прежней встречи не выкидывает из новой"
+    );
+    assert!(app.commands.is_some(), "канал команд новой встречи жив");
+}
+
+#[test]
+fn late_join_failure_of_a_previous_attempt_is_dropped() {
+    // Отказ прежней попытки входа не ставит ошибку в лобби новой попытки.
+    let mut app = app_in_lobby();
+    app.session_seq = 3;
+    let _ = app.tx.send(UiEvent::JoinFailed {
+        error: JoinError::Unavailable,
+        session: 2,
+    });
+    app.pump_events();
+    let Screen::Server(state) = &app.screen else {
+        panic!("лобби открыто");
+    };
+    let ServerView::Lobby(lobby) = &state.view else {
+        panic!("лобби, не экран входа");
+    };
+    assert!(lobby.join_error.is_none(), "поздний отказ прежней попытки не показан");
+    assert!(!lobby.joining, "новая попытка не числится идущей");
 }
 
 #[test]
@@ -646,7 +704,10 @@ fn closing_the_window_with_a_recording_asks_and_then_waits_for_the_room() {
         app.close_requested(),
         "повторное закрытие тоже отменяется, пока комната не отпустит"
     );
-    let _ = app.tx.send(UiEvent::Left { notice: String::new() });
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: 1,
+    });
     app.pump_events();
     assert!(app.closing, "комната отпустила — окно закрывается");
     // Без записи окно закрывается сразу, без вопроса.
@@ -813,6 +874,7 @@ fn recording_failure_on_exit_lands_in_the_lobby_under_the_button() {
     app.handle_room_action(RoomAction::Leave);
     let _ = app.tx.send(UiEvent::Left {
         notice: "Запись остановлена с ошибкой: тик".to_string(),
+        session: 1,
     });
     app.pump_events();
     let Screen::Server(state) = &app.screen else {
@@ -849,6 +911,7 @@ fn lost_connection_opens_the_lobby_with_a_toast() {
     let mut app = app_in_room();
     let _ = app.tx.send(UiEvent::Left {
         notice: "Связь с комнатой потеряна".to_string(),
+        session: 1,
     });
     app.pump_events();
     assert!(matches!(
@@ -871,7 +934,10 @@ fn question_does_not_outlive_the_room() {
     app.handle_room_action(RoomAction::Leave);
     assert!(app.question.is_some());
     // Обрыв связи снял вопрос вместе с комнатой.
-    let _ = app.tx.send(UiEvent::Left { notice: String::new() });
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: 1,
+    });
     app.pump_events();
     assert_eq!(app.question, None);
     assert!(app.commands.is_none());
