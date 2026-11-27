@@ -5,6 +5,27 @@
 
 ## Непристроенное (Unreleased)
 
+### Структура (conventions.md, §9–10)
+- Группировка клиента по доменам: `session/` (recorder, indicator, stats),
+  `share/` (capture, view, cursor, sender), `audio/` (capture, tract, devices,
+  enhance), `ui/` (theme, toasts, widgets, screens: servers, connect + check,
+  lobby, room + dialogs). Корни групп — оглавления без реэкспортов.
+- Расщепление гигантов по швам: `app` → events/actions/window/tests,
+  `session` → run/microphone/participants/screens/devices/recording/tests,
+  `ui/screens/room` → texture/pickers/tests, `audio/enhance` → engine/stage,
+  `core::recording` → wav/manifest/folder/tests, `link-service::http` →
+  dto/gate/tests. Тесты гигантов — в соседних `tests.rs` (§5).
+
+### Качество (conventions.md, §19)
+- Канонический проход `cargo fmt` (max_width 120) и линт-долг 539 → 0:
+  `cargo clippy --fix` (бэктики, `#[must_use]`, as_ptr) плюс ручной выжиг
+  по категориям — SAFETY-комментарии в COM/WASAPI-коде показа и захвата,
+  `# Errors`/`# Panics` в документации core и сервиса, касты отсчётов и
+  координат под точечными `#[expect(…, reason)]`, `unwrap` перечисления
+  источников заменён деградацией с записью в журнал.
+- Pre-commit ужесточён: `cargo c` + `cargo cl -- -D warnings` +
+  `cargo fmt --check` — гейт неснимаемый (§20).
+
 ### Инфраструктура
 - Жёсткий clippy воркспейса (`pedantic` + restriction) и политика `#[expect]`-исключений
   с обязательным `reason` (conventions.md, §19).
