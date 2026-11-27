@@ -116,13 +116,26 @@ pub(crate) fn text_fits_container(texts: &[TextBox]) -> Vec<Violation> {
         .collect()
 }
 
-/// Текст за пределами вьюпорта.
+/// Слой скролла: clip строго внутри вьюпорта, с полупиксельным допуском внутрь.
+/// Clip, совпадающий с вьюпортом или доходящий до его края, — корневой слой окна.
+/// «почему»: допуск направлен внутрь — вариант с допуском наружу относил бы
+/// `clip == viewport` к скроллу и пропускал бы корневой случай.
+fn scroll_layer(clip: &egui::Rect, viewport: &egui::Rect) -> bool {
+    clip.left() >= viewport.left() + 0.5
+        && clip.right() <= viewport.right() - 0.5
+        && clip.top() >= viewport.top() + 0.5
+        && clip.bottom() <= viewport.bottom() - 0.5
+}
+
+/// Текст за пределами вьюпорта. Слои, обрезанные контейнером строго внутри
+/// вьюпорта (скролл-контент), не проверяются: их обрезали нарочно
+/// (спека, раздел 7); корневой слой окна проверяется.
 pub(crate) fn within_viewport(texts: &[TextBox], viewport: egui::Rect) -> Vec<Violation> {
     texts
         .iter()
-        // Clip-условие не применяется: за краем окна тексту не место независимо
-        // от слоя. Текст, обрезанный clip'ом скролла до границ вьюпорта,
-        // остаётся внутри — не нарушение.
+        // Скролл-слой пропускаем: его clip строго внутри вьюпорта, контент
+        // нарочно обрезан контейнером и сам по себе за вьюпорт вылезти не мог.
+        .filter(|boxed| !scroll_layer(&boxed.clip, &viewport))
         .filter(|boxed| !viewport.contains_rect(boxed.rect))
         .map(|boxed| {
             let left = viewport.left() - boxed.rect.left();
@@ -144,32 +157,44 @@ pub(crate) fn within_viewport(texts: &[TextBox], viewport: egui::Rect) -> Vec<Vi
 pub(crate) fn report(violations: &[Violation]) -> String {
     let mut lines: Vec<String> = Vec::new();
     for violation in violations {
-        let line = match (violation.rule, &violation.other) {
+        let line = match violation.rule {
             // «почему»: в брифе пример «перекрытие 12.0×4.0px», но `Violation`
             // несёт только `delta_px` (меньшую сторону) — печатается одна дельта.
-            ("no_overlaps", Some((other, other_rect))) => format!(
-                "{}: текст «{}» {} пересекает текст «{}» {}, перекрытие {:.1}px",
-                violation.rule,
-                violation.subject,
-                fmt_rect(&violation.rect),
-                other,
-                fmt_rect(other_rect),
-                violation.delta_px,
-            ),
-            ("text_fits_container", _) => format!(
+            "no_overlaps" => match &violation.other {
+                Some((other, other_rect)) => format!(
+                    "{}: текст «{}» {} пересекает текст «{}» {}, перекрытие {:.1}px",
+                    violation.rule,
+                    violation.subject,
+                    fmt_rect(&violation.rect),
+                    other,
+                    fmt_rect(other_rect),
+                    violation.delta_px,
+                ),
+                // Пара без второго субъекта не маскируется под другое правило.
+                None => format!(
+                    "{}: текст «{}» {} — у нарушения нет второго субъекта",
+                    violation.rule,
+                    violation.subject,
+                    fmt_rect(&violation.rect),
+                ),
+            },
+            "text_fits_container" => format!(
                 "{}: текст «{}» {} вылезает из контейнера вправо на {:.1}px",
                 violation.rule,
                 violation.subject,
                 fmt_rect(&violation.rect),
                 violation.delta_px,
             ),
-            _ => format!(
+            "within_viewport" => format!(
                 "{}: текст «{}» {} за пределами вьюпорта, выход {:.1}px",
                 violation.rule,
                 violation.subject,
                 fmt_rect(&violation.rect),
                 violation.delta_px,
             ),
+            // Незнакомое правило не маскируется под известные — строка явно
+            // помечена как неописанное.
+            _ => format!("{}: правило без описания в report", violation.rule),
         };
         lines.push(line);
     }
@@ -310,6 +335,7 @@ mod tests {
     fn text_outside_viewport_is_reported() {
         let texts = frame(&[(OUTSIDE_A, "A")]);
         let viewport = crate::ui::visual::harness::viewport_rect();
+        assert_eq!(texts[0].clip, viewport, "корневой слой: clip совпадает с вьюпортом");
         let violations = within_viewport(&texts, viewport);
         assert_eq!(violations.len(), 1, "текст за правым краем ловится");
         let violation = &violations[0];
@@ -320,6 +346,29 @@ mod tests {
             texts[0].rect.right() - viewport.right(),
             "дельта — выход за правый край"
         );
+    }
+
+    #[test]
+    fn text_clipped_by_inner_scroll_area_is_not_reported() {
+        // Галлея ниже нижнего края вьюпорта (800), как в скролл-контенте.
+        let below_viewport = egui::Rect::from_min_max(egui::pos2(20.0, 790.0), egui::pos2(120.0, 810.0));
+        let mut texts = frame(&[(below_viewport, "строка в скролле")]);
+        let viewport = crate::ui::visual::harness::viewport_rect();
+        // ScrollArea обрезает контент строго внутри вьюпорта.
+        texts[0].clip = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(600.0, 700.0));
+        assert!(
+            viewport.contains_rect(texts[0].clip),
+            "сценарий: clip скролла строго внутри вьюпорта"
+        );
+        assert!(
+            !viewport.contains_rect(texts[0].rect),
+            "сценарий: галлея вылезает за нижний край вьюпорта"
+        );
+        assert!(
+            within_viewport(&texts, viewport).is_empty(),
+            "обрезанный скроллом текст — не нарушение (спека, раздел 7)"
+        );
+        assert!(text_fits_container(&texts).is_empty(), "горизонталь скролла в порядке");
     }
 
     #[test]
