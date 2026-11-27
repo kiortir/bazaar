@@ -271,6 +271,7 @@ pub struct Watch(Option<String>);
 
 impl Watch {
     /// Участник, чей экран смотрят.
+    #[must_use]
     pub fn identity(&self) -> Option<&str> {
         self.0.as_deref()
     }
@@ -289,6 +290,7 @@ impl Watch {
     /// Смотрит ли зритель прямо сейчас живой показ: выбран участник, который показывает экран.
     /// Выбор переживает конец показа и выход показывающего (в области остаётся последний
     /// кадр), поэтому «не живой» — это и «Ничего», и протухший выбор без идущего показа.
+    #[must_use]
     pub fn is_watching_live(&self, participants: &[ParticipantRow]) -> bool {
         self.identity().is_some_and(|identity| showing(participants, identity))
     }
@@ -305,6 +307,7 @@ impl Watch {
 }
 
 /// Показывает ли участник экран прямо сейчас.
+#[must_use]
 pub fn showing(participants: &[ParticipantRow], identity: &str) -> bool {
     participants.iter().any(|row| row.identity == identity && row.screen_on)
 }

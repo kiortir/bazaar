@@ -1,20 +1,4 @@
-// В тестах разворачивать ошибки — норма (conventions.md, раздел 11).
-#![cfg_attr(
-    test,
-    expect(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        reason = "тесты намеренно разворачивают ошибки и паникуют на ожидаемом"
-    )
-)]
-
-mod api;
-mod app;
-mod audio;
-mod session;
-mod share;
-mod ui;
+//! Тонкий запуск (conventions.md §8): logger, окно, `App` из фасада `lib.rs`.
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
@@ -32,7 +16,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             // Стандартное Ctrl+Q закрывало бы окно в обход вопроса о записи.
             cc.egui_ctx.options_mut(|options| options.quit_shortcuts.clear());
-            Ok(Box::new(app::App::new(cc.egui_ctx.clone())))
+            Ok(Box::new(kiotalk_client::app::App::new(cc.egui_ctx.clone())))
         }),
     )
 }

@@ -213,6 +213,7 @@ impl JoinError {
     }
 
     /// Сообщение для окна.
+    #[must_use]
     pub fn text(&self) -> String {
         match self {
             Self::Unavailable => "Сервер недоступен".to_string(),
@@ -223,6 +224,7 @@ impl JoinError {
     }
 
     /// «Повторить» показывается у всех отказов, кроме неверной ссылки: по ней повторять нечего.
+    #[must_use]
     pub fn retryable(&self) -> bool {
         !matches!(self, Self::InvalidLink)
     }
@@ -298,6 +300,7 @@ pub enum UiEvent {
     clippy::too_many_arguments,
     reason = "стартовая задача сессии собирает разрозненные параметры запуска; сворачивать их в struct — отдельный шаг"
 )]
+#[must_use]
 pub fn spawn(
     target: Target,
     name: String,
