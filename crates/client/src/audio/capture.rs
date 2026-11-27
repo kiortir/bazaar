@@ -517,7 +517,9 @@ mod imp {
                 let _ = ((*client).vtable.read().release)(client);
                 return Err(error);
             }
-            let mix = if let Some(mix) = mix_format(&*format) { mix } else {
+            let mix = if let Some(mix) = mix_format(&*format) {
+                mix
+            } else {
                 CoTaskMemFree(format.cast());
                 let _ = ((*client).vtable.read().release)(client);
                 return Err("формат микширования не распознан (не PCM и не float)".to_string());
