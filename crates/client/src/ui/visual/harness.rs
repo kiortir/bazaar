@@ -52,15 +52,6 @@ impl VisualHarness {
         self.inner.run();
     }
 
-    #[expect(
-        dead_code,
-        reason = "метод под задачи после третьей (галерея, запросы к слоям через \
-                  контекст); потребители появятся вместе с ними"
-    )]
-    pub(crate) fn ctx(&self) -> &egui::Context {
-        &self.inner.ctx
-    }
-
     /// Фигуры последнего кадра.
     pub(crate) fn shapes(&self) -> Vec<egui::epaint::ClippedShape> {
         self.inner.output().shapes.clone()
