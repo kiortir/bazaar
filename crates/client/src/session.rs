@@ -95,8 +95,6 @@ pub enum SessionCommand {
     SelectMicrophone(String),
     /// Переключает устройство вывода.
     SelectOutput(String),
-    /// Включает или выключает RNNoise в тракте микрофона.
-    SetNoiseSuppression(bool),
     /// Включает или выключает улучшенное шумоподавление (DeepFilterNet 3) в тракте.
     SetEnhancedNoiseSuppression(bool),
     /// Начинает запись встречи в новую папку внутри `parent`.
@@ -237,7 +235,6 @@ pub fn spawn(
     target: Target,
     name: String,
     microphone_on: bool,
-    noise_suppression_on: bool,
     enhanced_noise_suppression_on: bool,
     sink: SessionSink,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
@@ -267,8 +264,7 @@ pub fn spawn(
         let params = JoinParams { url: fetched.url, token: fetched.token, key: fetched.key.to_vec() };
         let sink = SessionSink { events, repaint, frame, screen, cursor };
         if let Err(error) =
-            run(params, &target, microphone_on, noise_suppression_on, enhanced_noise_suppression_on, sink, commands)
-                .await
+            run(params, &target, microphone_on, enhanced_noise_suppression_on, sink, commands).await
         {
             failed(JoinError::Handshake(format!("{error:#}")));
         }
@@ -280,7 +276,6 @@ async fn run(
     params: JoinParams,
     target: &Target,
     microphone_on: bool,
-    noise_suppression_on: bool,
     enhanced_noise_suppression_on: bool,
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
@@ -324,14 +319,13 @@ async fn run(
     let mut published: Option<TrackSid> = None;
     let mut microphone: Option<String> = None;
     let mut tract: Option<MicTract> = None;
-    let mut noise_suppression = noise_suppression_on;
     let mut enhanced_noise_suppression = enhanced_noise_suppression_on;
     // Ошибки тракта приходят из его задачи: захват не открылся, устройство исчезло на ходу.
     let (tract_failed_tx, mut tract_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     // Ошибки улучшенного шумоподавления: тракт продолжает работать на RNNoise.
     let (enhanced_failed_tx, mut enhanced_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     if microphone_on {
-        if let Err(error) = set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, true).await {
+        if let Err(error) = set_microphone(&room, &mut tract, microphone.clone(), enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, true).await {
             log::warn!("микрофон: {error}");
             notices.push(format!("Не удалось включить микрофон: {error}"));
         }
@@ -712,7 +706,7 @@ async fn run(
                         if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
                             let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
                         } else if let Err(error) =
-                            set_microphone(&room, &mut tract, microphone.clone(), noise_suppression, enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, on).await
+                            set_microphone(&room, &mut tract, microphone.clone(), enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, on).await
                         {
                             log::warn!("микрофон: {error}");
                             let verb = if on { "включить" } else { "выключить" };
@@ -729,12 +723,6 @@ async fn run(
                         microphone = Some(id);
                         devices_now = device_lists(audio.as_ref());
                         let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
-                    }
-                    SessionCommand::SetNoiseSuppression(on) => {
-                        noise_suppression = on;
-                        if let Some(tract) = &tract {
-                            tract.set_noise_suppression(on);
-                        }
                     }
                     SessionCommand::SetEnhancedNoiseSuppression(on) => {
                         enhanced_noise_suppression = on;
@@ -1230,7 +1218,6 @@ async fn set_microphone(
     room: &Room,
     tract: &mut Option<MicTract>,
     device: Option<String>,
-    noise_suppression: bool,
     enhanced_noise_suppression: bool,
     failures: &tokio::sync::mpsc::UnboundedSender<String>,
     enhanced_failures: &tokio::sync::mpsc::UnboundedSender<String>,
@@ -1239,13 +1226,7 @@ async fn set_microphone(
 ) -> Result<(), String> {
     match (on, published.clone()) {
         (true, None) => {
-            let new_tract = MicTract::start(
-                device,
-                noise_suppression,
-                enhanced_noise_suppression,
-                failures.clone(),
-                enhanced_failures.clone(),
-            )?;
+            let new_tract = MicTract::start(device, enhanced_noise_suppression, failures.clone(), enhanced_failures.clone())?;
             let track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
             let publication = match room
                 .local_participant()

@@ -317,16 +317,15 @@ impl DfnFilter {
     }
 
     /// Обрабатывает входной кадр; возвращает кадры для эфира в порядке ухода с
-    /// вероятностью речи каждого. `suppression_on` — состояние «Шумоподавления»:
-    /// эффективный фильтр — DFN только при обоих включённых тумблерах.
+    /// вероятностью речи каждого. Эффективный фильтр — DFN, только если включена галочка
+    /// «Улучшенное шумоподавление»; RNNoise работает всегда.
     pub(crate) fn process(
         &mut self,
         frame: &[i16; FRAME],
         rn_out: &[i16],
         prob: f32,
-        suppression_on: bool,
     ) -> Vec<(Vec<i16>, f32)> {
-        let effective = suppression_on && self.requested;
+        let effective = self.requested;
         // Включение: нить создаётся с приходом тумблера, модель — в ней.
         if effective && self.stage.is_none() {
             self.stage = Some((self.factory)());
@@ -578,11 +577,11 @@ mod tests {
     }
 
     /// Прогоняет кадры 0..n: выход RNNoise всегда [700; 480], вероятность речи — k/1000.
-    fn run(machine: &mut DfnFilter, n: usize, suppression: bool) -> Vec<(Vec<i16>, f32)> {
+    fn run(machine: &mut DfnFilter, n: usize) -> Vec<(Vec<i16>, f32)> {
         let mut aired = Vec::new();
         let rn: Vec<i16> = vec![700; FRAME];
         for k in 0..n {
-            aired.extend(machine.process(&marker_frame(k as i32), &rn, k as f32 / 1000.0, suppression));
+            aired.extend(machine.process(&marker_frame(k as i32), &rn, k as f32 / 1000.0));
         }
         aired
     }
@@ -591,7 +590,7 @@ mod tests {
     fn air_is_ordered_and_each_frame_once() {
         let mut machine = DfnFilter::new(FakeStage::new);
         machine.set_requested(true);
-        let aired = run(&mut machine, 150, true);
+        let aired = run(&mut machine, 150);
         // 150 входов → 147 кадров эфира: 100 прогревных, 3 смеси, 44 чистых DFN,
         // выходы входов 147–149 ещё в полёте (отставание 3 кадра).
         assert_eq!(aired.len(), 147);
@@ -619,7 +618,7 @@ mod tests {
         // Гейт получает вероятность того кадра, которому соответствует выход DFN.
         let mut machine = DfnFilter::new(FakeStage::new);
         machine.set_requested(true);
-        let aired = run(&mut machine, 140, true);
+        let aired = run(&mut machine, 140);
         for (slot, (_, prob)) in aired[103..].iter().enumerate() {
             let input_index = 103 + slot;
             assert!(
@@ -633,14 +632,14 @@ mod tests {
     fn turning_off_during_creating_and_warmup_keeps_the_stream() {
         let mut machine = DfnFilter::new(FakeStage::new);
         machine.set_requested(true);
-        let mut aired = run(&mut machine, 50, true); // создание модели → часть прогрева
+        let mut aired = run(&mut machine, 50); // создание модели → часть прогрева
         assert!(machine.is_active());
         machine.set_requested(false); // выключение при прогреве — сразу
         // Второй отрезок — вручную: `run` считает k с нуля, а поток должен продолжиться
         // (кадры 50–99 со своими вероятностями), чтобы проверить «по кадру на вход».
         let rn: Vec<i16> = vec![700; FRAME];
         for k in 50..100 {
-            aired.extend(machine.process(&marker_frame(k), &rn, k as f32 / 1000.0, true));
+            aired.extend(machine.process(&marker_frame(k), &rn, k as f32 / 1000.0));
         }
         assert!(!machine.is_active(), "нить остановлена");
         // Эфир не менялся: по кадру на вход, выход RNNoise со своей вероятностью.
@@ -655,15 +654,15 @@ mod tests {
     fn turning_off_from_dfn_mixes_back_and_flushes_rnnoise() {
         let mut machine = DfnFilter::new(FakeStage::new);
         machine.set_requested(true);
-        let mut aired = run(&mut machine, 120, true); // DFN установился (117 кадров эфира)
+        let mut aired = run(&mut machine, 120); // DFN установился (117 кадров эфира)
         assert_eq!(aired.len(), 117);
         machine.set_requested(false);
         let rn: Vec<i16> = vec![700; FRAME];
         // Команда вступает в силу после DFN: кадр 120 ещё уходит чистым DFN (выход входа 117).
-        aired.extend(machine.process(&marker_frame(120), &rn, 0.120, true));
-        aired.extend(machine.process(&marker_frame(121), &rn, 0.121, true));
-        aired.extend(machine.process(&marker_frame(122), &rn, 0.122, true));
-        let flushed = machine.process(&marker_frame(123), &rn, 0.123, true);
+        aired.extend(machine.process(&marker_frame(120), &rn, 0.120));
+        aired.extend(machine.process(&marker_frame(121), &rn, 0.121));
+        aired.extend(machine.process(&marker_frame(122), &rn, 0.122));
+        let flushed = machine.process(&marker_frame(123), &rn, 0.123);
         // Обратные смеси: вес DFN падает 3/4, 1/2, 1/4 против накопленных входов 118–120.
         let expected_mix = |input: f32, share: f32| pcm_i16(700.0 * (1.0 - share) + input * share);
         assert_eq!(aired[117].0[0], 117, "последний чистый DFN — выход входа 117");
@@ -678,25 +677,9 @@ mod tests {
         }
         assert!(!machine.is_active(), "нить завершена");
         // Дальше — обычный путь: по кадру на вход.
-        let after = run(&mut machine, 3, true);
+        let after = run(&mut machine, 3);
         assert_eq!(after.len(), 3);
         assert!(after.iter().all(|(frame, _)| frame[0] == 700));
-    }
-
-    #[test]
-    fn dfn_is_effective_only_with_noise_suppression_on() {
-        // Эффективный фильтр — DFN только при обоих включённых тумблерах (спека A9, раздел 4).
-        let mut machine = DfnFilter::new(FakeStage::new);
-        machine.set_requested(true);
-        let aired = run(&mut machine, 5, false);
-        assert!(!machine.is_active(), "без «Шумоподавления» нить не создаётся");
-        assert_eq!(aired.len(), 5, "эфир — как без улучшенного шумоподавления");
-        let _ = run(&mut machine, 1, true);
-        assert!(machine.is_active(), "«Шумоподавление» включили — нить создаётся");
-        let _ = run(&mut machine, 130, true); // до состояния DFN
-        let aired = run(&mut machine, 6, false); // «Шумоподавление» выключили при живом DFN
-        assert!(!machine.is_active(), "обратный переход завершён, нить остановлена");
-        assert_eq!(aired.len(), 9, "три смеси и накопленные RNNoise, затем обычный путь");
     }
 
     #[test]
@@ -706,9 +689,9 @@ mod tests {
         // (спека A9, раздел 4: «нить продолжает работу, состояние сходится за секунду»).
         let mut machine = DfnFilter::new(FakeStage::new);
         machine.set_requested(true);
-        let _ = run(&mut machine, 130, true); // до состояния DFN
+        let _ = run(&mut machine, 130); // до состояния DFN
         machine.on_device_switch();
-        let aired = run(&mut machine, 20, true);
+        let aired = run(&mut machine, 20);
         assert!(machine.is_active(), "нить после смены устройства жива");
         assert_eq!(aired.len(), 20, "по кадру на вход, без паник и пропусков");
         // Режим On отдаёт чистый выход DFN, поэтому маркеры — не 700 (RNNoise), а входы
@@ -758,7 +741,7 @@ mod tests {
         let rn: Vec<i16> = vec![700; FRAME];
         let mut aired = Vec::new();
         for k in 0..110 {
-            aired.extend(machine.process(&marker_frame(k), &rn, k as f32 / 1000.0, true));
+            aired.extend(machine.process(&marker_frame(k), &rn, k as f32 / 1000.0));
             if machine.take_failure().is_some() {
                 break;
             }
@@ -767,7 +750,7 @@ mod tests {
         assert!(!machine.is_active(), "нить остановлена");
         assert_eq!(aired.last().map(|(frame, _)| frame[0]), Some(700), "кадр ошибки ушёл как RNNoise");
         // Тумблер считается выключенным: нить не создаётся заново.
-        let aired = run(&mut machine, 5, true);
+        let aired = run(&mut machine, 5);
         assert!(!machine.is_active());
         assert_eq!(aired.len(), 5);
         assert!(aired.iter().all(|(frame, _)| frame[0] == 700));

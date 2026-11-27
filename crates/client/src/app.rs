@@ -74,8 +74,6 @@ struct RoomView {
     /// Идентификаторы выбранных устройств; `None` — системное устройство по умолчанию.
     microphone: Option<String>,
     output: Option<String>,
-    /// Включён ли RNNoise в тракте микрофона.
-    noise_suppression: bool,
     /// Включено ли улучшенное шумоподавление (DeepFilterNet 3).
     enhanced_noise_suppression: bool,
     recording: RecordingState,
@@ -95,7 +93,7 @@ struct RoomView {
 }
 
 impl RoomView {
-    fn new(room: String, noise_suppression: bool, enhanced_noise_suppression: bool) -> Self {
+    fn new(room: String, enhanced_noise_suppression: bool) -> Self {
         Self {
             room,
             connection: session::CONNECTION_CONNECTED.to_string(),
@@ -104,7 +102,6 @@ impl RoomView {
             outputs: Vec::new(),
             microphone: None,
             output: None,
-            noise_suppression,
             enhanced_noise_suppression,
             recording: RecordingState::Idle,
             recorders: Vec::new(),
@@ -301,11 +298,7 @@ impl App {
     /// устройств восстанавливается — он живёт, пока открыто приложение (решение 10).
     fn lobby_audio(&mut self) -> LobbyAudio {
         let _guard = self.rt.enter();
-        let mut audio = LobbyAudio::start(
-            self.settings.microphone_on,
-            self.settings.noise_suppression_on,
-            self.settings.enhanced_noise_suppression_on,
-        );
+        let mut audio = LobbyAudio::start(self.settings.microphone_on, self.settings.enhanced_noise_suppression_on);
         audio.select_microphone(self.choice.microphone.clone());
         audio.select_output(self.choice.output.clone());
         // Не переключившееся устройство (исчезло) из выбора уходит: выбор — то, что звучит.
@@ -423,11 +416,7 @@ impl App {
         if !joining {
             return;
         }
-        let view = RoomView::new(
-            room,
-            self.settings.noise_suppression_on,
-            self.settings.enhanced_noise_suppression_on,
-        );
+        let view = RoomView::new(room, self.settings.enhanced_noise_suppression_on);
         if let Screen::Server(state) = &mut self.screen {
             state.view = ServerView::Room(view);
         }
@@ -699,7 +688,6 @@ impl App {
             target,
             self.settings.name.clone(),
             self.settings.microphone_on,
-            self.settings.noise_suppression_on,
             self.settings.enhanced_noise_suppression_on,
             sink,
             receiver,
@@ -926,16 +914,6 @@ impl App {
                 self.save_settings();
                 SessionCommand::SetMicrophone(on)
             }
-            RoomAction::ToggleNoiseSuppression => {
-                // Состояние запоминается: следующий вход стартует тракт с тем же фильтром.
-                let on = !self.settings.noise_suppression_on;
-                self.settings.noise_suppression_on = on;
-                self.save_settings();
-                if let Some(view) = self.room_view() {
-                    view.noise_suppression = on;
-                }
-                SessionCommand::SetNoiseSuppression(on)
-            }
             RoomAction::ToggleEnhancedNoiseSuppression => {
                 // Состояние запоминается: следующий вход стартует тракт с тем же тумблером.
                 let on = !self.settings.enhanced_noise_suppression_on;
@@ -1098,7 +1076,6 @@ impl eframe::App for App {
                             outputs: &view.outputs,
                             microphone: view.microphone.as_deref(),
                             output: view.output.as_deref(),
-                            noise_suppression: view.noise_suppression,
                             enhanced_noise_suppression: view.enhanced_noise_suppression,
                             recording: &view.recording,
                             recorders: &view.recorders,
@@ -1241,7 +1218,7 @@ mod tests {
     /// тесты не занимают настоящий микрофон, платформенного аудио достаточно.
     fn app_in_lobby() -> App {
         let mut app = app();
-        let audio = { let _guard = app.rt.enter(); LobbyAudio::start(false, false, false) };
+        let audio = { let _guard = app.rt.enter(); LobbyAudio::start(false, false) };
         app.screen = Screen::Server(ServerState {
             link: link(),
             info: server(),

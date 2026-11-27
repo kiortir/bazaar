@@ -13,8 +13,6 @@ use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingStat
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoomAction {
     ToggleMicrophone,
-    /// Переключает RNNoise в тракте микрофона.
-    ToggleNoiseSuppression,
     /// Переключает улучшенное шумоподавление (DeepFilterNet 3) в тракте микрофона.
     ToggleEnhancedNoiseSuppression,
     /// Аргумент — идентификатор устройства, `Device::id`.
@@ -68,8 +66,6 @@ pub struct RoomState<'a> {
     /// Идентификаторы выбранных устройств; `None` — системное устройство по умолчанию.
     pub microphone: Option<&'a str>,
     pub output: Option<&'a str>,
-    /// Включён ли RNNoise в тракте микрофона.
-    pub noise_suppression: bool,
     /// Включено ли улучшенное шумоподавление (DeepFilterNet 3, спека A9).
     pub enhanced_noise_suppression: bool,
     /// Запись на этом компьютере.
@@ -85,16 +81,15 @@ pub struct RoomState<'a> {
 
 const DEFAULT_DEVICE: &str = "По умолчанию";
 
-/// Галочка улучшенного шумоподавления активна, когда включены микрофон и «Шумоподавление»
-/// (спека A9, раздел 5).
-fn enhanced_enabled(microphone_on: bool, noise_suppression: bool) -> bool {
-    microphone_on && noise_suppression
+/// Галочка улучшенного шумоподавления активна, когда включён микрофон (спека A9, раздел 5;
+/// решение 20: RNNoise работает всегда).
+fn enhanced_enabled(microphone_on: bool) -> bool {
+    microphone_on
 }
 
-/// Подсказка индикатора «ШП» называет работающий фильтр (спека A9, раздел 5): без
-/// «Шумоподавления» улучшенное не действует, даже если галочка включена.
-fn suppression_hint(noise_suppression: bool, enhanced: bool) -> &'static str {
-    if noise_suppression && enhanced {
+/// Подсказка индикатора «ШП» называет работающий фильтр.
+fn suppression_hint(enhanced: bool) -> &'static str {
+    if enhanced {
         "Шумоподавление микрофона (DeepFilterNet 3): клавиатура и фон чистятся глубже; шёпот может ослаблять, задержка +30 мс"
     } else {
         "Шумоподавление микрофона (RNNoise): клавиатура и фон; шёпот может ослаблять"
@@ -127,16 +122,13 @@ pub fn show(
                 .microphone
                 .and_then(|id| state.microphones.iter().find(|device| device.id == id))
                 .map_or(DEFAULT_DEVICE, |device| device.name.as_str());
-            let mut noise_suppression = state.noise_suppression;
             let mut enhanced_noise_suppression = state.enhanced_noise_suppression;
             let mut mic_choice = None;
             egui::ComboBox::from_id_salt("microphone").selected_text(mic_caption).show_ui(ui, |ui| {
-                ui.add_enabled(microphone_on, egui::Checkbox::new(&mut noise_suppression, "Шумоподавление"));
                 ui.add_enabled(
-                    enhanced_enabled(microphone_on, noise_suppression),
+                    enhanced_enabled(microphone_on),
                     egui::Checkbox::new(&mut enhanced_noise_suppression, "Улучшенное шумоподавление"),
-                )
-                .on_disabled_hover_text("Сначала включите «Шумоподавление»");
+                );
                 ui.separator();
                 for device in state.microphones {
                     if ui
@@ -147,9 +139,6 @@ pub fn show(
                     }
                 }
             });
-            if noise_suppression != state.noise_suppression {
-                actions.push(RoomAction::ToggleNoiseSuppression);
-            }
             if enhanced_noise_suppression != state.enhanced_noise_suppression {
                 actions.push(RoomAction::ToggleEnhancedNoiseSuppression);
             }
@@ -157,10 +146,10 @@ pub fn show(
                 actions.push(RoomAction::SelectMicrophone(id));
             }
             device_picker(ui, "output", state.outputs, state.output, RoomAction::SelectOutput, &mut actions);
-            // Индикатор — состояние переключателя RNNoise, а не встроенной обработки SDK:
-            // встроенной у тракта микрофона больше нет.
-            ui.label(if state.noise_suppression { "ШП Вкл" } else { "ШП Выкл" })
-                .on_hover_text(suppression_hint(state.noise_suppression, state.enhanced_noise_suppression));
+            // Индикатор постоянный — RNNoise работает всегда, выключателя нет (решение 20);
+            // это не встроенная обработка SDK, её у тракта микрофона нет. Подсказка называет
+            // работающий фильтр.
+            ui.label("ШП Вкл").on_hover_text(suppression_hint(state.enhanced_noise_suppression));
             if reconnecting {
                 ui.colored_label(egui::Color32::YELLOW, "Переподключение…");
             }
@@ -604,7 +593,6 @@ mod tests {
             outputs: &[],
             microphone: None,
             output: None,
-            noise_suppression: false,
             enhanced_noise_suppression: false,
             recording: &IDLE,
             sharing,
@@ -687,17 +675,15 @@ mod tests {
     }
 
     #[test]
-    fn enhanced_checkbox_is_enabled_only_with_suppression() {
-        assert!(enhanced_enabled(true, true));
-        assert!(!enhanced_enabled(true, false), "при выключенном «Шумоподавлении» галочка неактивна");
-        assert!(!enhanced_enabled(false, true), "при выключенном микрофоне галочка неактивна");
+    fn enhanced_checkbox_follows_the_microphone() {
+        assert!(enhanced_enabled(true));
+        assert!(!enhanced_enabled(false), "при выключенном микрофоне галочка неактивна");
     }
 
     #[test]
     fn suppression_hint_names_the_working_filter() {
-        assert!(suppression_hint(true, true).contains("DeepFilterNet 3"));
-        assert!(suppression_hint(true, false).contains("RNNoise"));
-        assert!(suppression_hint(false, true).contains("RNNoise"), "без шумоподавления DFN не работает");
+        assert!(suppression_hint(true).contains("DeepFilterNet 3"));
+        assert!(suppression_hint(false).contains("RNNoise"));
     }
 
     #[test]

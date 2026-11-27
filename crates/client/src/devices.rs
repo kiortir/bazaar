@@ -80,7 +80,7 @@ impl LobbyAudio {
     /// Стартует аудио лобби. Вызывается внутри tokio-контекста: и тракт, и задача отказов
     /// спавнятся `tokio::spawn` из текущего контекста, как в `mic_tract.rs` (в окне —
     /// под `_guard = rt.handle().enter()`).
-    pub fn start(microphone_on: bool, noise_suppression: bool, enhanced: bool) -> Self {
+    pub fn start(microphone_on: bool, enhanced: bool) -> Self {
         let audio = match PlatformAudio::new() {
             Ok(audio) => Some(audio),
             Err(error) => {
@@ -96,19 +96,19 @@ impl LobbyAudio {
             meter: LevelMeter::default(),
         };
         if microphone_on {
-            lobby.start_tract(noise_suppression, enhanced);
+            lobby.start_tract(enhanced);
         }
         lobby
     }
 
     /// Стартует тракт с выбранным микрофоном и открывает тап. Не открылся — причина
     /// в журнале, лобби остаётся без тракта до следующего входа в комнату.
-    fn start_tract(&mut self, noise_suppression: bool, enhanced: bool) {
+    fn start_tract(&mut self, enhanced: bool) {
         // Отказы тракта и улучшенного шумоподавления читает задача на текущем runtime.
         let (failures, failures_rx) = tokio::sync::mpsc::unbounded_channel();
         let (enhanced_failures, enhanced_failures_rx) = tokio::sync::mpsc::unbounded_channel();
         log_failures(failures_rx, enhanced_failures_rx);
-        match MicTract::start(self.choice.microphone.clone(), noise_suppression, enhanced, failures, enhanced_failures) {
+        match MicTract::start(self.choice.microphone.clone(), enhanced, failures, enhanced_failures) {
             Ok(tract) => {
                 self.tap = Some(tract.add_tap());
                 self.tract = Some(tract);

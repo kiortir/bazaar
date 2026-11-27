@@ -1,11 +1,11 @@
-//! Свой тракт микрофона: WASAPI-захват → RNNoise (по переключателю) → DeepFilterNet 3
-//! (за второй галочкой) → `NativeAudioSource`.
+//! Свой тракт микрофона: WASAPI-захват → RNNoise (всегда) → DeepFilterNet 3
+//! (за галочкой «Улучшенное шумоподавление») → `NativeAudioSource`.
 //!
 //! Захват и выдача разнесены: `capture.rs` открывает устройство и отдаёт поток кадров
-//! 48 кГц моно, этот модуль режет поток на кадры по 480 отсчётов (10 мс), при включённом
-//! шумоподавлении прогоняет через RNNoise и подаёт в источник SDK (`RtcAudioSource::Native`).
+//! 48 кГц моно, этот модуль режет поток на кадры по 480 отсчётов (10 мс), прогоняет
+//! через RNNoise и подаёт в источник SDK (`RtcAudioSource::Native`).
 //! Улучшенное шумоподавление (спека A9) живёт в собственной нити тракта и заменяет RNNoise
-//! на воздухе, когда включены оба тумблера. Встроенная обработка SDK у источника выключена
+//! на воздухе, когда включён его тумблер. Встроенная обработка SDK у источника выключена
 //! — из-за неё глухли середины слов (ворота A1). Обработанные кадры уходят копией писателю
 //! записи: в записи то, что услышали участники.
 
@@ -30,8 +30,6 @@ const FRAME: usize = 480;
 /// Команда владельца тракту.
 #[derive(Debug)]
 enum Control {
-    /// Включить или выключить RNNoise — со следующего кадра.
-    SetNoiseSuppression(bool),
     /// Включить или выключить улучшенное шумоподавление (DeepFilterNet 3).
     SetEnhancedNoiseSuppression(bool),
     /// Перезапустить захват на другом устройстве; `None` — системное по умолчанию.
@@ -55,7 +53,6 @@ impl MicTract {
     /// тракт при них продолжает работать на RNNoise.
     pub fn start(
         device: Option<String>,
-        noise_suppression: bool,
         enhanced_noise_suppression: bool,
         failures: UnboundedSender<String>,
         enhanced_failures: UnboundedSender<String>,
@@ -82,7 +79,6 @@ impl MicTract {
             ended_tx,
             ended_rx,
             taps.clone(),
-            noise_suppression,
             enhanced_noise_suppression,
             failures,
             enhanced_failures,
@@ -93,11 +89,6 @@ impl MicTract {
     /// Источник для `LocalAudioTrack::create_audio_track`.
     pub fn rtc_source(&self) -> RtcAudioSource {
         RtcAudioSource::Native(self.source.clone())
-    }
-
-    /// Переключатель RNNoise: действует на очередной кадр, конвейер не перезапускает.
-    pub fn set_noise_suppression(&self, on: bool) {
-        let _ = self.control.send(Control::SetNoiseSuppression(on));
     }
 
     /// Переключатель улучшенного шумоподавления: действует на очередной кадр.
@@ -130,7 +121,6 @@ fn rt_spawn(
     ended_tx: UnboundedSender<String>,
     ended_rx: UnboundedReceiver<String>,
     taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
-    noise_suppression: bool,
     enhanced_noise_suppression: bool,
     failures: UnboundedSender<String>,
     enhanced_failures: UnboundedSender<String>,
@@ -144,7 +134,6 @@ fn rt_spawn(
         ended_tx,
         ended_rx,
         taps,
-        noise_suppression,
         enhanced_noise_suppression,
         failures,
         enhanced_failures,
@@ -162,7 +151,6 @@ async fn run_tract(
     ended_tx: UnboundedSender<String>,
     mut ended_rx: UnboundedReceiver<String>,
     taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
-    mut noise_suppression: bool,
     enhanced_noise_suppression: bool,
     failures: UnboundedSender<String>,
     enhanced_failures: UnboundedSender<String>,
@@ -172,7 +160,7 @@ async fn run_tract(
     let mut autogain = AutoGain::new();
     let mut assembler = FrameAssembler::default();
     // Улучшенное шумоподавление: нить создаётся при включённом тумблере, умирает при
-    // выключении. Эффективный фильтр — DFN только при обоих включённых тумблерах, это
+    // выключении. Эффективный фильтр — DFN только при включённом тумблере, это
     // считает сама машина. Остановка тракта роняет `dfn` вместе с нитью — память
     // модели освобождается (спека A9, раздел 4).
     let mut dfn = DfnFilter::new(ThreadStage::spawn);
@@ -182,7 +170,6 @@ async fn run_tract(
     loop {
         tokio::select! {
             command = control_rx.recv() => match command {
-                Some(Control::SetNoiseSuppression(on)) => noise_suppression = on,
                 Some(Control::SetEnhancedNoiseSuppression(on)) => dfn.set_requested(on),
                 Some(Control::SwitchDevice(device)) => {
                     // Старый захват останавливается при Drop (нить дожидается join).
@@ -214,21 +201,19 @@ async fn run_tract(
                 Some(samples) => {
                     assembler.push(&samples);
                     while let Some(frame) = assembler.next_frame() {
-                        let (processed, prob) = process_frame(&frame, noise_suppression, &mut denoise);
+                        let (processed, prob) = process_frame(&frame, &mut denoise);
                         // Машина DFN возвращает кадры для эфира в порядке ухода: обычный
                         // путь — один, в накоплении — ни одного, в конце обратного перехода
                         // — четыре (смесь и накопленные RNNoise подряд). take нити внутри
                         // process блокирует: в норме 0,43–2,7 мс — меньше такта захвата;
                         // в худшем случае (зависшая нить) — до 2 с, аварийный путь:
                         // завершится Failed, тракт останется на RNNoise.
-                        for (mut air, air_prob) in dfn.process(&frame, &processed, prob, noise_suppression) {
+                        for (mut air, air_prob) in dfn.process(&frame, &processed, prob) {
                             // Гейт до автогейна: автогейн измеряет и усиливает только речь.
                             // Вероятность кадра воздуха: в режимах DFN — того кадра,
                             // которому соответствует выход DFN (спека A9, раздел 4).
-                            if noise_suppression {
-                                let factor = gate.process(air_prob);
-                                apply_factor(&mut air, factor);
-                            }
+                            let factor = gate.process(air_prob);
+                            apply_factor(&mut air, factor);
                             autogain.process(&mut air);
                             let audio = AudioFrame {
                                 data: air.clone().into(),
@@ -308,12 +293,9 @@ const GATE_ATTACK_STEP: f32 = 0.5;
 /// Число кадров закрытия (400 мс): шаг падения 1.0 / GATE_RELEASE_FRAMES за кадр.
 const GATE_RELEASE_FRAMES: f32 = 40.0;
 
-/// Кадр через RNNoise; выключено — вход проходит без изменений, вероятности речи нет
-/// (гейт не действует). Второй элемент — вероятность речи от фильтра для гейта A5.
-pub(crate) fn process_frame(frame: &[i16; 480], enabled: bool, denoise: &mut DenoiseState<'static>) -> (Vec<i16>, f32) {
-    if !enabled {
-        return (frame.to_vec(), 0.0);
-    }
+/// Кадр через RNNoise. Выключателя нет — RNNoise работает всегда. Второй элемент — вероятность
+/// речи от фильтра для гейта A5.
+pub(crate) fn process_frame(frame: &[i16; 480], denoise: &mut DenoiseState<'static>) -> (Vec<i16>, f32) {
     let input: [f32; 480] = frame.map(pcm_f32);
     let mut output = [0f32; 480];
     let prob = denoise.process_frame(&mut output, &input);
@@ -321,8 +303,8 @@ pub(crate) fn process_frame(frame: &[i16; 480], enabled: bool, denoise: &mut Den
 }
 
 /// Гейт по детектору речи (A5): гасит не-речь ДО автогейна, чтобы усиление не поднимало
-/// остатки шума в паузах. Детектор — сам RNNoise: работает только при включённом
-/// шумоподавлении. Открытие быстрое (20 мс), закрытие медленное (400 мс).
+/// остатки шума в паузах. Детектор — сам RNNoise: работает всегда. Открытие быстрое
+/// (20 мс), закрытие медленное (400 мс).
 pub(crate) struct SpeechGate {
     /// Текущий фактор кадра: 1.0 — речь, 0.0 — пауза (цифровой ноль).
     factor: f32,
@@ -448,19 +430,10 @@ mod tests {
     }
 
     #[test]
-    fn bypass_returns_input_unchanged() {
-        let frame: [i16; 480] = std::array::from_fn(|i| (i % 100) as i16 * 100 - 5000);
-        let mut denoise = DenoiseState::new();
-        let (out, prob) = process_frame(&frame, false, &mut denoise);
-        assert_eq!(out, frame.to_vec());
-        assert_eq!(prob, 0.0, "в bypass вероятности речи нет — гейт не действует");
-    }
-
-    #[test]
     fn silence_stays_silence() {
         let frame = [0i16; 480];
         let mut denoise = DenoiseState::new();
-        let (out, _) = process_frame(&frame, true, &mut denoise);
+        let (out, _) = process_frame(&frame, &mut denoise);
         assert!(out.iter().all(|&sample| sample == 0));
     }
 
@@ -576,7 +549,7 @@ mod tests {
         let mut power_out = 0.0f64;
         let mut count = 0usize;
         for step in 0..30 {
-            let (out, _) = process_frame(&frame, true, &mut denoise);
+            let (out, _) = process_frame(&frame, &mut denoise);
             if step >= 10 {
                 power_in += frame.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
                 power_out += out.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
