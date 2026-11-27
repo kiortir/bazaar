@@ -92,7 +92,13 @@ impl SourcePicker {
     }
 
     /// Клик по источнику в списке.
-    #[allow(dead_code)] // тестовый интерфейс: выбор источника — в тестах «Что показать»
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "интерфейс для тестов «Что показать»: в проде выбор делает show_what_to_show напрямую"
+        )
+    )]
     pub fn choose(&mut self, target: &CaptureTarget) {
         if let Picker::Listed { chosen, .. } = &mut self.state {
             *chosen = Some(target.clone());
