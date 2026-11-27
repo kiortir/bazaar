@@ -1,0 +1,814 @@
+//! Цикл встречи: подключение к комнате и select-петля событий, команд и таймеров.
+//! Монолит по замыслу (conventions.md, раздел 4): все ветви петли делят состояние.
+
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    time::Instant,
+};
+
+use anyhow::Context;
+use kiotalk_core::recording::InterruptReason;
+use livekit::e2ee::{
+    E2eeOptions, EncryptionType,
+    key_provider::{KeyProvider, KeyProviderOptions},
+};
+use livekit::prelude::*;
+use tokio::sync::mpsc;
+
+use crate::audio::devices::LevelMeter;
+use crate::audio::tract::MicTract;
+use crate::session::devices::{device_lists, devices_event};
+use crate::session::indicator::{self, Recorders, Signal};
+use crate::session::microphone::{drain_level, set_microphone, sync_level_tap};
+use crate::session::participants::{
+    note_screen, participants_event, set_microphone_state, set_screen_state, upsert_row,
+};
+use crate::session::recorder::Recorder;
+use crate::session::recording::{
+    interruption_is_current, interruption_notice, recording_stopped_notice, stop_recording, Announcer,
+};
+use crate::session::screens::{frames_stalled, local_shares_screen, stop_share, sync_subscriptions};
+use crate::session::stats::{Journal, INTERVAL};
+use crate::share::capture::{self, NOT_CONNECTED, ScreenShare};
+use crate::share::cursor;
+use crate::share::view::{PreviewSink, Viewer, Watch};
+
+use super::{
+    ANNOUNCE, ANNOUNCE_FLUSH, AUDIO_UNAVAILABLE, CHOICE_GRACE, CONNECTION_CONNECTED, CONNECTION_LOST,
+    CURSOR_REPAINT, DEVICES_REFRESH, JoinParams, LEVEL_TICK, MICROPHONE_UNAVAILABLE, ParticipantRow,
+    WATCH_STALL,
+    RecordingState, SessionCommand, SessionSink, Sharing, SOURCE_GONE_NOTICE, Target, UiEvent,
+};
+
+/// Подключается к комнате и обслуживает встречу, пока не случится `End`.
+pub(crate) async fn run(
+    params: JoinParams,
+    target: &Target,
+    microphone_on: bool,
+    enhanced_noise_suppression_on: bool,
+    sink: SessionSink,
+    mut commands: mpsc::UnboundedReceiver<SessionCommand>,
+) -> anyhow::Result<()> {
+    let SessionSink { events: tx, repaint, frame, screen, cursor, preview, preview_target } = sink;
+    let key_provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), params.key);
+    let mut options = RoomOptions::default();
+    // Режим одного peer connection (дефолт SDK 0.12) портит переговоры: SDK подмешивает
+    // stereo=1 в fmtp opus своих офферов, а сервер на новые аудио-строки отвечает своими
+    // параметрами (с usedtx=1 у микрофона, без stereo). На payload type 111 в группе BUNDLE
+    // оказываются два разных набора параметров — libwebrtc фиксирует коллизию кодеков
+    // (RFC 8843) на каждой ре-неготиации: публикация микрофона, подписка на чужой микрофон.
+    // Пока проверка не фатальна (field trial WebRTC-SdpBundlePayloadTypeCollisionCheck
+    // выключен), переговоры завершаются, но журнал засоряется ошибками INVALID_PARAMETER,
+    // а при включении проверки связь рвалась бы. Старый путь с двумя peer connections
+    // (дефолт браузерных клиентов LiveKit) этих коллизий не создаёт.
+    options.single_peer_connection = false;
+    options.encryption = Some(E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider });
+    let (room, mut events) = Room::connect(&params.url, &params.token, options)
+        .await
+        .context("не удалось подключиться к серверу")?;
+    room.e2ee_manager().set_enabled(true);
+
+    // PlatformAudio держим до конца сессии: при уничтожении отключается аудиоподсистема.
+    // Без неё встреча продолжается, но без микрофона.
+    // Сообщения о старте копятся и уходят окну после `Connected`: пока встреча не открылась,
+    // окно их не показывает.
+    let mut notices: Vec<String> = Vec::new();
+    let audio = match PlatformAudio::new() {
+        Ok(audio) => Some(audio),
+        Err(error) => {
+            log::warn!("аудиоустройства недоступны: {error}");
+            notices.push("Аудиоустройства недоступны: списки устройств и вывод звука не работают".to_string());
+            None
+        }
+    };
+
+    // Идентификатор публикации трека микрофона: нет публикации — микрофон выключен.
+    // Публикуется только включённый микрофон: иначе вход делал две лишние переговорки —
+    // публикацию с немедленным снятием, на которых ломался ранний показ экрана.
+    let mut published: Option<TrackSid> = None;
+    let mut microphone: Option<String> = None;
+    let mut tract: Option<MicTract> = None;
+    let mut enhanced_noise_suppression = enhanced_noise_suppression_on;
+    // Уровень своего микрофона: тап обработанных кадров тракта и накопитель уровня.
+    let mut level_tap: Option<std::sync::mpsc::Receiver<Vec<i16>>> = None;
+    let mut level_meter = LevelMeter::default();
+    let mut level_sent = 0.0f32;
+    // Ошибки тракта приходят из его задачи: захват не открылся, устройство исчезло на ходу.
+    let (tract_failed_tx, mut tract_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    // Ошибки улучшенного шумоподавления: тракт продолжает работать на RNNoise.
+    let (enhanced_failed_tx, mut enhanced_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if microphone_on {
+        if let Err(error) = set_microphone(&room, &mut tract, microphone.clone(), enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, true).await {
+            log::warn!("микрофон: {error}");
+            notices.push(MICROPHONE_UNAVAILABLE.to_string());
+        }
+    }
+    sync_level_tap(&tract, false, &mut level_tap, &mut level_meter);
+
+    let _ = tx.send(UiEvent::Connected { room: target.room_name.clone() });
+    for notice in notices {
+        let _ = tx.send(UiEvent::Notice(notice));
+    }
+
+    let local = room.local_participant();
+    let local_identity = local.identity().to_string();
+    let local_name = local.name();
+    let mut speaking: HashSet<String> = HashSet::new();
+    let mut remote_rows: Vec<ParticipantRow> = Vec::new();
+    let mut output: Option<String> = None;
+    let mut recording: Option<Recorder> = None;
+    // Своё переподключение сервер показывает как выход и повторный вход остальных: пока оно
+    // идёт, их файлы не закрываются.
+    let mut reconnecting = false;
+    let mut recorders = Recorders::default();
+    let mut share: Option<ScreenShare> = None;
+    // Запуск показа идёт в стороне от цикла сессии: захватчик ждёт первый кадр, публикация —
+    // подтверждение сервера. Здесь ждёт его результат.
+    let (share_started_tx, mut share_started_rx) = mpsc::unbounded_channel();
+    let mut share_starting: Option<tokio::task::JoinHandle<()>> = None;
+    // «Прекратить», нажатое во время запуска: свежий показ останавливается, как только запустится.
+    let mut stop_share_when_started = false;
+    let mut viewer: Option<Viewer> = None;
+    let mut watch = Watch::default();
+    // Момент, когда выбор в «Смотрю» сбросится, если показывающий не вернётся после переподключения.
+    let mut choice_check_at: Option<tokio::time::Instant> = None;
+    // Сторож застоя кадров: предупреждение — раз за эпизод застоя.
+    let mut stall_logged = false;
+    // Момент последнего сигнала о подписке: развороты разводятся по тикам.
+    let mut last_sub_signal: Option<Instant> = None;
+    // Поток захвата сообщает сюда, когда показываемый монитор или окно исчезли.
+    let (capture_failed_tx, mut capture_failed_rx) = mpsc::unbounded_channel();
+    // Передатчик живёт, пока работает сессия: приёмник не закрывается, когда записи нет.
+    let (interrupted_tx, mut interrupted_rx) = mpsc::unbounded_channel();
+    let announcer = Announcer::start(&room);
+
+    let mut devices_tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + DEVICES_REFRESH, DEVICES_REFRESH);
+    let mut announce_tick = tokio::time::interval(ANNOUNCE);
+    // Журнал входящего звука: раз в INTERVAL по каждому чужому микрофону строка
+    // уровня debug о потерях, джиттере и сокрытиях (спека A1).
+    let mut sound_tick = tokio::time::interval(INTERVAL);
+    let mut level_tick = tokio::time::interval(LEVEL_TICK);
+    let mut sound_journal = Journal::default();
+    let mut devices_now = device_lists(audio.as_ref());
+    let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
+
+    macro_rules! send_participants {
+        () => {
+            let _ = tx.send(participants_event(
+                &local_identity,
+                &local_name,
+                published.is_some(),
+                &speaking,
+                &remote_rows,
+            ));
+        };
+    }
+    macro_rules! send_recorders {
+        () => {
+            let _ = tx.send(UiEvent::Recorders(recorders.names()));
+        };
+    }
+    // Задача приёма стартует, как только у выбранного экрана есть трек: событие о подписке
+    // могло прийти раньше выбора, и тогда второго события не будет.
+    macro_rules! sync_screens {
+        () => {
+            if let Some(track) = sync_subscriptions(&room, &watch, &mut last_sub_signal) {
+                if viewer.is_none() {
+                    viewer = Some(Viewer::start(track, frame.clone(), screen.clone(), repaint.clone()));
+                }
+            }
+        };
+    }
+    macro_rules! stop_viewing {
+        () => {
+            drop(viewer.take());
+            frame.clear();
+            screen.set(None);
+            cursor.clear();
+            let _ = tx.send(UiEvent::Watching(watch.identity().map(str::to_string)));
+        };
+    }
+    // Приём чужого экрана сбрасывается, но выбор и последний кадр остаются: показ того же
+    // показывающего может вернуться, а до смены выбора кадр стоит в области по спецификации.
+    macro_rules! detach_viewing {
+        () => {
+            drop(viewer.take());
+            if let Some(identity) = watch.identity() {
+                cursor.forget(identity);
+            }
+        };
+    }
+    // Смена выбора: кадр прежнего экрана не должен остаться на месте нового.
+    macro_rules! switch_watching {
+        () => {
+            drop(viewer.take());
+            frame.clear();
+            screen.set(None);
+            sync_screens!();
+            let _ = tx.send(UiEvent::Watching(watch.identity().map(str::to_string)));
+        };
+    }
+    macro_rules! end_share {
+        () => {
+            share = None;
+            let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+        };
+    }
+
+    let end = loop {
+        tokio::select! {
+            event = events.recv() => {
+                let event = match event {
+                    Some(event) => event,
+                    None => break End::Lost(CONNECTION_LOST.to_string()),
+                };
+                match event {
+                    RoomEvent::ConnectionStateChanged(state) => {
+                        let was_reconnecting = reconnecting;
+                        reconnecting = state == ConnectionState::Reconnecting;
+                        let _ = tx.send(UiEvent::ConnectionChanged(connection_state_text(state).to_string()));
+                        // Выбор в «Смотрю» держится после переподключения, только если показывающий
+                        // вернулся с экраном; проверка отложена — участники приходят не сразу.
+                        if state == ConnectionState::Connected && was_reconnecting {
+                            choice_check_at = Some(tokio::time::Instant::now() + CHOICE_GRACE);
+                        }
+                    }
+                    RoomEvent::ActiveSpeakersChanged { speakers } => {
+                        speaking = speakers.iter().map(|speaker| speaker.identity().to_string()).collect();
+                        send_participants!();
+                    }
+                    RoomEvent::Connected { participants_with_tracks } => {
+                        for (participant, publications) in participants_with_tracks {
+                            let identity = participant.identity().to_string();
+                            upsert_row(&mut remote_rows, &identity, &participant.name());
+                            for publication in publications {
+                                let active = !publication.is_muted();
+                                set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
+                                note_screen(&mut remote_rows, &identity, &publication);
+                            }
+                        }
+                        // Зритель вошёл, когда показ уже идёт: включаемся на него сразу,
+                        // как на новую демонстрацию.
+                        if !watch.is_watching_live(&remote_rows) {
+                            if let Some(row) = remote_rows.iter().find(|row| row.screen_on) {
+                                if watch.choose(Some(row.identity.clone()), &remote_rows) {
+                                    switch_watching!();
+                                }
+                            }
+                        }
+                        send_participants!();
+                    }
+                    RoomEvent::ParticipantConnected(participant) => {
+                        let identity = participant.identity().to_string();
+                        upsert_row(&mut remote_rows, &identity, &participant.name());
+                        if let Some(recording) = &mut recording {
+                            recording.joined(&identity, &participant.name());
+                        }
+                        send_participants!();
+                    }
+                    RoomEvent::ParticipantDisconnected(participant) => {
+                        let identity = participant.identity().to_string();
+                        // Показывающий вышел: приём сбрасывается, выбор и последний кадр остаются.
+                        if watch.identity() == Some(identity.as_str()) {
+                            detach_viewing!();
+                            // Показывающий вышел: образцы его курсора больше не нужны.
+                            cursor.forget(&identity);
+                        }
+                        remote_rows.retain(|row| row.identity != identity);
+                        speaking.remove(&identity);
+                        // Пишущий вышел: его индикатор больше не показывают.
+                        recorders.stopped(&identity);
+                        if let Some(recording) = &mut recording {
+                            recording.detach(&identity);
+                            // Пока переподключаемся сами, остальные на самом деле в комнате:
+                            // их файлы продолжаются, а пауза в них — тишина.
+                            if !reconnecting {
+                                recording.left(&identity);
+                            }
+                        }
+                        send_participants!();
+                        send_recorders!();
+                    }
+                    RoomEvent::TrackPublished { publication, participant } => {
+                        let active = !publication.is_muted();
+                        let identity = participant.identity().to_string();
+                        // После полного переподключения публикация может прийти раньше самого участника.
+                        upsert_row(&mut remote_rows, &identity, &participant.name());
+                        set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
+                        note_screen(&mut remote_rows, &identity, &publication);
+                        if publication.source() == TrackSource::Screenshare {
+                            // Новая публикация — новое поколение курсора: образцы прежнего
+                            // показа с их seq не должны блокировать пакеты нового.
+                            cursor.forget(&identity);
+                            if watch.identity() == Some(identity.as_str()) {
+                                // Зритель смотрел этот экран до переподключения или рестарта
+                                // показа: подписка возобновляется сразу.
+                                publication.set_subscribed(true);
+                            } else if !watch.is_watching_live(&remote_rows)
+                                && watch.choose(Some(identity.clone()), &remote_rows)
+                            {
+                                // Автопереключение: пока зритель не смотрит живой показ,
+                                // новая демонстрация включается сама.
+                                switch_watching!();
+                            }
+                        }
+                        send_participants!();
+                    }
+                    RoomEvent::TrackUnpublished { publication, participant } => {
+                        let identity = participant.identity().to_string();
+                        set_microphone_state(&mut remote_rows, &identity, publication.source(), false);
+                        if publication.source() == TrackSource::Screenshare {
+                            // Показывающий закончил показ: приём сбрасывается, выбор и последний
+                            // кадр остаются — рестарт показа возобновит приём по тому же выбору.
+                            set_screen_state(&mut remote_rows, &identity, None);
+                            if watch.identity() == Some(identity.as_str()) {
+                                detach_viewing!();
+                            }
+                        }
+                        if publication.source() == TrackSource::Microphone {
+                            if let Some(recording) = &mut recording {
+                                recording.detach(&identity);
+                            }
+                        }
+                        send_participants!();
+                    }
+                    RoomEvent::TrackMuted { publication, participant } => {
+                        let identity = participant.identity().to_string();
+                        set_microphone_state(&mut remote_rows, &identity, publication.source(), false);
+                        send_participants!();
+                    }
+                    RoomEvent::TrackUnmuted { publication, participant } => {
+                        let active = !publication.is_muted();
+                        let identity = participant.identity().to_string();
+                        set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
+                        send_participants!();
+                    }
+                    RoomEvent::LocalTrackPublished { publication, .. }
+                    | RoomEvent::LocalTrackRepublished { publication, .. }
+                        if publication.source() == TrackSource::Screenshare => {
+                        // После полного переподключения сервер выдаёт публикации новый идентификатор.
+                        if let Some(share) = &mut share {
+                            share.sid = publication.sid();
+                        }
+                        // Трек без показа — осиротевший запуск, прервавшийся сразу после публикации:
+                        // задача запуска отменена, и снять трек некому.
+                        if share.is_none() && share_starting.is_none() {
+                            let local = local.clone();
+                            let sid = publication.sid();
+                            tokio::spawn(async move {
+                                if let Err(error) = local.unpublish_track(&sid).await {
+                                    log::warn!("осиротевший трек экрана не снят: {error}");
+                                }
+                            });
+                        }
+                    }
+                    RoomEvent::LocalTrackPublished { publication, .. }
+                    | RoomEvent::LocalTrackRepublished { publication, .. }
+                        if publication.source() == TrackSource::Microphone => {
+                        published = Some(publication.sid());
+                        // Свой микрофон в запись идёт подпиской на обработанные кадры тракта:
+                        // там то, что ушло в эфир. Чтение живёт, пока трек опубликован.
+                        if let (Some(recording), Some(tract)) = (&mut recording, &tract) {
+                            if let Err(error) = recording.attach_local(tract.add_tap()) {
+                                log::warn!("запись своего микрофона: {error}");
+                            }
+                        }
+                    }
+                    RoomEvent::LocalTrackUnpublished { publication, .. }
+                        if publication.source() == TrackSource::Screenshare => {
+                        // При полном переподключении SDK сам снимает публикацию и публикует трек заново:
+                        // это не конец показа, захват продолжается.
+                        if !reconnecting && share.as_ref().is_some_and(|share| share.sid == publication.sid()) {
+                            end_share!();
+                        }
+                    }
+                    RoomEvent::LocalTrackUnpublished { publication, .. }
+                        if publication.source() == TrackSource::Microphone => {
+                        published = None;
+                        if let Some(recording) = &mut recording {
+                            recording.detach(&local_identity);
+                        }
+                    }
+                    RoomEvent::TrackSubscribed { track, publication, participant, .. } => {
+                        let identity = participant.identity().to_string();
+                        if publication.source() == TrackSource::Microphone {
+                            if let (Some(recording), RemoteTrack::Audio(track)) = (&mut recording, track) {
+                                recording.capture(&identity, track.rtc_track());
+                            }
+                        } else if publication.source() == TrackSource::Screenshare {
+                            if watch.identity() == Some(identity.as_str()) {
+                                // Приём уже мог стартовать сверкой подписок: повторный запуск
+                                // перервал бы идущие кадры.
+                                if let (None, RemoteTrack::Video(track)) = (&viewer, track) {
+                                    log::info!("экран {} получен: приём стартует", participant.name());
+                                    viewer = Some(Viewer::start(track, frame.clone(), screen.clone(), repaint.clone()));
+                                }
+                            } else if !publication.is_desired() {
+                                // Трек пришёл позже просьбы отписаться: подписка на него не действует.
+                                publication.set_subscribed(false);
+                            }
+                        }
+                    }
+                    RoomEvent::TrackUnsubscribed { publication, participant, .. } => {
+                        let identity = participant.identity().to_string();
+                        if publication.source() == TrackSource::Microphone {
+                            if let Some(recording) = &mut recording {
+                                recording.detach(&identity);
+                            }
+                        } else if publication.source() == TrackSource::Screenshare
+                            && watch.identity() == Some(identity.as_str())
+                        {
+                            log::info!("экран {} снят с приёма", participant.name());
+                            detach_viewing!();
+                        }
+                    }
+                    RoomEvent::TrackSubscriptionFailed { participant, track_sid, error } => {
+                        // Оформляется только экран, который выбрали: подписку на остальные клиент не заказывает.
+                        let screen = participant.get_track_publication(&track_sid);
+                        let is_screen = screen.is_some_and(|screen| screen.source() == TrackSource::Screenshare);
+                        if is_screen && watch.identity() == Some(participant.identity().as_str()) {
+                            let _ = tx.send(UiEvent::ScreenFailed { name: participant.name(), reason: error.to_string() });
+                            detach_viewing!();
+                        }
+                    }
+                    // После полного переподключения экран может не опубликоваться снова:
+                    // захвата без публикации не оставляем.
+                    RoomEvent::Reconnected => {
+                        if share.is_some() && !local_shares_screen(&local) {
+                            end_share!();
+                        }
+                    }
+                    RoomEvent::DataReceived { payload, topic, participant: Some(participant), .. } => {
+                        let identity = participant.identity().to_string();
+                        // Курсор показа: Lossy-пакет, устаревшие отбрасываются по seq.
+                        if topic.as_deref() == Some(cursor::TOPIC) {
+                            if let Some(sample) = cursor::parse(&payload) {
+                                if cursor.update(&identity, sample, Instant::now())
+                                    && watch.identity() == Some(identity.as_str())
+                                {
+                                    repaint.request_repaint_after(CURSOR_REPAINT);
+                                }
+                            }
+                        } else if let Some((signal, name)) =
+                            indicator::parse(topic.as_deref(), &payload, &participant.name())
+                        {
+                            match signal {
+                                Signal::Started => recorders.started(&identity, &name),
+                                Signal::Stopped => recorders.stopped(&identity),
+                            }
+                            send_recorders!();
+                        }
+                    }
+                    // Событие несёт тип из протокола; свой тип SDK получается из него через `Into`.
+                    RoomEvent::Disconnected { reason } => break disconnected_end(reason.into()),
+                    _ => {}
+                }
+            }
+            command = commands.recv() => {
+                let command = match command {
+                    Some(command) => command,
+                    None => break End::Left,
+                };
+                match command {
+                    SessionCommand::Leave => break End::Left,
+                    SessionCommand::SetMicrophone(on) => {
+                        // Включение во время переподключения публикует трек в мёртвую комнату:
+                        // после восстановления связи микрофон остаётся выключенным.
+                        let mut replaced = false;
+                        if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
+                            let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
+                        } else {
+                            match set_microphone(&room, &mut tract, microphone.clone(), enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, on).await {
+                                Ok(installed) => replaced = installed,
+                                Err(error) => {
+                                    log::warn!("микрофон: {error}");
+                                    let verb = if on { "включить" } else { "выключить" };
+                                    let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
+                                }
+                            }
+                        }
+                        sync_level_tap(&tract, replaced, &mut level_tap, &mut level_meter);
+                        send_participants!();
+                    }
+                    SessionCommand::SelectMicrophone(id) => {
+                        // Выбор запоминается даже при выключенном микрофоне: включение стартует
+                        // тракт на выбранном устройстве. С трактом — перезапуск захвата на ходу.
+                        if let Some(tract) = &tract {
+                            tract.switch_device(Some(id.clone()));
+                        }
+                        microphone = Some(id);
+                        devices_now = device_lists(audio.as_ref());
+                        let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
+                    }
+                    SessionCommand::SetEnhancedNoiseSuppression(on) => {
+                        enhanced_noise_suppression = on;
+                        if let Some(tract) = &tract {
+                            tract.set_enhanced_noise_suppression(on);
+                        }
+                    }
+                    SessionCommand::SelectOutput(id) => {
+                        let result = match &audio {
+                            None => Err(AUDIO_UNAVAILABLE.to_string()),
+                            Some(audio) => audio
+                                .switch_playout_device(&PlayoutDeviceId::from_unchecked_guid(&id))
+                                .map_err(|error| error.to_string()),
+                        };
+                        match result {
+                            Ok(()) => output = Some(id),
+                            Err(error) => {
+                                log::warn!("устройство вывода: {error}");
+                                let _ = tx.send(UiEvent::Notice(format!("Не удалось переключить устройство вывода: {error}")));
+                            }
+                        }
+                        devices_now = device_lists(audio.as_ref());
+                        let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
+                    }
+                    SessionCommand::StartRecording { parent } => {
+                        if recording.is_none() {
+                            match Recorder::start(&room, &remote_rows, &parent, &target.server_name, interrupted_tx.clone()) {
+                                Ok(recorder) => {
+                                    announcer.announce(Signal::Started);
+                                    // Момент старта — от него идёт таймер в окне (6.3).
+                                    let state =
+                                        RecordingState::Active { folder: recorder.folder().to_path_buf(), started_at: Instant::now() };
+                                    let _ = tx.send(UiEvent::Recording(state));
+                                    let mut recorder = recorder;
+                                    // Запись начинается при включённом микрофоне: подписывается
+                                    // на обработанные кадры тракта.
+                                    if let Some(tract) = &tract {
+                                        if let Err(error) = recorder.attach_local(tract.add_tap()) {
+                                            log::warn!("запись своего микрофона: {error}");
+                                        }
+                                    }
+                                    recording = Some(recorder);
+                                }
+                                Err(error) => {
+                                    log::warn!("запись не началась: {error}");
+                                    let _ = tx.send(UiEvent::Notice(format!("Не удалось начать запись: {error}")));
+                                }
+                            }
+                        }
+                    }
+                    SessionCommand::StopRecording => {
+                        if let Some(recorder) = recording.take() {
+                            announcer.announce(Signal::Stopped);
+                            stop_recording(recorder, &tx).await;
+                        }
+                    }
+                    SessionCommand::ListCaptureSources => {
+                        // Перечисление окон может занять время: оно идёт в стороне от цикла сессии.
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            let sources = tokio::task::spawn_blocking(capture::list_sources)
+                                .await
+                                .unwrap_or_else(|error| Err(error.to_string()));
+                            let _ = tx.send(UiEvent::CaptureSources(sources));
+                        });
+                    }
+                    SessionCommand::StartScreenShare { target } => {
+                        if let Some(active) = &share {
+                            // Показ уже идёт: окно получает ответ и не остаётся в «запускается».
+                            let _ = tx.send(UiEvent::Sharing(Sharing::Active(active.label.clone())));
+                        } else if share_starting.is_some() {
+                            // Запуск уже идёт: новое нажатие его не отменяет и второй не начинает.
+                            stop_share_when_started = false;
+                            let _ = tx.send(UiEvent::Sharing(Sharing::Starting));
+                        } else if room.connection_state() != ConnectionState::Connected {
+                            // Показ нельзя начать во время переподключения: трек ушёл бы в мёртвую комнату.
+                            let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+                            let _ = tx.send(UiEvent::Notice(format!("Не удалось начать показ экрана: {NOT_CONNECTED}")));
+                        } else {
+                            stop_share_when_started = false;
+                            let local = local.clone();
+                            let failed = capture_failed_tx.clone();
+                            let started_tx = share_started_tx.clone();
+                            let preview = PreviewSink::new(preview.clone(), preview_target.clone(), repaint.clone());
+                            share_starting = Some(tokio::spawn(async move {
+                                let _ = started_tx.send(ScreenShare::start(&local, target, failed, preview).await);
+                            }));
+                            let _ = tx.send(UiEvent::Sharing(Sharing::Starting));
+                        }
+                    }
+                    SessionCommand::StopScreenShare => {
+                        if let Some(started) = share.take() {
+                            stop_share(&room, started, &tx).await;
+                        } else if share_starting.is_some() {
+                            // Запуск ещё идёт: когда он закончится, свежий показ сразу остановится.
+                            stop_share_when_started = true;
+                            let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+                        }
+                    }
+                    SessionCommand::Watch(choice) => {
+                        if watch.choose(choice, &remote_rows) {
+                            switch_watching!();
+                        }
+                    }
+                }
+            }
+            error = tract_failed_rx.recv() => {
+                let error = match error {
+                    Some(error) => error,
+                    None => break End::Lost("тракт микрофона прервался без причины".to_string()),
+                };
+                log::warn!("тракт микрофона: {error}");
+                // Тракт уже остановлен: публикация без источника кадров — тишина в эфире.
+                // Тракт чистим безусловно: во время переподключения публикация могла быть
+                // снята SDK раньше смерти тракта.
+                if let Some(sid) = published.take() {
+                    let _ = room.local_participant().unpublish_track(&sid).await;
+                }
+                tract = None;
+                sync_level_tap(&tract, false, &mut level_tap, &mut level_meter);
+                let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
+                send_participants!();
+            }
+            error = enhanced_failed_rx.recv() => {
+                // Тракт продолжает работать на RNNoise; галочка выключается вместе с сообщением.
+                // Канал не закрывается: передатчик живёт до конца сессии.
+                let Some(error) = error else { continue };
+                log::warn!("улучшенное шумоподавление: {error}");
+                // DFN упал: локальный тумблер сбрасывается, как в обработчике команды, —
+                // иначе включение микрофона в этой же встрече поднимет тракт со старым true.
+                enhanced_noise_suppression = false;
+                let _ = tx.send(UiEvent::Notice(format!("Улучшенное шумоподавление недоступно: {error}")));
+                let _ = tx.send(UiEvent::EnhancedNoiseSuppression(false));
+            }
+            // Захват остановился сам: показываемый монитор или окно исчезли.
+            failed = capture_failed_rx.recv() => {
+                // Сообщение могло догнать уже остановленный или заменённый показ: номер показывает, чей поток его прислал.
+                let current = failed.filter(|failed| share.as_ref().is_some_and(|share| share.id() == failed.id));
+                if current.is_some()
+                    && let Some(started) = share.take()
+                {
+                    stop_share(&room, started, &tx).await;
+                    let _ = tx.send(UiEvent::Notice(SOURCE_GONE_NOTICE.to_string()));
+                }
+            }
+            // Запуск показа закончился в стороне: трек опубликован или захватчик отказал.
+            started = share_started_rx.recv() => {
+                share_starting = None;
+                match started {
+                    // «Прекратить» успело до запуска: свежий показ сразу останавливается.
+                    Some(Ok(started)) if stop_share_when_started => {
+                        stop_share_when_started = false;
+                        stop_share(&room, started, &tx).await;
+                    }
+                    Some(Ok(started)) => {
+                        let _ = tx.send(UiEvent::Sharing(Sharing::Active(started.label.clone())));
+                        share = Some(started);
+                    }
+                    Some(Err(text)) => {
+                        log::warn!("показ экрана не начался: {text}");
+                        let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+                        let _ = tx.send(UiEvent::ShareFailed { reason: text });
+                    }
+                    None => {}
+                }
+            }
+            // Писатель сам закончил запись: прервал из-за ошибки или упал. Файлы уже закрыты.
+            interrupted = interrupted_rx.recv() => {
+                // После перезапуска записи может догнать запоздалое сообщение прежнего писателя.
+                let stale = match (&interrupted, &recording) {
+                    (Some(interrupted), Some(recorder)) => {
+                        !interruption_is_current(&interrupted.folder, Some(recorder.folder()))
+                    }
+                    _ => false,
+                };
+                if stale {
+                    let folder = interrupted.map_or_else(String::new, |event| event.folder.display().to_string());
+                    log::warn!("запись в {folder} прервана уже после перезапуска: сообщение устарело");
+                    continue;
+                }
+                let active = recording.take();
+                let (reason, folder) = match interrupted {
+                    Some(interrupted) => (interrupted.reason, interrupted.folder),
+                    None => {
+                        log::error!("писатель записи остановился без сообщения");
+                        (
+                            InterruptReason::WriteError,
+                            active.map_or_else(PathBuf::new, |recorder| recorder.folder().to_path_buf()),
+                        )
+                    }
+                };
+                announcer.announce(Signal::Stopped);
+                let _ = tx.send(UiEvent::Recording(RecordingState::Finished(folder.clone())));
+                let _ = tx.send(UiEvent::Notice(interruption_notice(reason, &folder)));
+            }
+            _ = devices_tick.tick() => {
+                let lists = device_lists(audio.as_ref());
+                if lists != devices_now {
+                    devices_now = lists;
+                    let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
+                }
+                // Экраны выравниваются: потерянная подписка на показ запрашивается вновь.
+                sync_screens!();
+                // Сторож застоя кадров: подписка держится, поэтому пауза — это сеть или
+                // сервер; приём восстанавливается ICE и повтором ключевого кадра, развороты
+                // подписки сами по себе приём не возвращают. Предупреждение — раз за эпизод.
+                let idle = frame.idle();
+                let stalled = frames_stalled(idle, watch.is_watching_live(&remote_rows), WATCH_STALL);
+                if stalled && !stall_logged {
+                    log::warn!("кадры экрана не идут более {} с: приём должен восстановиться сам", WATCH_STALL.as_secs());
+                    stall_logged = true;
+                } else if !stalled {
+                    stall_logged = false;
+                }
+            }
+            // Показывающий не вернулся за отведённое время после переподключения.
+            _ = tokio::time::sleep_until(choice_check_at.unwrap_or_else(tokio::time::Instant::now)), if choice_check_at.is_some() => {
+                choice_check_at = None;
+                if watch.reconnected(&remote_rows) {
+                    stop_viewing!();
+                }
+            }
+            // Повтор сообщает о записи тем, кто вошёл позже или переподключился.
+            _ = announce_tick.tick() => {
+                if recording.is_some() {
+                    announcer.announce(Signal::Started);
+                }
+            }
+            // Журнал входящего звука: статистику не достали (ошибка, тайм-аут) — строка
+            // просто не пишется, встрече это не мешает.
+            _ = sound_tick.tick() => {
+                sound_journal.log(&room).await;
+            }
+            // Уровень своего микрофона: окно показывает его в поповере устройств.
+            _ = level_tick.tick() => {
+                let level = drain_level(level_tap.as_ref(), &mut level_meter);
+                if level != level_sent {
+                    level_sent = level;
+                    let _ = tx.send(UiEvent::MicLevel(level));
+                }
+            }
+        }
+    };
+
+    // Запись закрывается до выхода из комнаты: участники успевают получить «запись остановлена».
+    let mut notice = match end {
+        End::Left => String::new(),
+        End::Lost(notice) => notice,
+    };
+    if let Some(recorder) = recording.take() {
+        announcer.announce(Signal::Stopped);
+        let folder = recorder.folder().to_path_buf();
+        if let Err(error) = recorder.stop().await {
+            log::warn!("запись: {error}");
+            if notice.is_empty() {
+                notice = format!("Запись остановлена с ошибкой: {error}");
+            }
+        } else {
+            // Запись закрылась до выхода: тост уходит раньше `Left`, когда окно ещё в комнате,
+            // но рисуется уже в лобби — отступ тостов выбирается при отрисовке по `in_room()` (решение 23).
+            let _ = tx.send(UiEvent::NoticeFolder { text: recording_stopped_notice(&folder), folder });
+        }
+    }
+    // Показ экрана снимается до выхода из комнаты; захват останавливается вместе с показом.
+    if let Some(share) = share.take() {
+        if let Err(error) = share.stop(&room).await {
+            log::debug!("показ экрана не снят при выходе: {error}");
+        }
+    }
+    // Идущий запуск показа останавливается; осиротевший после публикации трек снимается
+    // обработчиком события о публикации.
+    if let Some(starting) = share_starting.take() {
+        starting.abort();
+    }
+    drop(viewer.take());
+    frame.clear();
+    screen.set(None);
+    announcer.finish(ANNOUNCE_FLUSH).await;
+    let _ = room.close().await;
+    drop(audio);
+    let _ = tx.send(UiEvent::Left { notice });
+    Ok(())
+}
+
+/// Чем закончилась встреча.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum End {
+    /// Участник вышел сам.
+    Left,
+    /// Соединение оборвалось и не восстановилось; в значении — сообщение для окна.
+    Lost(String),
+}
+
+pub(crate) fn disconnected_end(reason: DisconnectReason) -> End {
+    if reason == DisconnectReason::ClientInitiated {
+        return End::Left;
+    }
+    // Всё остальное — не по воле участника: обрыв сети, закрытие или удаление комнаты LiveKit,
+    // например после перезапуска сервера. Комната kiotalk вечная, для участника это один обрыв.
+    log::warn!("отключён от комнаты: {reason:?}");
+    End::Lost(CONNECTION_LOST.to_string())
+}
+
+fn connection_state_text(state: ConnectionState) -> &'static str {
+    match state {
+        ConnectionState::Connected => CONNECTION_CONNECTED,
+        ConnectionState::Reconnecting => "Переподключение…",
+        ConnectionState::Disconnected => "Отключено",
+    }
+}
+
