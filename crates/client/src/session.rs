@@ -5,6 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod indicator;
+pub(crate) mod recorder;
+pub(crate) mod stats;
+
 use anyhow::Context;
 use kiotalk_core::link::Link;
 use kiotalk_core::recording::InterruptReason;
@@ -19,13 +23,13 @@ use tokio::sync::mpsc;
 use crate::{
     api,
     mic_tract::MicTract,
-    audio_stats::{Journal, INTERVAL},
     devices::LevelMeter,
-    recording_indicator::{self, Recorders, Signal},
-    recorder::Recorder,
     screen_capture::{self, CaptureTarget, NOT_CONNECTED, ScreenShare},
     screen_cursor::{self, CursorState},
     screen_view::{LatestFrame, PreviewSink, ScreenTarget, Viewer, Watch},
+    session::indicator::{Recorders, Signal},
+    session::recorder::Recorder,
+    session::stats::{Journal, INTERVAL},
 };
 
 /// Так часто обновляется список устройств: так подхватываются наушники, подключённые во встрече.
@@ -703,7 +707,7 @@ async fn run(
                                 }
                             }
                         } else if let Some((signal, name)) =
-                            recording_indicator::parse(topic.as_deref(), &payload, &participant.name())
+                            indicator::parse(topic.as_deref(), &payload, &participant.name())
                         {
                             match signal {
                                 Signal::Started => recorders.started(&identity, &name),
@@ -1075,7 +1079,7 @@ impl Announcer {
         let participant = room.local_participant();
         let task = tokio::spawn(async move {
             while let Some(signal) = queued.recv().await {
-                let packet = recording_indicator::message(signal, &participant.name());
+                let packet = indicator::message(signal, &participant.name());
                 if let Err(error) = participant.publish_data(packet).await {
                     log::warn!("сообщение о записи не ушло: {error}");
                 }
