@@ -3,6 +3,7 @@ mod app;
 mod capture;
 mod connect_screen;
 mod cursor_sender;
+mod dialogs;
 mod devices;
 mod dfn;
 mod link_check;
