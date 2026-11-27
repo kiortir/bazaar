@@ -1,4 +1,5 @@
 //! Каталог сцен «экран × состояние» и общий прогон (спека, разделы 3 и 6).
+pub(crate) mod connect;
 pub(crate) mod servers;
 
 use crate::ui::visual::accept::{no_overlaps, report, text_boxes, text_fits_container, within_viewport};
@@ -22,6 +23,7 @@ pub(crate) struct Scene {
 pub(crate) fn inventory() -> Vec<Scene> {
     let mut scenes = Vec::new();
     scenes.extend(servers::inventory());
+    scenes.extend(connect::inventory());
     scenes
 }
 
@@ -65,6 +67,14 @@ mod tests {
     #[test]
     fn visual_servers_scenes() {
         for scene in inventory().iter().filter(|s| s.name.starts_with("servers_")) {
+            run_scene(scene);
+        }
+    }
+
+    /// Все сцены экрана connect («Добавить сервер» и проверка ссылки).
+    #[test]
+    fn visual_connect_scenes() {
+        for scene in inventory().iter().filter(|s| s.name.starts_with("connect_")) {
             run_scene(scene);
         }
     }

@@ -34,11 +34,16 @@ pub(crate) struct VisualHarness {
 
 impl VisualHarness {
     /// Собирает харнесс сцены: вьюпорт, DPI 1.0, тема. Отрисовка — `draw`.
+    // «почему»: тема ставится через `context_setup`, а не после сборки: харнесс
+    // прогоняет кадр инициализации ещё до возврата из билдера, и тема, поставленная
+    // после, опаздывала бы — первый кадр рисуется с запасными шрифтами egui, где
+    // фирменных семейств нет вовсе (явный `FontId` с ними падает на глифе).
     pub(crate) fn scene(scene: &'static str, draw: Box<dyn FnMut(&mut egui::Ui) + 'static>) -> Self {
-        let mut inner = egui_kittest::Harness::new_ui(draw);
-        inner.set_size(VIEWPORT);
-        inner.set_pixels_per_point(1.0);
-        crate::ui::theme::install(&inner.ctx);
+        let inner = egui_kittest::Harness::builder()
+            .with_size(VIEWPORT)
+            .with_pixels_per_point(1.0)
+            .with_context_setup(crate::ui::theme::install)
+            .build_ui(draw);
         Self { inner, scene }
     }
 
@@ -103,6 +108,15 @@ impl VisualHarness {
         let mut old = golden_dir();
         old.push(format!("{}.old.png", self.scene));
         let _ = std::fs::remove_file(&old);
+        // Bless-режим после перезаписи эталона возвращает Ok, но может оставить
+        // диф рядом с ним: мусор рядом с эталонами не храним (в ветке ошибки эти
+        // файлы уже переехали в temp, так что удаление повторно безопасно).
+        let mut stray_new = golden_dir();
+        stray_new.push(format!("{}.new.png", self.scene));
+        let _ = std::fs::remove_file(&stray_new);
+        let mut stray_diff = golden_dir();
+        stray_diff.push(format!("{}.diff.png", self.scene));
+        let _ = std::fs::remove_file(&stray_diff);
         assert!(report.is_empty(), "{report}");
     }
 }
@@ -123,6 +137,13 @@ mod tests {
             "smoke_scene",
             Box::new(|ui| {
                 ui.label("привет, приёмка");
+                // Явный `FontId` с фирменным семейством: тема обязана стоять ещё до
+                // кадра инициализации харнесса, иначе глифов Golos не будет.
+                ui.label(
+                    egui::RichText::new("Тяжёлая проверка шрифта")
+                        .font(egui::FontId::new(18.0, crate::ui::theme::heavy_family())),
+                );
+                ui.heading("Хединг на главном слое");
             }),
         );
         harness.run();

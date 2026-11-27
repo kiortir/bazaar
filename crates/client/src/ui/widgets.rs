@@ -59,23 +59,28 @@ pub fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 /// Поле ввода с подписью 13 px над ним; фон поля — `FIELD`, радиус 6.
 pub fn field(ui: &mut egui::Ui, label: &str, hint: Option<&str>, id_salt: &str, value: &mut String) -> egui::Response {
-    ui.label(RichText::new(label).small().color(theme::TEXT_TERTIARY));
-    let response = ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(hint.unwrap_or_default().to_owned())
-            .id_salt(id_salt)
-            .text_color(theme::TEXT)
-            // Своя рамка вместо стандартной: фон `FIELD` и радиус 6 по сетке 7.3.
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::FIELD)
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(8, 6)),
-            )
-            // Поле на всю ширину: из доступного вычитаются внутренние поля рамки (8 + 8),
-            // иначе внешняя рамка вылезает за отведённое место.
-            .desired_width(ui.available_width() - 16.0),
-    );
+    let label_response = ui.label(RichText::new(label).small().color(theme::TEXT_TERTIARY));
+    let response = ui
+        .add(
+            egui::TextEdit::singleline(value)
+                .hint_text(hint.unwrap_or_default().to_owned())
+                .id_salt(id_salt)
+                .text_color(theme::TEXT)
+                // Своя рамка вместо стандартной: фон `FIELD` и радиус 6 по сетке 7.3.
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::FIELD)
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6)),
+                )
+                // Поле на всю ширину: из доступного вычитаются внутренние поля рамки (8 + 8),
+                // иначе внешняя рамка вылезает за отведённое место.
+                .desired_width(ui.available_width() - 16.0),
+        )
+        // Подпись над полем — его доступное имя: поля без подсказки («Ссылка на
+        // сервер», секрет и адрес в диалоге 5.6) иначе недостижимы для экранного
+        // диктора и не проходят проверку доступности приёмки.
+        .labelled_by(label_response.id);
     // Своя рамка поля перекрывает штатное кольцо фокуса, поэтому рисуем его сами:
     // 2 px слоновой кости по 7.6, вровень с радиусом поля.
     if response.has_focus() {
