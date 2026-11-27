@@ -18,6 +18,8 @@ mod tests;
 
 use std::sync::Arc;
 
+use livekit::prelude::PlatformAudio;
+
 use kiotalk_core::link::Link;
 use tokio::sync::mpsc;
 
@@ -266,11 +268,18 @@ pub enum UiEvent {
 }
 
 /// Берёт токен у сервиса по секрету ссылки и проводит встречу. Всё в одной tokio-задаче.
+/// `audio` — общее платформенное аудио приложения (`App::shared_audio`): сессия пользуется
+/// им по `Arc` и не роняет — teardown инстанса отключает аудиоподсистему целиком.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "стартовая задача сессии собирает разрозненные параметры запуска; сворачивать их в struct — отдельный шаг"
+)]
 pub fn spawn(
     target: Target,
     name: String,
     microphone_on: bool,
     enhanced_noise_suppression_on: bool,
+    audio: Option<Arc<PlatformAudio>>,
     sink: SessionSink,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
     rt: &tokio::runtime::Handle,
@@ -323,6 +332,7 @@ pub fn spawn(
             &target,
             microphone_on,
             enhanced_noise_suppression_on,
+            audio,
             sink,
             commands,
         )

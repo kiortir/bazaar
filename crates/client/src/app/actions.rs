@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use kiotalk_core::link::Link;
 
 use crate::api::ApiError;
+use crate::audio::devices::LobbyAudio;
 use crate::session::{self, SessionCommand, SessionSink, Sharing, Target};
 use crate::share::capture::CaptureTarget;
 use crate::ui::screens::connect::check::LinkCheck;
@@ -20,8 +21,8 @@ use crate::ui::screens::servers::{Servers, ServersAction, Status};
 use super::{App, EXIT_GRACE, Screen, ServerView};
 
 impl App {
-    /// Вход в комнату из лобби (8.6): лобби бросает аудио и опрос, сессия берёт токен
-    /// и подключается; комната откроется с `UiEvent::Connected`.
+    /// Вход в комнату из лобби (8.6): лобби останавливает тракт и опрос, сессия берёт
+    /// токен и подключается; комната откроется с `UiEvent::Connected`.
     pub(crate) fn join_room(&mut self) {
         let Screen::Server(state) = &mut self.screen else {
             return;
@@ -39,8 +40,14 @@ impl App {
         // Сообщение о прошлой встрече при входе в комнату снимается.
         lobby.exit_notice = None;
         lobby.poll.stop();
-        // Тракт микрофона и платформенное аудио лобби больше не нужны: сессия откроет свои.
-        drop(lobby.audio.take());
+        // Тракт лобби останавливается — микрофон комнаты откроет свой. Платформенное аудио
+        // не роняется (одно на приложение, см. `App::shared_audio`): сессия пользуется им
+        // по `Arc` — teardown инстанса отключает подсистему целиком, и лобби виснет
+        // на следующем запросе устройств (инцидент 2026-11-27).
+        let audio = lobby.audio.as_ref().and_then(LobbyAudio::audio);
+        if let Some(lobby_audio) = lobby.audio.as_mut() {
+            lobby_audio.stop_tract();
+        }
         let target = Target {
             link: state.link.clone(),
             server_name: state.info.server.name.clone(),
@@ -68,6 +75,7 @@ impl App {
             self.settings.name.clone(),
             self.settings.microphone_on,
             self.settings.enhanced_noise_suppression_on,
+            audio,
             sink,
             receiver,
             self.rt.handle(),

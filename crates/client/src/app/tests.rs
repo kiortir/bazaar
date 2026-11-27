@@ -88,6 +88,8 @@ fn app() -> App {
         connect: None,
         pending_link: None,
         choice: DeviceChoice::default(),
+        shared_audio: None,
+        audio_failed: false,
         toasts: Toasts::default(),
         window: None,
         exit_by: None,
@@ -114,7 +116,7 @@ fn app_in_lobby() -> App {
     let mut app = app();
     let audio = {
         let _guard = app.rt.enter();
-        LobbyAudio::start(false, false)
+        LobbyAudio::start(false, false, None)
     };
     app.screen = Screen::Server(ServerState {
         link: link(),

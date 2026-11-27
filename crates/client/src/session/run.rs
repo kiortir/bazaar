@@ -46,6 +46,7 @@ pub(crate) async fn run(
     target: &Target,
     microphone_on: bool,
     enhanced_noise_suppression_on: bool,
+    audio: Option<std::sync::Arc<PlatformAudio>>,
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
 ) -> anyhow::Result<()> {
@@ -79,19 +80,16 @@ pub(crate) async fn run(
         .context("не удалось подключиться к серверу")?;
     room.e2ee_manager().set_enabled(true);
 
-    // PlatformAudio держим до конца сессии: при уничтожении отключается аудиоподсистема.
-    // Без неё встреча продолжается, но без микрофона.
+    // Платформенное аудио приходит из приложения (`App::shared_audio`, одно на всё
+    // приложение) и переживает сессию: ронять его здесь нельзя — teardown отключает
+    // аудиоподсистему целиком, и лобби зависает на следующем запросе устройств
+    // (инцидент 2026-11-27). Без неё встреча продолжается, но без микрофона.
     // Сообщения о старте копятся и уходят окну после `Connected`: пока встреча не открылась,
     // окно их не показывает.
     let mut notices: Vec<String> = Vec::new();
-    let audio = match PlatformAudio::new() {
-        Ok(audio) => Some(audio),
-        Err(error) => {
-            log::warn!("аудиоустройства недоступны: {error}");
-            notices.push("Аудиоустройства недоступны: списки устройств и вывод звука не работают".to_string());
-            None
-        }
-    };
+    if audio.is_none() {
+        notices.push("Аудиоустройства недоступны: списки устройств и вывод звука не работают".to_string());
+    }
 
     // Идентификатор публикации трека микрофона: нет публикации — микрофон выключен.
     // Публикуется только включённый микрофон: иначе вход делал две лишние переговорки —
@@ -169,7 +167,7 @@ pub(crate) async fn run(
     let mut sound_tick = tokio::time::interval(INTERVAL);
     let mut level_tick = tokio::time::interval(LEVEL_TICK);
     let mut sound_journal = Journal::default();
-    let mut devices_now = device_lists(audio.as_ref());
+    let mut devices_now = device_lists(audio.as_deref());
     let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
 
     macro_rules! send_participants {
@@ -527,7 +525,7 @@ pub(crate) async fn run(
                             tract.switch_device(Some(id.clone()));
                         }
                         microphone = Some(id);
-                        devices_now = device_lists(audio.as_ref());
+                        devices_now = device_lists(audio.as_deref());
                         let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
                     }
                     SessionCommand::SetEnhancedNoiseSuppression(on) => {
@@ -550,7 +548,7 @@ pub(crate) async fn run(
                                 let _ = tx.send(UiEvent::Notice(format!("Не удалось переключить устройство вывода: {error}")));
                             }
                         }
-                        devices_now = device_lists(audio.as_ref());
+                        devices_now = device_lists(audio.as_deref());
                         let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
                     }
                     SessionCommand::StartRecording { parent } => {
@@ -721,7 +719,7 @@ pub(crate) async fn run(
                 let _ = tx.send(UiEvent::Notice(interruption_notice(reason, &folder)));
             }
             _ = devices_tick.tick() => {
-                let lists = device_lists(audio.as_ref());
+                let lists = device_lists(audio.as_deref());
                 if lists != devices_now {
                     devices_now = lists;
                     let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
@@ -811,7 +809,6 @@ pub(crate) async fn run(
     screen.set(None);
     announcer.finish(ANNOUNCE_FLUSH).await;
     let _ = room.close().await;
-    drop(audio);
     let _ = tx.send(UiEvent::Left { notice });
     Ok(())
 }

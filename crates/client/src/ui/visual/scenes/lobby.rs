@@ -99,7 +99,7 @@ fn lobby_mic_check_with_level_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     let mut state = Lobby::new(
         "Штаб".into(),
         default_room(),
-        LobbyAudio::start(false, false),
+        LobbyAudio::start(false, false, None),
         "Дима".into(),
     );
     state.participants.push(participant("a", "Анна", true));

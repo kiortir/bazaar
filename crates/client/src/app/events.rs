@@ -184,9 +184,10 @@ impl App {
     }
 
     /// Войти не удалось (8.6): неверная ссылка уводит с сервера — она больше не ведёт
-    /// никуда; прочий отказ остаётся в лобби под кнопкой, брошенное на входе аудио
-    /// строится заново (микрофон в настройках не менялся), а остановленный на входе
-    /// опрос начинается по расписанию с начала — он продолжается, пока открыто лобби (8.5).
+    /// никуда; прочий отказ остаётся в лобби под кнопкой, остановленный на входе тракт
+    /// строится заново (платформенное аудио общее, пересборка `LobbyAudio` подсистему
+    /// не трогает), а опрос начинается по расписанию с начала — он продолжается, пока
+    /// открыто лобби (8.5).
     fn join_failed(&mut self, error: JoinError) {
         if matches!(error, JoinError::InvalidLink) {
             let link = match &self.screen {
@@ -199,12 +200,9 @@ impl App {
         if !on_lobby {
             return;
         }
-        // Аудио лобби при входе было брошено: без пересборки — «Микрофон выключен».
-        let audio_gone = matches!(
-            &self.screen,
-            Screen::Server(state) if matches!(&state.view, ServerView::Lobby(lobby) if lobby.audio.is_none())
-        );
-        let audio = audio_gone.then(|| self.lobby_audio());
+        // Тракт лобби остановлен на входе: строим заново поверх того же платформенного аудио
+        // (до borrow экрана — lobby_audio занимает self целиком).
+        let audio = self.lobby_audio();
         let Screen::Server(state) = &mut self.screen else {
             return;
         };
@@ -214,9 +212,7 @@ impl App {
         lobby.joining = false;
         lobby.join_error = Some(error);
         lobby.poll = Poll::start(Instant::now());
-        if let Some(audio) = audio {
-            lobby.audio = Some(audio);
-        }
+        lobby.audio = Some(audio);
     }
 
     /// Встреча закончилась. После подтверждённого закрытия окна окно закрывается. Обрыв связи

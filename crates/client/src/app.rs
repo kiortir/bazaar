@@ -1,5 +1,6 @@
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -117,6 +118,13 @@ pub struct App {
     /// Выбор устройств: селекты лобби и комнаты пишут его, вход в комнату применяет
     /// к сессии. Живёт до закрытия приложения и в `config.toml` не пишется (решение 10).
     choice: DeviceChoice,
+    /// Платформенное аудио — одно на всё приложение: его получают лобби и сессия комнаты
+    /// по `Arc`, и его нельзя ронять — при уничтожении инстанса livekit отключает
+    /// аудиоподсистему целиком, и следующий запрос устройств зависает навсегда
+    /// (инцидент 2026-11-27, «вис при выходе из комнаты»).
+    shared_audio: Option<Arc<livekit::prelude::PlatformAudio>>,
+    /// Аудиоподсистема не открылась: дальше не пробуем до перезапуска приложения.
+    audio_failed: bool,
     /// Короткие уведомления внизу слева.
     toasts: Toasts,
     /// Применённый вид окна: команды шлются только при смене экрана.
@@ -171,6 +179,8 @@ impl App {
             connect: None,
             pending_link: None,
             choice: DeviceChoice::default(),
+            shared_audio: None,
+            audio_failed: false,
             toasts: Toasts::default(),
             window: None,
             exit_by: None,
@@ -257,16 +267,45 @@ impl App {
         }
     }
 
-    /// Аудио лобби: тракт и платформенное аудио стартуют в tokio-контексте. Выбор
-    /// устройств восстанавливается — он живёт, пока открыто приложение (решение 10).
-    fn lobby_audio(&mut self) -> LobbyAudio {
+    /// Платформенное аудио: создаётся один раз на всё приложение. `None` — подсистема
+    /// не открылась (причина в журнале); повторов до перезапуска нет.
+    fn platform_audio(&mut self) -> Option<Arc<livekit::prelude::PlatformAudio>> {
+        if self.audio_failed {
+            return None;
+        }
+        if let Some(audio) = &self.shared_audio {
+            return Some(Arc::clone(audio));
+        }
         let _guard = self.rt.enter();
-        let mut audio = LobbyAudio::start(self.settings.microphone_on, self.settings.enhanced_noise_suppression_on);
-        audio.select_microphone(self.choice.microphone.clone());
-        audio.select_output(self.choice.output.clone());
+        match livekit::prelude::PlatformAudio::new() {
+            Ok(audio) => {
+                log::info!("аудиоподсистема запущена");
+                Some(Arc::new(audio))
+            }
+            Err(error) => {
+                log::warn!("аудиоустройства недоступны: {error}");
+                self.audio_failed = true;
+                None
+            }
+        }
+    }
+
+    /// Аудио лобби: тракт стартует в tokio-контексте поверх общего платформенного аудио.
+    /// Выбор устройств восстанавливается — он живёт, пока открыто приложение (решение 10).
+    fn lobby_audio(&mut self) -> LobbyAudio {
+        let audio = self.platform_audio();
+        // Guard держим до конца start: тракт спавнит задачи из текущего контекста.
+        let _guard = self.rt.enter();
+        let mut lobby = LobbyAudio::start(
+            self.settings.microphone_on,
+            self.settings.enhanced_noise_suppression_on,
+            audio,
+        );
+        lobby.select_microphone(self.choice.microphone.clone());
+        lobby.select_output(self.choice.output.clone());
         // Не переключившееся устройство (исчезло) из выбора уходит: выбор — то, что звучит.
-        self.choice = audio.choice.clone();
-        audio
+        self.choice = lobby.choice.clone();
+        lobby
     }
 
     fn send_command(&mut self, command: SessionCommand) {
