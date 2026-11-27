@@ -8,8 +8,8 @@ use kiotalk_core::link::Link;
 use kiotalk_core::settings::{RememberedServer, Settings};
 
 use crate::api::ApiError;
-use crate::theme;
-use crate::widgets::{button, link_button, primary_button, server_badge, status_row};
+use crate::ui::theme;
+use crate::ui::widgets::{button, link_button, primary_button, server_badge, status_row};
 
 /// Действие пользователя на экране «Ваших серверов».
 #[derive(Clone, Debug, PartialEq, Eq)]

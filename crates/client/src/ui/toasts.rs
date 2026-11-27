@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::theme;
+use crate::ui::theme;
 
 /// Тост живёт на экране, потом исчезает.
 const LIVE: Duration = Duration::from_millis(3600);
@@ -121,7 +121,7 @@ impl Toasts {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(egui::RichText::new(text.as_str()).color(theme::TEXT.gamma_multiply(alpha)));
                                     // «Перейти» — только у тостов с папкой (решение 23).
-                                    if folder.is_some() && crate::widgets::link_button(ui, JUMP).clicked() {
+                                    if folder.is_some() && crate::ui::widgets::link_button(ui, JUMP).clicked() {
                                         jump = folder.clone();
                                     }
                                 });

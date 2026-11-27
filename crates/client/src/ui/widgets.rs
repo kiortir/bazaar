@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use crate::theme;
+use crate::ui::theme;
 use egui::{Color32, FontId, RichText, Sense, Stroke, StrokeKind, WidgetText};
 
 /// Кнопка-действие («Войти», «Создать»): слоновая кость, тёмный текст, радиус 10.

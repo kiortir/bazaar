@@ -16,7 +16,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::audio::tract::MicTract;
 use crate::session::Device;
-use crate::widgets::frame_level;
+use crate::ui::widgets::frame_level;
 
 /// Выбор устройств участника. `None` — системное устройство по умолчанию.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

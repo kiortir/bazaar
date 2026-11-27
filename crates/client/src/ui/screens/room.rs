@@ -4,20 +4,22 @@
 //! Сети экран не касается: состояние комнаты пишут события сессии (машина состояний окна),
 //! экран только сообщает о намерениях пользователя — `RoomAction`.
 
+pub(crate) mod dialogs;
+
 use std::sync::Arc;
 use std::time::Instant;
 
 use kiotalk_core::screen;
 
 use crate::api::RoomInfo;
-use crate::dialogs::{self, DialogAction, SourcePicker};
+use crate::ui::screens::room::dialogs::{DialogAction, SourcePicker};
 use crate::share::capture::CaptureTarget;
 use crate::share::cursor::{CursorState, CursorView};
 use crate::share::view::{LatestFrame, ScreenTarget};
 use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingState, Sharing};
-use crate::shell::{self, Occupant, ShellAction};
-use crate::theme;
-use crate::widgets::{self, Icon, Tone};
+use crate::ui::screens::shell::{self, Occupant, ShellAction};
+use crate::ui::theme;
+use crate::ui::widgets::{self, Icon, Tone};
 
 /// Идентификатор панели управления.
 const DOCK_ID: &str = "room-dock";

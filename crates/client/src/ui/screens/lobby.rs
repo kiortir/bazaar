@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::api::{ApiParticipant, RoomInfo};
 use crate::audio::devices::LobbyAudio;
 use crate::session::JoinError;
-use crate::shell;
+use crate::ui::screens::shell;
 
 /// Расписание опроса: сразу при открытии лобби и раз в 5 секунд (8.5).
 pub struct Poll {
@@ -126,7 +126,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
         egui::Panel::left(shell::SIDEBAR_ID)
             .resizable(false)
             .exact_size(shell::SIDEBAR_WIDTH)
-            .frame(egui::Frame::new().fill(crate::theme::SIDEBAR).inner_margin(egui::Margin::same(8)))
+            .frame(egui::Frame::new().fill(crate::ui::theme::SIDEBAR).inner_margin(egui::Margin::same(8)))
             .show(ui, |ui| {
                 let shown = shell::show_sidebar(
                     ui,
@@ -159,14 +159,14 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
                     "{} · {} {} в комнате",
                     state.room.name,
                     count,
-                    crate::widgets::plural(count, "человек", "человека", "человек"),
+                    crate::ui::widgets::plural(count, "человек", "человека", "человек"),
                 );
-                ui.label(egui::RichText::new(caption).small().color(crate::theme::TEXT_SECONDARY));
+                ui.label(egui::RichText::new(caption).small().color(crate::ui::theme::TEXT_SECONDARY));
             });
         });
 
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(crate::theme::MAIN).inner_margin(egui::Margin::same(24)))
+        .frame(egui::Frame::new().fill(crate::ui::theme::MAIN).inner_margin(egui::Margin::same(24)))
         .show(ui, |ui| main_area(ui, state, &mut actions));
 
     actions
@@ -206,7 +206,7 @@ fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyA
     // Аватары участников в ряд.
     ui.horizontal(|ui| {
         for participant in &state.participants {
-            crate::widgets::avatar(ui, &participant.name, &participant.identity, 48.0);
+            crate::ui::widgets::avatar(ui, &participant.name, &participant.identity, 48.0);
         }
     });
     ui.add_space(12.0);
@@ -216,7 +216,7 @@ fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyA
 
     // «Присоединиться»: во время входа недоступна, рядом спиннер (решение 7).
     let join = ui.horizontal(|ui| {
-        let response = crate::widgets::primary_button_on(ui, JOIN, !state.joining);
+        let response = crate::ui::widgets::primary_button_on(ui, JOIN, !state.joining);
         if state.joining {
             ui.spinner();
         }
@@ -229,8 +229,8 @@ fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyA
     // Отказ входа под кнопкой (8.6); у повторяемых отказов рядом «Повторить».
     if let Some(error) = &state.join_error {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(error.text()).small().color(crate::theme::RED));
-            if error.retryable() && crate::widgets::link_button(ui, "Повторить").clicked() {
+            ui.label(egui::RichText::new(error.text()).small().color(crate::ui::theme::RED));
+            if error.retryable() && crate::ui::widgets::link_button(ui, "Повторить").clicked() {
                 actions.push(LobbyAction::Join);
             }
         });
@@ -238,7 +238,7 @@ fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyA
 
     // Сообщение после конца встречи (8: «Запись не закрылась при выходе») — в лобби под кнопкой.
     if let Some(notice) = &state.exit_notice {
-        ui.label(egui::RichText::new(notice.as_str()).small().color(crate::theme::RED));
+        ui.label(egui::RichText::new(notice.as_str()).small().color(crate::ui::theme::RED));
     }
 
     ui.add_space(16.0);
@@ -251,15 +251,15 @@ fn people_line(ui: &mut egui::Ui, state: &Lobby) {
     ui.horizontal(|ui| {
         // Части строки рисуются вплотную: запятая и показ экрана продолжают счёт.
         ui.spacing_mut().item_spacing.x = 0.0;
-        let secondary = egui::RichText::new(count_line(count)).small().color(crate::theme::TEXT_SECONDARY);
+        let secondary = egui::RichText::new(count_line(count)).small().color(crate::ui::theme::TEXT_SECONDARY);
         match state.participants.iter().find(|participant| participant.screen_on) {
             Some(sharer) => {
                 ui.label(secondary);
-                ui.label(egui::RichText::new(", ").small().color(crate::theme::TEXT_SECONDARY));
+                ui.label(egui::RichText::new(", ").small().color(crate::ui::theme::TEXT_SECONDARY));
                 ui.label(
                     egui::RichText::new(format!("{} показывает экран", sharer.name))
                         .small()
-                        .color(crate::theme::BLUE),
+                        .color(crate::ui::theme::BLUE),
                 );
             }
             None => {
@@ -277,7 +277,7 @@ fn count_line(count: usize) -> String {
         format!(
             "В комнате {} {}",
             count,
-            crate::widgets::plural(count, "человек", "человека", "человек")
+            crate::ui::widgets::plural(count, "человек", "человека", "человек")
         )
     }
 }
@@ -306,7 +306,7 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
                 actions,
             );
         } else {
-            ui.label(egui::RichText::new(MICROPHONE_OFF).small().color(crate::theme::TEXT_TERTIARY));
+            ui.label(egui::RichText::new(MICROPHONE_OFF).small().color(crate::ui::theme::TEXT_TERTIARY));
         }
         device_select(
             ui,
@@ -319,7 +319,7 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
         // Ширина шкалы по прототипу: узкая полоска рядом с селектами.
         ui.scope(|ui| {
             ui.set_max_width(140.0);
-            crate::widgets::level_bar(ui, level, microphone_on);
+            crate::ui::widgets::level_bar(ui, level, microphone_on);
         });
     });
 }
@@ -333,7 +333,7 @@ fn device_select(
     action: &mut dyn FnMut(&str) -> LobbyAction,
     actions: &mut Vec<LobbyAction>,
 ) {
-    let button = crate::widgets::button(ui, caption);
+    let button = crate::ui::widgets::button(ui, caption);
     egui::Popup::from_toggle_button_response(&button).show(|ui| {
         ui.set_min_width(200.0);
         for device in devices {
@@ -343,7 +343,7 @@ fn device_select(
                 // Галочка у выбранного рисуется фигурами: глиф «✓» не гарантирован в гарнитуре.
                 if selected {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    crate::widgets::check_mark(ui.painter(), rect.center(), crate::theme::IVORY);
+                    crate::ui::widgets::check_mark(ui.painter(), rect.center(), crate::ui::theme::IVORY);
                 }
                 if item.clicked() {
                     actions.push(action(&device.id));

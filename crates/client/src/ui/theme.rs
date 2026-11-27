@@ -4,7 +4,7 @@ use egui::epaint::text::VariationCoords;
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, FontTweak, TextStyle, Visuals};
 
 /// Вариативный Golos Text (OFL): начертания задаются осью `wght`.
-const GOLOS_TEXT: &[u8] = include_bytes!("../assets/fonts/GolosText[wght].ttf");
+const GOLOS_TEXT: &[u8] = include_bytes!("../../assets/fonts/GolosText[wght].ttf");
 
 pub const WINDOW: Color32 = Color32::from_rgb(0x11, 0x12, 0x14);
 pub const SIDEBAR: Color32 = Color32::from_rgb(0x17, 0x18, 0x1B);

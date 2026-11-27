@@ -11,16 +11,16 @@ use kiotalk_core::{
 use tokio::sync::mpsc;
 
 use crate::api::{ApiError, Created, ServerInfo};
-use crate::connect_screen::{Connect, ConnectAction};
+use crate::ui::screens::connect::{Connect, ConnectAction};
 use crate::audio::devices::{DeviceChoice, LobbyAudio};
-use crate::dialogs::{self, ExitQuestion};
-use crate::link_check::LinkCheck;
-use crate::lobby_screen::{Lobby, LobbyAction, Poll};
-use crate::room_screen::{Room, RoomAction, RoomMedia};
+use crate::ui::screens::room::dialogs::{self, ExitQuestion};
+use crate::ui::screens::connect::check::LinkCheck;
+use crate::ui::screens::lobby::{Lobby, LobbyAction, Poll};
+use crate::ui::screens::room::{Room, RoomAction, RoomMedia};
 use crate::share::capture::CaptureTarget;
-use crate::servers_screen::{Servers, ServersAction, Status};
+use crate::ui::screens::servers::{Servers, ServersAction, Status};
 use crate::session::{self, CONNECTION_CONNECTED, JoinError, RecordingState, SessionCommand, SessionSink, Sharing, Target, UiEvent};
-use crate::toasts::{self, Toasts};
+use crate::ui::toasts::{self, Toasts};
 
 /// Столько окно ждёт выхода из встречи после подтверждения: не отпустила — закрывается и так.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
@@ -116,7 +116,7 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: egui::Context) -> Self {
-        crate::theme::install(&ctx);
+        crate::ui::theme::install(&ctx);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -1115,12 +1115,12 @@ impl eframe::App for App {
         let mut lobby_actions = Vec::new();
         let mut room_actions = Vec::new();
         match &mut self.screen {
-            Screen::Servers(state) => servers_actions = crate::servers_screen::show(ui, state, &self.settings),
-            Screen::Connect(state) => connect_actions = crate::connect_screen::show(ui, &ctx, state, &self.settings),
+            Screen::Servers(state) => servers_actions = crate::ui::screens::servers::show(ui, state, &self.settings),
+            Screen::Connect(state) => connect_actions = crate::ui::screens::connect::show(ui, &ctx, state, &self.settings),
             Screen::Server(state) => match &mut state.view {
-                ServerView::Lobby(lobby) => lobby_actions = crate::lobby_screen::show(ui, &ctx, lobby),
+                ServerView::Lobby(lobby) => lobby_actions = crate::ui::screens::lobby::show(ui, &ctx, lobby),
                 ServerView::Room(view) => {
-                    room_actions = crate::room_screen::show(ui, &ctx, view);
+                    room_actions = crate::ui::screens::room::show(ui, &ctx, view);
                     // «Что показать» рисуется поверх комнаты; «Показывать» отдаёт источник.
                     if let Some(target) = dialogs::show_what_to_show(&ctx, &mut view.picker) {
                         room_actions.push(RoomAction::StartScreenShare(target));
@@ -1183,14 +1183,14 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use crate::api::{ApiParticipant, RoomInfo, ServerBrief};
-    use crate::connect_screen::{Connect, CreateServer};
+    use crate::ui::screens::connect::{Connect, CreateServer};
     use crate::audio::devices::DeviceChoice;
-    use crate::dialogs::{ExitQuestion, Picker};
-    use crate::link_check::LinkCheck;
-    use crate::lobby_screen::{Lobby, LobbyAction};
-    use crate::room_screen::RoomAction;
+    use crate::ui::screens::room::dialogs::{ExitQuestion, Picker};
+    use crate::ui::screens::connect::check::LinkCheck;
+    use crate::ui::screens::lobby::{Lobby, LobbyAction};
+    use crate::ui::screens::room::RoomAction;
     use crate::share::capture::{CaptureKind, CaptureTarget};
-    use crate::servers_screen::{Servers, ServersAction, Status};
+    use crate::ui::screens::servers::{Servers, ServersAction, Status};
     use crate::session::{JoinError, ParticipantRow};
     use kiotalk_core::settings::RememberedServer;
 
@@ -1878,11 +1878,11 @@ mod tests {
             ..Default::default()
         };
         ctx.run_ui(input.clone(), |ui| {
-            let _ = crate::connect_screen::show(ui, &ctx, &mut connect, &Settings::default());
+            let _ = crate::ui::screens::connect::show(ui, &ctx, &mut connect, &Settings::default());
         })
         .drop_without_applying_deltas();
         let mut output = ctx.run_ui(input, |ui| {
-            let _ = crate::connect_screen::show(ui, &ctx, &mut connect, &Settings::default());
+            let _ = crate::ui::screens::connect::show(ui, &ctx, &mut connect, &Settings::default());
         });
         let shapes: Vec<_> = output.shapes.drain(..).collect();
         output.drop_without_applying_deltas();

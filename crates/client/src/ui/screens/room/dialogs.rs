@@ -6,8 +6,8 @@
 
 use crate::share::capture::{CaptureKind, CaptureTarget};
 use crate::session::Device;
-use crate::theme;
-use crate::widgets::{self, check_mark, checkbox, level_bar, primary_button_on};
+use crate::ui::theme;
+use crate::ui::widgets::{self, check_mark, checkbox, level_bar, primary_button_on};
 
 const LOADING: &str = "Собираем список мониторов и окон…";
 const CANCEL: &str = "Отмена";

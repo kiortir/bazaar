@@ -8,8 +8,8 @@
 
 use crate::api::{ApiParticipant, RoomInfo};
 use crate::session::ParticipantRow;
-use crate::theme;
-use crate::widgets::{self, avatar_ring, mic_off_icon, server_badge, speaking_ring};
+use crate::ui::theme;
+use crate::ui::widgets::{self, avatar_ring, mic_off_icon, server_badge, speaking_ring};
 
 /// Идентификатор и ширина сайдбара (7.3).
 pub const SIDEBAR_ID: &str = "lobby-sidebar";
@@ -364,7 +364,7 @@ pub fn show_user_popover(anchor: &egui::Response, chrome: &mut Chrome) -> Vec<Sh
                 if save.clicked() {
                     actions.push(ShellAction::SaveName(draft.trim().to_owned()));
                 }
-                if crate::widgets::small_button(ui, CANCEL).clicked() {
+                if crate::ui::widgets::small_button(ui, CANCEL).clicked() {
                     actions.push(ShellAction::CancelName);
                 }
             });

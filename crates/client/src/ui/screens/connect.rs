@@ -6,6 +6,8 @@
 //! машина состояний (задача 10); ответы возвращаются в `LinkCheck::set_result` и в поля
 //! диалога `busy`/`failed`.
 
+pub(crate) mod check;
+
 use std::time::Instant;
 
 use egui::RichText;
@@ -13,9 +15,9 @@ use kiotalk_core::link::{Link, service_base};
 use kiotalk_core::settings::Settings;
 
 use crate::api::{ApiError, ServerInfo};
-use crate::link_check::{LinkCheck, LinkState};
-use crate::theme;
-use crate::widgets::{button, field, link_button, server_badge, status_row};
+use crate::ui::screens::connect::check::{LinkCheck, LinkState};
+use crate::ui::theme;
+use crate::ui::widgets::{button, field, link_button, server_badge, status_row};
 
 /// Действие пользователя на экране «Добавить сервер».
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,7 +237,7 @@ pub fn show(
                 let enter = (link_response.has_focus() || name_response.has_focus())
                     && ctx.input(|i| i.key_pressed(egui::Key::Enter));
                 // Кнопка доступна, когда ссылка признана и имя проходит проверку.
-                if crate::widgets::primary_button_on(ui, ENTER, join_available(state)).clicked() || enter {
+                if crate::ui::widgets::primary_button_on(ui, ENTER, join_available(state)).clicked() || enter {
                     try_join(state, &mut actions);
                 }
                 if button(ui, CREATE_SERVER).clicked() {
@@ -365,7 +367,7 @@ fn show_create(ui: &mut egui::Ui, state: &mut Connect, actions: &mut Vec<Connect
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // «Создать» недоступна, пока запрос идёт.
-                if crate::widgets::primary_button_on(ui, CREATE, !create.busy).clicked() {
+                if crate::ui::widgets::primary_button_on(ui, CREATE, !create.busy).clicked() {
                     submit_pressed = true;
                 }
                 if button(ui, CANCEL).clicked() {

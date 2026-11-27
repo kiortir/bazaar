@@ -12,18 +12,9 @@
 mod api;
 mod app;
 mod audio;
-mod connect_screen;
-mod dialogs;
-mod link_check;
-mod lobby_screen;
-mod room_screen;
 mod session;
-mod servers_screen;
 mod share;
-mod shell;
-mod theme;
-mod toasts;
-mod widgets;
+mod ui;
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
