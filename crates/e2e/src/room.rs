@@ -115,6 +115,23 @@ impl Member {
         })
     }
 
+    /// Ждёт `Participants`, где список удовлетворяет `pred`; в значении — список.
+    ///
+    /// # Panics
+    ///
+    /// Паникует по тайм-ауту с дампом неподошедших событий.
+    pub fn participants_where(
+        &mut self,
+        what: &str,
+        timeout: Duration,
+        pred: impl Fn(&[ParticipantRow]) -> bool,
+    ) -> Vec<ParticipantRow> {
+        self.expect(what, timeout, |event| match event {
+            UiEvent::Participants(rows) if pred(rows) => Some(rows.clone()),
+            _ => None,
+        })
+    }
+
     /// Ждёт `Recording`; в значении — состояние записи.
     pub fn recording(&mut self) -> RecordingState {
         self.expect("Recording", Duration::from_secs(10), |event| match event {
@@ -123,10 +140,58 @@ impl Member {
         })
     }
 
-    /// Ждёт `Sharing`; в значении — состояние показа.
-    pub fn sharing(&mut self) -> Sharing {
-        self.expect("Sharing", Duration::from_secs(20), |event| match event {
-            UiEvent::Sharing(sharing) => Some(sharing.clone()),
+    /// Ждёт `Recorders` с подходящим списком; в значении — кто пишет встречу.
+    ///
+    /// # Panics
+    ///
+    /// Паникует по тайм-ауту с дампом неподошедших событий.
+    pub fn recorders_where(&mut self, what: &str, timeout: Duration, pred: impl Fn(&[String]) -> bool) -> Vec<String> {
+        self.expect(what, timeout, |event| match event {
+            UiEvent::Recorders(names) if pred(names) => Some(names.clone()),
+            _ => None,
+        })
+    }
+
+    /// Ждёт `NoticeFolder`; в значении — папка с файлами записи.
+    pub fn notice_folder(&mut self) -> std::path::PathBuf {
+        self.expect("NoticeFolder", Duration::from_secs(15), |event| match event {
+            UiEvent::NoticeFolder { folder, .. } => Some(folder.clone()),
+            _ => None,
+        })
+    }
+
+    /// Ждёт уровень микрофона выше `threshold`; в значении — уровень.
+    ///
+    /// # Panics
+    ///
+    /// Паникует по тайм-ауту: тон не доходит до индикатора.
+    pub fn mic_level_above(&mut self, threshold: f32) -> f32 {
+        self.expect("MicLevel выше порога", Duration::from_secs(10), |event| match event {
+            UiEvent::MicLevel(level) if *level > threshold => Some(*level),
+            _ => None,
+        })
+    }
+
+    /// Ждёт `Sharing::Active`; в значении — подпись показа.
+    pub fn sharing_active(&mut self) -> String {
+        self.expect("Sharing::Active", Duration::from_secs(25), |event| match event {
+            UiEvent::Sharing(Sharing::Active(label)) => Some(label.clone()),
+            _ => None,
+        })
+    }
+
+    /// Ждёт `Sharing::Idle`.
+    pub fn sharing_idle(&mut self) {
+        self.expect("Sharing::Idle", Duration::from_secs(15), |event| match event {
+            UiEvent::Sharing(Sharing::Idle) => Some(()),
+            _ => None,
+        });
+    }
+
+    /// Ждёт `Watching`; в значении — чей экран смотрят.
+    pub fn watching(&mut self) -> Option<String> {
+        self.expect("Watching", Duration::from_secs(15), |event| match event {
+            UiEvent::Watching(identity) => Some(identity.clone()),
             _ => None,
         })
     }

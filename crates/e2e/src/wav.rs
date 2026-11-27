@@ -63,6 +63,25 @@ pub fn parse(bytes: &[u8]) -> Result<Sound, String> {
     Ok(Sound { rate, samples })
 }
 
+/// Читает все WAV папки записи; нечитаемые файлы пропускаются: content-check смотрит
+/// на то, что разобралось.
+#[must_use]
+pub fn read_folder(folder: &std::path::Path) -> Vec<(std::path::PathBuf, Sound)> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "wav"))
+        .filter_map(|path| {
+            let bytes = std::fs::read(&path).ok()?;
+            let sound = parse(&bytes).ok()?;
+            Some((path, sound))
+        })
+        .collect()
+}
+
 impl Sound {
     /// Длительность дорожки.
     #[must_use]

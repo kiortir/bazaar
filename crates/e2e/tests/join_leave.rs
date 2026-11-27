@@ -30,7 +30,7 @@ fn join_server_join_room_leave_room() {
 
     member.cmd(SessionCommand::Leave);
     let notice = member.left();
-    assert!(notice.is_empty(), "самостоятельный выход без заметок: {notice}");
+    assert_eq!(notice, "", "самостоятельный выход без заметок: {notice}");
 
     // Остаток очереди: чистый выход не оставляет ни обрывов, ни отказов.
     for event in member.drain() {
