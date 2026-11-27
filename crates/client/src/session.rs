@@ -355,7 +355,7 @@ async fn run(
             notices.push(MICROPHONE_UNAVAILABLE.to_string());
         }
     }
-    sync_level_tap(&tract, &mut level_tap, &mut level_meter);
+    sync_level_tap(&tract, false, &mut level_tap, &mut level_meter);
 
     let _ = tx.send(UiEvent::Connected { room: target.room_name.clone() });
     for notice in notices {
@@ -727,16 +727,20 @@ async fn run(
                     SessionCommand::SetMicrophone(on) => {
                         // Включение во время переподключения публикует трек в мёртвую комнату:
                         // после восстановления связи микрофон остаётся выключенным.
+                        let mut replaced = false;
                         if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
                             let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
-                        } else if let Err(error) =
-                            set_microphone(&room, &mut tract, microphone.clone(), enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, on).await
-                        {
-                            log::warn!("микрофон: {error}");
-                            let verb = if on { "включить" } else { "выключить" };
-                            let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
+                        } else {
+                            match set_microphone(&room, &mut tract, microphone.clone(), enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, on).await {
+                                Ok(installed) => replaced = installed,
+                                Err(error) => {
+                                    log::warn!("микрофон: {error}");
+                                    let verb = if on { "включить" } else { "выключить" };
+                                    let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
+                                }
+                            }
                         }
-                        sync_level_tap(&tract, &mut level_tap, &mut level_meter);
+                        sync_level_tap(&tract, replaced, &mut level_tap, &mut level_meter);
                         send_participants!();
                     }
                     SessionCommand::SelectMicrophone(id) => {
@@ -867,7 +871,7 @@ async fn run(
                     let _ = room.local_participant().unpublish_track(&sid).await;
                 }
                 tract = None;
-                sync_level_tap(&tract, &mut level_tap, &mut level_meter);
+                sync_level_tap(&tract, false, &mut level_tap, &mut level_meter);
                 let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
                 send_participants!();
             }
@@ -1006,8 +1010,8 @@ async fn run(
                 notice = format!("Запись остановлена с ошибкой: {error}");
             }
         } else {
-            // Запись закрылась до выхода: тост с папкой — окно к этому моменту уже в лобби
-            // или на «Ваших серверах» (решение 23).
+            // Запись закрылась до выхода: тост уходит раньше `Left`, когда окно ещё в комнате,
+            // но рисуется уже в лобби — отступ тостов выбирается при отрисовке по `in_room()` (решение 23).
             let _ = tx.send(UiEvent::NoticeFolder { text: recording_stopped_notice(&folder), folder });
         }
     }
@@ -1135,18 +1139,30 @@ fn drain_level(tap: Option<&std::sync::mpsc::Receiver<Vec<i16>>>, meter: &mut Le
 }
 
 /// Тап уровня следует за трактом: у нового тракта новый тап, без тракта тапа нет и накопитель
-/// сброшен. Вызывается после каждой смены тракта.
-fn sync_level_tap(tract: &Option<MicTract>, tap: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>, meter: &mut LevelMeter) {
-    match tract {
-        Some(tract) => {
-            if tap.is_none() {
-                *tap = Some(tract.add_tap());
-            }
-        }
-        None => {
-            *tap = None;
-            *meter = LevelMeter::default();
-        }
+/// сброшен. `replaced` — тракт заменён новым при живом тапе (републикация микрофона после
+/// снятия): прежний тап смотрит на брошенный тракт и кадров больше не приносит. Вызывается
+/// после каждой смены тракта.
+fn sync_level_tap(tract: &Option<MicTract>, replaced: bool, tap: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>, meter: &mut LevelMeter) {
+    level_tap_follows(tract.is_some(), replaced, tap, meter, || {
+        tract.as_ref().expect("тракт есть: тап открывается у него").add_tap()
+    });
+}
+
+/// Ядро «тап следует за трактом» без самого тракта (настоящий тракт для теста требует захват
+/// аудиоустройства): тап переоткрывается, когда его нет или когда тракт заменён (`replaced`);
+/// без тракта тапа нет, накопитель сброшен.
+fn level_tap_follows(
+    has_tract: bool,
+    replaced: bool,
+    tap: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>,
+    meter: &mut LevelMeter,
+    open: impl FnOnce() -> std::sync::mpsc::Receiver<Vec<i16>>,
+) {
+    if !has_tract {
+        *tap = None;
+        *meter = LevelMeter::default();
+    } else if replaced || tap.is_none() {
+        *tap = Some(open());
     }
 }
 
@@ -1292,8 +1308,9 @@ fn set_microphone_state(rows: &mut [ParticipantRow], identity: &str, source: Tra
     }
 }
 
-/// Публикует или снимает трек микрофона. Трек создаётся из собственного тракта
-/// (`MicTract`): встроенная обработка SDK выключена, обработка — в тракте.
+/// Публикует или снимает трек микрофона; `Ok(true)` — установлен новый тракт (републикация
+/// микрофона после снятия): прежний брошен, тапу уровня нужен новый. Трек создаётся из
+/// собственного тракта (`MicTract`): встроенная обработка SDK выключена, обработка — в тракте.
 async fn set_microphone(
     room: &Room,
     tract: &mut Option<MicTract>,
@@ -1303,8 +1320,8 @@ async fn set_microphone(
     enhanced_failures: &tokio::sync::mpsc::UnboundedSender<String>,
     published: &mut Option<TrackSid>,
     on: bool,
-) -> Result<(), String> {
-    match (on, published.clone()) {
+) -> Result<bool, String> {
+    let installed = match (on, published.clone()) {
         (true, None) => {
             let new_tract = MicTract::start(device, enhanced_noise_suppression, failures.clone(), enhanced_failures.clone())?;
             let track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
@@ -1321,15 +1338,17 @@ async fn set_microphone(
             };
             *tract = Some(new_tract);
             *published = Some(publication.sid());
+            true
         }
         (false, Some(sid)) => {
             room.local_participant().unpublish_track(&sid).await.map_err(|error| error.to_string())?;
             *tract = None;
             *published = None;
+            false
         }
-        _ => {}
-    }
-    Ok(())
+        _ => false,
+    };
+    Ok(installed)
 }
 
 /// Параметры публикации микрофона. DTX выключен: в тишине кодировщик работает и посылает,
@@ -1568,6 +1587,32 @@ mod tests {
         let level = (0..200).map(|_| drain_level(Some(&tap), &mut meter)).last().expect("200 опросов");
         assert_eq!(level, 0.0, "без кадров уровень спадает до нуля, а не замирает");
         assert_eq!(drain_level(None, &mut LevelMeter::default()), 0.0, "тапа нет — микрофон выключен");
+    }
+
+    #[test]
+    fn replaced_tract_reopens_the_tap_while_the_old_one_is_set() {
+        // Републикация микрофона после снятия: старый тракт брошен (отправитель его тапа умер),
+        // но тап в `Some` — синхронизация обязана переоткрыть его у нового тракта.
+        let (old_frames, old_tap) = std::sync::mpsc::channel::<Vec<i16>>();
+        drop(old_frames);
+        let mut tap = Some(old_tap);
+        let mut meter = LevelMeter::default();
+        let (new_frames, new_tap) = std::sync::mpsc::channel::<Vec<i16>>();
+        level_tap_follows(true, true, &mut tap, &mut meter, || new_tap);
+        let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
+        new_frames.send(loud).unwrap();
+        assert!(drain_level(tap.as_ref(), &mut meter) > 0.9, "новый тап приносит кадры нового тракта");
+    }
+
+    #[test]
+    fn unchanged_tract_keeps_its_tap() {
+        // Без замены живой тап остаётся: новый не открывается.
+        let (frames, tap_rx) = std::sync::mpsc::channel::<Vec<i16>>();
+        let mut tap = Some(tap_rx);
+        let mut meter = LevelMeter::default();
+        level_tap_follows(true, false, &mut tap, &mut meter, || panic!("живой тап не переоткрывается"));
+        frames.send(vec![0i16; 480]).unwrap();
+        assert_eq!(drain_level(tap.as_ref(), &mut meter), 0.0, "кадр тишины — уровень нулевой, тап прежний");
     }
 
     #[test]

@@ -293,10 +293,10 @@ fn occupant_rows(ui: &mut egui::Ui, occupants: &[Occupant<'_>]) {
             ui.add_space(8.0);
             // У выключенного микрофона кольца не бывает (6.1).
             let ring = speaking_ring(ui.ctx(), "side-speaking", occupant.identity, occupant.speaking && occupant.microphone_on);
-            avatar_ring(ui, occupant.name, occupant.identity, 20.0, ring, theme::SIDEBAR);
-            ui.label(egui::RichText::new(occupant.name).size(12.0));
+            avatar_ring(ui, occupant.name, occupant.identity, 24.0, ring, theme::SIDEBAR);
+            ui.label(egui::RichText::new(occupant.name).size(13.0));
             if occupant.is_self {
-                ui.label(egui::RichText::new("(вы)").size(12.0).color(theme::TEXT_TERTIARY));
+                ui.label(egui::RichText::new("(вы)").size(13.0).color(theme::TEXT_TERTIARY));
             }
             if !occupant.microphone_on {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());

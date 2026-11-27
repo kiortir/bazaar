@@ -112,13 +112,15 @@ impl LobbyAudio {
     /// Стартует тракт с выбранным микрофоном и открывает тап. Не открылся — причина
     /// в журнале, лобби остаётся без тракта до следующего входа в комнату.
     fn start_tract(&mut self, enhanced: bool) {
+        // Свежий флаг на каждый запуск: запоздалый отказ прежнего тракта сбрасывает свой
+        // флаг, а не флаг нового — живой тракт не числится выключенным.
+        self.alive = Arc::new(AtomicBool::new(true));
         // Отказы тракта и улучшенного шумоподавления читает задача на текущем runtime.
         let (failures, failures_rx) = tokio::sync::mpsc::unbounded_channel();
         let (enhanced_failures, enhanced_failures_rx) = tokio::sync::mpsc::unbounded_channel();
         log_failures(failures_rx, enhanced_failures_rx, Arc::clone(&self.alive));
         match MicTract::start(self.choice.microphone.clone(), enhanced, failures, enhanced_failures) {
             Ok(tract) => {
-                self.alive.store(true, Ordering::Relaxed);
                 self.tap = Some(tract.add_tap());
                 self.tract = Some(tract);
             }

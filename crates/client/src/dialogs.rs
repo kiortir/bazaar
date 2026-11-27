@@ -321,12 +321,13 @@ fn kind_heading(kind: CaptureKind) -> &'static str {
 pub fn show_exit_question(ctx: &egui::Context, question: ExitQuestion) -> Option<bool> {
     let mut answer = None;
     let response = egui::Modal::new(egui::Id::unique("room-exit-question")).show(ctx, |ui| {
-        // «Узкий» диалог: 460 px; кнопки — как у вопроса «Забыть сервер».
+        // «Узкий» диалог: 460 px, как у вопроса «Забыть сервер»; кнопки — «Отмена» и
+        // подтверждающая (основная).
         ui.set_min_width(460.0);
         ui.label(egui::RichText::new(question.ask()).font(egui::FontId::new(18.0, theme::heavy_family())));
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::button(ui, question.confirm()).clicked() {
+            if primary_button_on(ui, question.confirm(), true).clicked() {
                 answer = Some(true);
             }
             if widgets::button(ui, CANCEL).clicked() {
