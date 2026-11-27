@@ -79,9 +79,10 @@ pub struct Lobby {
     pub join_error: Option<JoinError>,
     /// `None` только в тестах: живое лобби всегда держит тракт.
     pub audio: Option<LobbyAudio>,
-    /// Черновик поповера «Имя»; `None` — закрыт.
-    pub name_draft: Option<String>,
-    pub menu_open: bool,
+    /// Состояние сайдбара между кадрами — меню сервера и черновик имени (`shell::Chrome`).
+    pub chrome: shell::Chrome,
+    /// Сообщение после конца встречи (8: «Запись не закрылась при выходе»); `None` — его нет.
+    pub exit_notice: Option<String>,
 }
 
 impl Lobby {
@@ -97,8 +98,8 @@ impl Lobby {
             joining: false,
             join_error: None,
             audio: Some(audio),
-            name_draft: None,
-            menu_open: false,
+            chrome: shell::Chrome::default(),
+            exit_notice: None,
         }
     }
 }
@@ -110,21 +111,42 @@ const MICROPHONE_OFF: &str = "Микрофон выключен";
 
 /// Рисует лобби: сайдбар (`shell.rs`), шапку над основной областью и саму основную область.
 pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<LobbyAction> {
+    // Контекст сайдбару больше не нужен — поповеры сами читают его из откликов;
+    // параметр остаётся, чтобы машина состояний звала экран одинаково.
+    let _ = ctx;
     let mut actions = Vec::new();
 
-    // Данные сайдбара дублируют поля состояния: контракт `shell::show_sidebar` принимает
-    // их отдельными аргументами, поэтому на кадр они копируются.
-    let server_name = state.server_name.clone();
-    let room = state.room.clone();
-    let participants = state.participants.clone();
-
-    egui::Panel::left(shell::SIDEBAR_ID)
-        .resizable(false)
-        .exact_size(shell::SIDEBAR_WIDTH)
-        .frame(egui::Frame::new().fill(crate::theme::SIDEBAR).inner_margin(egui::Margin::same(8)))
-        .show(ui, |ui| {
-            actions.extend(shell::show_sidebar(ui, ctx, &server_name, &room, &participants, false, state));
-        });
+    // Сайдбар (shell.rs): поля состояния расходятся на отдельные ссылки, ничего не копируется;
+    // из них сайдбар меняет только `chrome`.
+    {
+        let Lobby { server_name, room, participants, user_name, chrome, .. } = state;
+        let occupants: Vec<shell::Occupant<'_>> = participants.iter().map(shell::Occupant::from).collect();
+        // Индикатор показа на строке комнаты в лобби даёт список участников сервиса (как в шаге 2).
+        let flags = shell::RoomFlags { active: false, screen_on: participants.iter().any(|participant| participant.screen_on), recording: false };
+        egui::Panel::left(shell::SIDEBAR_ID)
+            .resizable(false)
+            .exact_size(shell::SIDEBAR_WIDTH)
+            .frame(egui::Frame::new().fill(crate::theme::SIDEBAR).inner_margin(egui::Margin::same(8)))
+            .show(ui, |ui| {
+                let shown = shell::show_sidebar(
+                    ui,
+                    shell::Server { name: server_name.as_str(), room: &*room },
+                    &occupants,
+                    flags,
+                    shell::StatusLine::NotInRoom,
+                    user_name,
+                    chrome,
+                );
+                // Действия сайдбара — действия лобби; клик по строке комнаты и здесь входит в комнату.
+                actions.extend(shown.into_iter().map(|action| match action {
+                    shell::ShellAction::CopyLink => LobbyAction::CopyLink,
+                    shell::ShellAction::ExitServer => LobbyAction::ExitServer,
+                    shell::ShellAction::RoomRow => LobbyAction::RoomRow,
+                    shell::ShellAction::SaveName(name) => LobbyAction::SaveName(name),
+                    shell::ShellAction::CancelName => LobbyAction::CancelName,
+                }));
+            });
+    }
 
     egui::Panel::top(shell::HEADER_ID)
         .resizable(false)
@@ -212,6 +234,11 @@ fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyA
                 actions.push(LobbyAction::Join);
             }
         });
+    }
+
+    // Сообщение после конца встречи (8: «Запись не закрылась при выходе») — в лобби под кнопкой.
+    if let Some(notice) = &state.exit_notice {
+        ui.label(egui::RichText::new(notice.as_str()).small().color(crate::theme::RED));
     }
 
     ui.add_space(16.0);
@@ -349,8 +376,8 @@ mod tests {
             joining: false,
             join_error: None,
             audio: None,
-            name_draft: None,
-            menu_open: false,
+            chrome: shell::Chrome::default(),
+            exit_notice: None,
         }
     }
 
@@ -455,12 +482,27 @@ mod tests {
     fn user_row_opens_the_name_popover() {
         let ctx = egui::Context::default();
         let mut state = lobby(vec![], true);
-        state.name_draft = Some("Дима".into());
+        state.chrome.name_draft = Some("Дима".into());
         let (_, texts) = show_offscreen(&ctx, &mut state);
         let text = |s: &str| texts.iter().any(|(t, _)| t == s);
         assert!(text("Вы не в комнате"));
         assert!(text("Имя") && text("Сохранить") && text("Отмена"));
         assert!(text("Дима"), "черновик в поле");
+    }
+
+    #[test]
+    fn exit_notice_lands_under_the_button() {
+        let ctx = egui::Context::default();
+        let mut state = lobby(vec![], true);
+        state.exit_notice = Some("Запись остановлена с ошибкой: тик".to_string());
+        let (_, texts) = show_offscreen(&ctx, &mut state);
+        let button = texts.iter().find(|(t, _)| t == "Присоединиться").map(|(_, pos)| *pos).expect("кнопка нарисована");
+        let notice = texts
+            .iter()
+            .find(|(t, _)| t == "Запись остановлена с ошибкой: тик")
+            .map(|(_, pos)| *pos)
+            .expect("сообщение нарисовано");
+        assert!(notice.y > button.y, "сообщение под кнопкой: {notice:?} против {button:?}");
     }
 
     #[test]

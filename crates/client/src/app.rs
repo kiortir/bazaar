@@ -663,6 +663,8 @@ impl App {
         }
         lobby.joining = true;
         lobby.join_error = None;
+        // Сообщение о прошлой встрече при входе в комнату снимается.
+        lobby.exit_notice = None;
         lobby.poll.stop();
         // Тракт микрофона и платформенное аудио лобби больше не нужны: сессия откроет свои.
         drop(lobby.audio.take());
@@ -832,7 +834,7 @@ impl App {
                 let Screen::Server(state) = &mut self.screen else { return };
                 let ServerView::Lobby(lobby) = &mut state.view else { return };
                 // Пункт меню закрывает его: иначе меню остаётся раскрытым поверх лобби.
-                lobby.menu_open = false;
+                lobby.chrome.menu_open = false;
                 let url = state.link.url();
                 self.ctx.copy_text(url);
                 self.toasts.push("Ссылка скопирована".to_string());
@@ -861,7 +863,7 @@ impl App {
                 self.save_settings();
                 if let Screen::Server(state) = &mut self.screen {
                     let ServerView::Lobby(lobby) = &mut state.view else { return };
-                    lobby.name_draft = None;
+                    lobby.chrome.name_draft = None;
                     // Строка пользователя показывает сохранённое имя; комната увидит его
                     // при следующем входе — об этом и тост.
                     lobby.user_name = name;
@@ -871,7 +873,7 @@ impl App {
             LobbyAction::CancelName => {
                 if let Screen::Server(state) = &mut self.screen {
                     let ServerView::Lobby(lobby) = &mut state.view else { return };
-                    lobby.name_draft = None;
+                    lobby.chrome.name_draft = None;
                 }
             }
         }
@@ -1472,13 +1474,13 @@ mod tests {
         {
             let Screen::Server(state) = &mut app.screen else { panic!("ожидается сервер") };
             let ServerView::Lobby(lobby) = &mut state.view else { panic!("ожидается лобби") };
-            lobby.menu_open = true;
+            lobby.chrome.menu_open = true;
         }
         app.handle_lobby_action(LobbyAction::CopyLink);
         assert!(app.toasts.texts(Instant::now()).iter().any(|t| *t == "Ссылка скопирована"));
         let Screen::Server(state) = &app.screen else { panic!("ожидается сервер") };
         let ServerView::Lobby(lobby) = &state.view else { panic!("ожидается лобби") };
-        assert!(!lobby.menu_open, "меню сервера закрылось по клику пункта");
+        assert!(!lobby.chrome.menu_open, "меню сервера закрылось по клику пункта");
         // Буфер обмена проверяется живой приёмкой: без окна вставки нет.
     }
 
@@ -1489,7 +1491,7 @@ mod tests {
         assert_eq!(app.settings.name, "Дима");
         let Screen::Server(state) = &app.screen else { panic!("ожидается сервер") };
         let ServerView::Lobby(lobby) = &state.view else { panic!("ожидается лобби") };
-        assert_eq!(lobby.name_draft, None, "поповер имени закрылся");
+        assert_eq!(lobby.chrome.name_draft, None, "поповер имени закрылся");
         assert_eq!(lobby.user_name, "Дима", "строка пользователя показывает сохранённое имя");
         assert!(app.toasts.texts(Instant::now()).iter().any(|t| *t == "Имя изменено. Новое имя появится при следующем входе в комнату"));
     }
