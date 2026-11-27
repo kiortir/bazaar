@@ -1,0 +1,135 @@
+//! Офскрин-харнесс сцены: `egui_kittest` поверх темы приложения (спека, раздел 4).
+#![expect(
+    dead_code,
+    reason = "API харнесса пишется под задачи 2–3 (accept, scenes): до них \
+              часть методов и помощников не вызывается; атрибут истечёт, \
+              когда использование появится"
+)]
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+/// Вьюпорт всех сцен (спека, раздел 6).
+pub(crate) const VIEWPORT: egui::Vec2 = egui::vec2(1280.0, 800.0);
+
+/// Золотые PNG — от корня крейта (спека, раздел 5).
+fn golden_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join("golden")
+}
+
+/// Артефакты падения — только temp (conventions, §5).
+fn artifact_dir(scene: &str) -> PathBuf {
+    std::env::temp_dir().join("kiotalk-visual").join(scene)
+}
+
+/// Переносит файл, переезд через диски — копией с удалением.
+/// (`&Path`, не `&PathBuf` — `clippy::ptr_arg`.)
+fn move_file(from: &Path, to: &Path) {
+    if !from.exists() || std::fs::rename(from, to).is_ok() {
+        return;
+    }
+    if std::fs::copy(from, to).is_ok() {
+        let _ = std::fs::remove_file(from);
+    }
+}
+
+/// Харнесс визуальной приёмки одной сцены.
+pub(crate) struct VisualHarness {
+    inner: egui_kittest::Harness<'static>,
+    scene: &'static str,
+}
+
+impl VisualHarness {
+    /// Собирает харнесс сцены: вьюпорт, DPI 1.0, тема. Отрисовка — `draw`.
+    pub(crate) fn scene(scene: &'static str, draw: Box<dyn FnMut(&mut egui::Ui) + 'static>) -> Self {
+        let mut inner = egui_kittest::Harness::new_ui(draw);
+        inner.set_size(VIEWPORT);
+        inner.set_pixels_per_point(1.0);
+        crate::ui::theme::install(&inner.ctx);
+        Self { inner, scene }
+    }
+
+    /// Прогоняет кадры до остановки анимаций (детерминизм — спека, раздел 8).
+    pub(crate) fn run(&mut self) {
+        self.inner.run();
+    }
+
+    pub(crate) fn ctx(&self) -> &egui::Context {
+        &self.inner.ctx
+    }
+
+    /// Фигуры последнего кадра.
+    pub(crate) fn shapes(&self) -> Vec<egui::epaint::ClippedShape> {
+        self.inner.output().shapes.clone()
+    }
+
+    /// Доступ к киттесту для запросов AccessKit (`get_by_label`, спека, раздел 4).
+    pub(crate) fn inner(&mut self) -> &mut egui_kittest::Harness<'static> {
+        &mut self.inner
+    }
+
+    /// Снапшот сцены: строгое сравнение с эталоном (спека, раздел 8). При расхождении
+    /// артефакты уходят в temp, тест падает с диагнозом и путями.
+    pub(crate) fn snapshot(&mut self) {
+        // `SnapshotOptions` помечен `#[non_exhaustive]` — struct-literal с тремя полями
+        // из чужого крейта не собирается; семантика из брифа (порог 0, ноль терпимых
+        // пикселей, эталон в assets/golden) воспроизводится билдером.
+        let options = egui_kittest::SnapshotOptions::new()
+            .threshold(0.0)
+            .max_failed_pixels(0)
+            .output_path(golden_dir());
+        let mut report = String::new();
+        if let Err(error) = self.inner.try_snapshot_options(self.scene, &options) {
+            let dir = artifact_dir(self.scene);
+            let _ = std::fs::create_dir_all(&dir);
+            let mut actual = golden_dir();
+            actual.push(format!("{}.new.png", self.scene));
+            let mut diff = golden_dir();
+            diff.push(format!("{}.diff.png", self.scene));
+            let mut to_actual = dir.clone();
+            to_actual.push("actual.png");
+            let mut to_diff = dir.clone();
+            to_diff.push("diff.png");
+            move_file(&actual, &to_actual);
+            move_file(&diff, &to_diff);
+            // Запись в String не может не удасться — `let _ =` законно (conventions, §11).
+            let _ = write!(
+                report,
+                "снапшот `{}` разошёлся с эталоном: {error:?}\nэталон: {}\nфактический кадр: {}\nдиф: {}\n",
+                self.scene,
+                golden_dir().join(format!("{}.png", self.scene)).display(),
+                to_actual.display(),
+                to_diff.display(),
+            );
+        }
+        let mut old = golden_dir();
+        old.push(format!("{}.old.png", self.scene));
+        let _ = std::fs::remove_file(&old);
+        assert!(report.is_empty(), "{report}");
+    }
+}
+
+/// Прямоугольник вьюпорта.
+pub(crate) fn viewport_rect() -> egui::Rect {
+    egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Smoke: сцена рисуется, кадр непустой и с фигурами (спека, раздел 12).
+    #[test]
+    fn smoke_scene_renders_pixels_and_shapes() {
+        let mut harness = VisualHarness::scene(
+            "smoke_scene",
+            Box::new(|ui| {
+                ui.label("привет, приёмка");
+            }),
+        );
+        harness.run();
+        let shapes = harness.shapes();
+        assert!(!shapes.is_empty(), "кадр без фигур");
+        let pixels = harness.inner().render();
+        assert!(pixels.is_ok(), "рендер не удался: {pixels:?}");
+    }
+}
