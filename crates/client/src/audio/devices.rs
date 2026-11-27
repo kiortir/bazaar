@@ -14,6 +14,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use livekit::prelude::{PlatformAudio, PlayoutDeviceId};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -75,14 +76,30 @@ impl LevelMeter {
     }
 }
 
+/// Период повторного запроса устройств в лобби (hot-plug: включили гарнитуру —
+/// селект обновится не позже этого срока).
+const DEVICES_REFRESH: Duration = Duration::from_secs(5);
+
 /// Тракт микрофона лобби и ссылка на общее платформенное аудио. Роняется вместе с собой:
 /// при уничтожении останавливается тракт (владение `Option<MicTract>`); платформенное
 /// аудио за `Arc` переживает лобби — им пользуется сессия комнаты.
+///
+/// Запросы списков устройств не ходят из UI-потока: синхронный вызов ADM — это
+/// блокирующий `webrtc::BlockingCall`, который в гонке с teardown комнаты висит
+/// навсегда (инцидент 2026-11-27, два дампа: UI-поток в `AdmProxy::RecordingDeviceName`
+/// → `Event::Wait`, живые воркеры при этом в холостом цикле). Списки запрашиваются
+/// фоновым потоком и читаются из кэша.
 pub struct LobbyAudio {
     /// Выбор устройств: селекты лобби читают его, `select_*` пишет.
     pub choice: DeviceChoice,
     /// Платформенное аудио; `None` — не открылось, устройства пусты, вывод не переключается.
     audio: Option<Arc<PlatformAudio>>,
+    /// Кэш списков устройств — последний ответ фонового запроса.
+    devices: (Vec<Device>, Vec<Device>),
+    /// Приёмник выполняющегося запроса; `None` — запроса в полёте нет.
+    devices_rx: Option<std::sync::mpsc::Receiver<(Vec<Device>, Vec<Device>)>>,
+    /// Момент следующего планового запроса устройств.
+    devices_refresh_at: Instant,
     /// Тракт микрофона; `None` — микрофон выключен (решение 6) или тракт остановился.
     tract: Option<MicTract>,
     /// Тракт жив: задача отказов сбрасывает флаг, когда захват или источник отказали.
@@ -102,11 +119,15 @@ impl LobbyAudio {
         let mut lobby = Self {
             choice: DeviceChoice::default(),
             audio,
+            devices: (Vec::new(), Vec::new()),
+            devices_rx: None,
+            devices_refresh_at: Instant::now(),
             tract: None,
             alive: Arc::new(AtomicBool::new(true)),
             tap: None,
             meter: LevelMeter::default(),
         };
+        lobby.request_devices();
         if microphone_on {
             lobby.start_tract(enhanced);
         }
@@ -146,12 +167,24 @@ impl LobbyAudio {
         self.audio.clone()
     }
 
-    /// Списки микрофонов и устройств вывода. Без платформенного аудио оба пусты.
-    /// Выбранного, которого нет в списках (устройство отключили), больше нет —
-    /// выбор сбрасывается на системное.
-    pub fn devices(&mut self) -> (Vec<Device>, Vec<Device>) {
-        let lists = match &self.audio {
-            Some(audio) => (
+    /// Заказывает фоновый запрос списков устройств, если запроса в полёте нет и подошёл
+    /// срок. Запрос — отдельным потоком: синхронный вызов ADM из UI-потока виснет в гонке
+    /// с teardown (см. док вопроса структуры). Подвисший запрос больше запросов не
+    /// порождает — списки замрут, а UI останется живым.
+    pub fn request_devices(&mut self) {
+        if self.devices_rx.is_some() {
+            return; // предыдущий запрос ещё в полёте
+        }
+        let Some(audio) = self.audio.clone() else {
+            return; // подсистемы нет — кэш пустой
+        };
+        if Instant::now() < self.devices_refresh_at {
+            return; // до планового срока рано
+        }
+        self.devices_refresh_at = Instant::now() + DEVICES_REFRESH;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let lists = (
                 audio
                     .recording_devices()
                     .map(|device| Device {
@@ -166,11 +199,33 @@ impl LobbyAudio {
                         name: device.name,
                     })
                     .collect(),
-            ),
-            None => (Vec::new(), Vec::new()),
+            );
+            let _ = tx.send(lists);
+        });
+        self.devices_rx = Some(rx);
+    }
+
+    /// Забирает ответ фонового запроса, если он пришёл: обновляет кэш и ужимает выбор
+    /// до существующих устройств. Дёргается каждый кадр лобби — неблокирующе.
+    pub fn poll_devices(&mut self) {
+        let arrived = match &self.devices_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(lists) => Some(lists),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((Vec::new(), Vec::new())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            },
+            None => None,
         };
-        self.choice.retain(&lists.0, &lists.1);
-        lists
+        if let Some(lists) = arrived {
+            self.devices_rx = None;
+            self.devices = lists;
+            self.choice.retain(&self.devices.0, &self.devices.1);
+        }
+    }
+
+    /// Кэш списков устройств (последний ответ фонового запроса); без подсистемы пустые.
+    pub fn devices(&self) -> &(Vec<Device>, Vec<Device>) {
+        &self.devices
     }
 
     /// Выбор микрофона: запоминается, живому тракту — переключение захвата. `None` —

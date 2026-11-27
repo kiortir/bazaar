@@ -325,11 +325,16 @@ fn count_line(count: usize) -> String {
 
 /// Ряд устройств под кнопкой (7.3): микрофон (решение 6), «Выход» и индикатор уровня.
 fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyAction>) {
-    // Списки устройств и уровень живут только с трактом; в тестах (`audio: None`) их нет.
+    // Устройства — из кэша `LobbyAudio` (фоновый запрос, не UI-поток: инцидент
+    // 2026-11-27); уровень живёт только с трактом, в тестах (`audio: None`) его нет.
+    if let Some(audio) = state.audio.as_mut() {
+        audio.poll_devices();
+        audio.request_devices();
+    }
     let (microphones, outputs) = state
         .audio
-        .as_mut()
-        .map_or_else(|| (Vec::new(), Vec::new()), LobbyAudio::devices);
+        .as_ref()
+        .map_or_else(|| (Vec::new(), Vec::new()), |audio| audio.devices().clone());
     let level = state.audio.as_mut().map_or(0.0, LobbyAudio::poll_level);
     let microphone_on = state.audio.as_ref().is_some_and(LobbyAudio::microphone_on);
     let choice = state
