@@ -24,7 +24,8 @@ use livekit::webrtc::audio_source::{native::NativeAudioSource, AudioSourceOption
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::audio::capture::Capture;
-use crate::audio::enhance::{DfnFilter, ThreadStage};
+use crate::audio::enhance::stage::ThreadStage;
+use crate::audio::enhance::DfnFilter;
 
 /// Частота тракта, Гц — как у записи.
 const RATE: u32 = 48_000;
