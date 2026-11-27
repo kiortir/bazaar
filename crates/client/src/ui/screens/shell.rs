@@ -383,33 +383,42 @@ pub fn show_user_popover(anchor: &egui::Response, chrome: &mut Chrome) -> Vec<Sh
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .align(egui::RectAlign::TOP_START) // над строкой пользователя, как в прототипе
         .show(|ui| {
-            ui.set_min_width(240.0);
             let name_label = ui.label(egui::RichText::new(NAME).small().color(theme::TEXT_TERTIARY));
             ui.add(
                 egui::TextEdit::singleline(&mut draft)
                     .id_salt("lobby-name-field")
                     .char_limit(64)
                     .text_color(theme::TEXT)
-                    .desired_width(ui.available_width()),
+                    // Ширина поля задаёт ширину поповера (240 из макета 7.3): `available_width`
+                    // внутри Popup растёт вместе с поповером — петля раздувала его до ~600px
+                    // (инцидент приёмки 2026-11-27, эталон `shell_user_popover`).
+                    .desired_width(240.0),
             )
             // Подпись над полем — его доступное имя: без связки поле поповера
             // не проходит проверку доступности приёмки (как в `widgets::field`).
             .labelled_by(name_label.id);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // «Сохранить» недоступна при пустом trim (решение 19).
-                let save = ui.add_enabled(
-                    !draft.trim().is_empty(),
-                    egui::Button::new(egui::WidgetText::from(SAVE).size(12.0))
-                        .fill(theme::SURFACE)
-                        .corner_radius(10.0),
-                );
-                if save.clicked() {
-                    actions.push(ShellAction::SaveName(draft.trim().to_owned()));
-                }
-                if widgets::small_button(ui, CANCEL).clicked() {
-                    actions.push(ShellAction::CancelName);
-                }
-            });
+            // Ряд кнопок — ровно в 240 из макета: right-to-left в поповере забирает всю
+            // доступную ширину, а доступная ширина Popup растёт от контента — петля
+            // раздувала поповер до ~600px (инцидент приёмки 2026-11-27).
+            ui.allocate_ui_with_layout(
+                egui::vec2(240.0, 30.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    // «Сохранить» недоступна при пустом trim (решение 19).
+                    let save = ui.add_enabled(
+                        !draft.trim().is_empty(),
+                        egui::Button::new(egui::WidgetText::from(SAVE).size(12.0))
+                            .fill(theme::SURFACE)
+                            .corner_radius(10.0),
+                    );
+                    if save.clicked() {
+                        actions.push(ShellAction::SaveName(draft.trim().to_owned()));
+                    }
+                    if widgets::small_button(ui, CANCEL).clicked() {
+                        actions.push(ShellAction::CancelName);
+                    }
+                },
+            );
         });
     if open {
         // Правки поля живут между кадрами в черновике.
