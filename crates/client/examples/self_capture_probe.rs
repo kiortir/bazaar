@@ -4,6 +4,9 @@
 //!
 //! Запуск: `cargo run -p kiotalk-client --example self_capture_probe -- <секунды> [<guid устройства>]`
 
+// Отладочный инструмент: печатает в терминал.
+#![expect(clippy::print_stdout, reason = "зонд живого захвата: вывод в терминал — его назначение")]
+
 use std::time::{Duration, Instant};
 
 // Модуль подключается из исходника бинаря: у крейта нет библиотечной цели.

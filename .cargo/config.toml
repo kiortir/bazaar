@@ -1,6 +1,9 @@
 # libwebrtc для MSVC собран со статическим CRT: без этого флага линковка под Windows падает (README rust-sdks).
+# rust-lld вместо link.exe: статический libwebrtc и CRT линкуются заметно быстрее.
+# Откат — удалить строку linker; первая сборка после смены линкера всегда полная.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+linker = "rust-lld"
 
 # Локальный пребилд libwebrtc: webrtc-sys-build читает LK_CUSTOM_WEBRTC и берёт
 # каталог как есть (include/ + lib/), иначе скачивает пребилд из сети в scratch.
@@ -11,3 +14,14 @@ rustflags = ["-C", "target-feature=+crt-static"]
 # приоритет) — например, для Linux-сборки указать там linux-пребилд.
 [env]
 LK_CUSTOM_WEBRTC = { value = "webrtc-prebuilt/win-x64-release", relative = true }
+
+# Канонические команды воркспейса — для агента и человека (гейты — conventions.md §19):
+# cargo c  — быстрая проверка сборки: check всего воркспейса, включая тесты;
+# cargo cl — clippy тем же охватом, короткий вывод;
+# cargo t  — тесты; в корне воркспейса покрывает все крейты, `cargo t -p … фильтр` — точечно.
+[alias]
+c = "check --workspace --all-targets"
+cl = "clippy --workspace --all-targets --message-format short"
+t = "test"
+# cargo nt — nextest: параллельный запуск тестов, изоляция по процессам, удобный отчёт.
+nt = "nextest run"
