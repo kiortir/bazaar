@@ -40,7 +40,6 @@ pub enum RoomAction {
     /// Открывает выбор монитора или окна для показа.
     PickScreenSource,
     /// Показывает выбранный монитор или окно.
-    #[allow(dead_code)] // до задачи 9: источник отдаёт «Что показать»
     StartScreenShare(CaptureTarget),
     StopScreenShare,
     /// Смотреть экран участника; `None` — «Перестать смотреть».
@@ -174,7 +173,6 @@ impl Room {
     /// Новый список участников: обновляет строки и возвращает имена тех, чей показ кончился
     /// (тост «<Имя> закончил(а) показ», 6.2). `connected` — связь в порядке: во время
     /// собственного переподключения строки исчезают и возвращаются, тоста нет.
-    #[allow(dead_code)] // до задачи 9: имена тостами (машина состояний окна)
     pub fn participants_changed(&mut self, rows: Vec<ParticipantRow>, connected: bool) -> Vec<String> {
         let ended = self.share_toasts.update(&rows, connected);
         self.participants = rows;
@@ -183,7 +181,6 @@ impl Room {
 
     /// Новый список пишущих: возвращает имена тех, о ком ещё не говорили
     /// (тост «<Имя> начал(а) запись» — один раз при появлении пишущего, 6.3).
-    #[allow(dead_code)] // до задачи 9: имена тостами (машина состояний окна)
     pub fn recorders_changed(&mut self, names: Vec<String>, connected: bool) -> Vec<String> {
         let fresh = self.record_toasts.update(&names, connected);
         self.recorders = names;

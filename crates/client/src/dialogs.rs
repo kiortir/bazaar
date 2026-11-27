@@ -67,7 +67,6 @@ pub enum Picker {
 }
 
 impl SourcePicker {
-    #[allow(dead_code)] // до задачи 9: зовёт «Что показать»
     pub fn is_closed(&self) -> bool {
         self.state == Picker::Closed
     }
@@ -93,7 +92,7 @@ impl SourcePicker {
     }
 
     /// Клик по источнику в списке.
-    #[allow(dead_code)] // до задачи 9: зовёт «Что показать»
+    #[allow(dead_code)] // тестовый интерфейс: выбор источника — в тестах «Что показать»
     pub fn choose(&mut self, target: &CaptureTarget) {
         if let Picker::Listed { chosen, .. } = &mut self.state {
             *chosen = Some(target.clone());
@@ -101,7 +100,6 @@ impl SourcePicker {
     }
 
     /// «Показывать» или Enter после выбора: отдаёт источник и закрывает диалог.
-    #[allow(dead_code)] // до задачи 9: зовёт «Что показать»
     pub fn confirm(&mut self) -> Option<CaptureTarget> {
         let Picker::Listed { sources, chosen: Some(chosen), .. } = &self.state else {
             return None;
@@ -119,7 +117,6 @@ impl SourcePicker {
 
     /// Показ не начался: диалог открывается снова с причиной, прежним списком и прежним
     /// выбором — предложить выбрать другой источник (раздел 8).
-    #[allow(dead_code)] // до задачи 9: причина от `UiEvent::ShareFailed`
     pub fn failed(&mut self, reason: String) {
         let Some((sources, chosen)) = self.remembered.clone() else { return };
         self.state = Picker::Listed { sources, chosen: Some(chosen), error: Some(reason) };
@@ -127,7 +124,6 @@ impl SourcePicker {
 }
 
 /// Вопрос о выходе во время записи: что именно пользователь собирается сделать (6.5).
-#[allow(dead_code)] // до задачи 9
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitQuestion {
     /// «Выйти»: комната → лобби.
@@ -138,7 +134,6 @@ pub enum ExitQuestion {
     CloseWindow,
 }
 
-#[allow(dead_code)] // до задачи 9
 impl ExitQuestion {
     /// Текст вопроса — один на все три случая (решение 21).
     pub fn ask(self) -> &'static str {
@@ -239,7 +234,6 @@ pub fn show_devices(anchor: &egui::Response, open: &mut bool, devices: Devices<'
 
 /// Рисует диалог «Что показать», пока он открыт. Возвращает источник, когда показ начинается
 /// («Показывать» или Enter после выбора); клик по фону, «Отмена» и Esc закрывают диалог без показа.
-#[allow(dead_code)] // до задачи 9
 pub fn show_what_to_show(ctx: &egui::Context, picker: &mut SourcePicker) -> Option<CaptureTarget> {
     if picker.is_closed() {
         return None;
@@ -324,7 +318,6 @@ fn kind_heading(kind: CaptureKind) -> &'static str {
 
 /// Рисует вопрос о выходе. `Some(true)` — подтверждено, `Some(false)` — «Отмена», фон или Esc,
 /// `None` — решения в этом кадре нет.
-#[allow(dead_code)] // до задачи 9
 pub fn show_exit_question(ctx: &egui::Context, question: ExitQuestion) -> Option<bool> {
     let mut answer = None;
     let response = egui::Modal::new(egui::Id::unique("room-exit-question")).show(ctx, |ui| {

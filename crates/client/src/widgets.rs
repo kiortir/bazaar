@@ -264,7 +264,6 @@ pub fn frame_level(samples: &[i16]) -> f32 {
 }
 
 /// Значки Lucide (лицензия ISC), одна толщина линии — 2 единицы поля 24×24.
-#[allow(dead_code)] // варианты строят задачи 5 и 8; `Check` в плане не строится
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Mic,
@@ -283,7 +282,6 @@ pub enum Icon {
     Users,
     Volume,
     ChevronDown,
-    Check,
 }
 
 /// Сторона поля, в котором заданы контуры значков.
@@ -375,9 +373,6 @@ const VOLUME: &[Part] = &[
 /// Шеврон «▾» у кнопки «Микрофон».
 const CHEVRON_DOWN: &[Part] = &[Part::Line(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)])];
 
-/// Галочка выбранного пункта списка.
-const CHECK: &[Part] = &[Part::Line(&[(20.0, 6.0), (9.0, 17.0), (4.0, 12.0)])];
-
 /// Геометрия значка в поле 24×24; `MicOff` рисует `mic_off_icon`, у него здесь пусто.
 fn geometry(symbol: Icon) -> &'static [Part] {
     match symbol {
@@ -392,7 +387,6 @@ fn geometry(symbol: Icon) -> &'static [Part] {
         Icon::Users => USERS,
         Icon::Volume => VOLUME,
         Icon::ChevronDown => CHEVRON_DOWN,
-        Icon::Check => CHECK,
     }
 }
 
@@ -476,7 +470,6 @@ pub fn icon(painter: &egui::Painter, symbol: Icon, rect: egui::Rect, color: Colo
 }
 
 /// Состояние кнопки панели управления: цвет обозначает состояние, а не украшает (7.1).
-#[allow(dead_code)] // варианты строит задача 8; `Off` в плане не строится
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     /// Нейтральная: «Показать экран», «Запись».
@@ -485,8 +478,6 @@ pub enum Tone {
     Live,
     /// Идёт запись: «Остановить запись».
     Record,
-    /// Микрофон выключен.
-    Off,
     /// Выход из комнаты.
     Leave,
     /// Кнопка внутри группы (микрофон включён): подложку даёт группа.
@@ -503,8 +494,8 @@ impl Tone {
             (Self::Plain, true) => (theme::RAISED, theme::TEXT),
             (Self::Live, false) => (theme::blue_tint(), theme::BLUE_TEXT),
             (Self::Live, true) => (theme::BLUE.gamma_multiply(0.28), theme::BLUE_TEXT),
-            (Self::Record | Self::Off, false) => (theme::red_tint(), theme::RED_TEXT),
-            (Self::Record | Self::Off, true) => (theme::RED.gamma_multiply(0.28), theme::RED_TEXT),
+            (Self::Record, false) => (theme::red_tint(), theme::RED_TEXT),
+            (Self::Record, true) => (theme::RED.gamma_multiply(0.28), theme::RED_TEXT),
             (Self::Leave, false) => (Color32::TRANSPARENT, theme::TEXT_SECONDARY),
             (Self::Leave, true) => (theme::red_tint(), theme::RED_TEXT),
             (Self::Ghost, _) => (Color32::TRANSPARENT, theme::TEXT),
@@ -647,7 +638,6 @@ mod tests {
         assert_eq!(Tone::Plain.colors(false), (Color32::TRANSPARENT, theme::TEXT));
         assert_eq!(Tone::Live.colors(false).1, theme::BLUE_TEXT, "показ — синий");
         assert_eq!(Tone::Record.colors(false).1, theme::RED_TEXT, "запись — красный");
-        assert_eq!(Tone::Off.colors(false).1, theme::RED_TEXT, "выключенный микрофон — красный");
         assert_eq!(Tone::Leave.colors(false).1, theme::TEXT_SECONDARY, "выход нейтрален, пока курсор не на нём");
         assert_eq!(Tone::Leave.colors(true).1, theme::RED_TEXT, "выход краснеет при наведении");
         assert_eq!(Tone::Ghost.colors(true), (Color32::TRANSPARENT, theme::TEXT), "внутри группы подложку даёт группа");
@@ -658,7 +648,7 @@ mod tests {
     fn icons_stay_inside_their_box() {
         let icons = [
             Icon::Mic, Icon::MonitorUp, Icon::MonitorX, Icon::MonitorPlay, Icon::Record, Icon::Stop, Icon::LogOut, Icon::Users,
-            Icon::Volume, Icon::ChevronDown, Icon::Check,
+            Icon::Volume, Icon::ChevronDown,
         ];
         for icon in icons {
             let points = outline(icon);

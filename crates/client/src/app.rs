@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -13,15 +13,16 @@ use tokio::sync::mpsc;
 use crate::api::{ApiError, Created, ServerInfo};
 use crate::connect_screen::{Connect, ConnectAction};
 use crate::devices::{DeviceChoice, LobbyAudio};
+use crate::dialogs::{self, ExitQuestion};
 use crate::link_check::LinkCheck;
 use crate::lobby_screen::{Lobby, LobbyAction, Poll};
 use crate::room_screen::{Room, RoomAction, RoomMedia};
+use crate::screen_capture::CaptureTarget;
 use crate::servers_screen::{Servers, ServersAction, Status};
-use crate::session::{self, JoinError, RecordingState, SessionCommand, SessionSink, Sharing, Target, UiEvent};
-use crate::toasts::Toasts;
+use crate::session::{self, CONNECTION_CONNECTED, JoinError, RecordingState, SessionCommand, SessionSink, Sharing, Target, UiEvent};
+use crate::toasts::{self, Toasts};
 
 /// Столько окно ждёт выхода из встречи после подтверждения: не отпустила — закрывается и так.
-#[allow(dead_code)] // до задачи 9: момент ставит вопрос о выходе (закрытие окна)
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 /// Ответ сервиса на проверку ссылки при запуске и «Повторить»: из фоновой задачи в окно.
@@ -74,6 +75,8 @@ pub struct App {
     ctx: egui::Context,
     /// Кадры показа и курсор, общие с сессией: у каждой встречи свои.
     media: RoomMedia,
+    /// Открыт вопрос о выходе во время записи.
+    question: Option<ExitQuestion>,
     tx: mpsc::UnboundedSender<UiEvent>,
     rx: mpsc::UnboundedReceiver<UiEvent>,
     /// Ответы сервиса на проверку ссылки при запуске и «Повторить».
@@ -133,6 +136,7 @@ impl App {
             rt,
             ctx,
             media: RoomMedia::default(),
+            question: None,
             tx,
             rx,
             lookup_tx,
@@ -277,8 +281,19 @@ impl App {
                 }
             }
             UiEvent::Participants(rows) => {
-                if let Some(view) = self.room_view() {
-                    view.participants = rows;
+                // Имена тостами после работы с комнатой: `room_view` занимает весь `self`.
+                let ended = self.room_view().map(|view| {
+                    let connected = view.connection == CONNECTION_CONNECTED;
+                    // Конец чужого показа узнаётся по смене списка (6.2, 9.1).
+                    let ended = view.participants_changed(rows, connected);
+                    // Имя того, чей экран смотрят, остаётся и после выхода показывающего.
+                    if let Some(row) = view.participants.iter().find(|row| Some(row.identity.as_str()) == view.watching.as_deref()) {
+                        view.watched_name = Some(row.name.clone());
+                    }
+                    ended
+                });
+                for name in ended.unwrap_or_default() {
+                    self.toasts.push(format!("{name} закончил(а) показ"));
                 }
             }
             UiEvent::Devices { microphones, outputs, microphone, output } => {
@@ -299,7 +314,10 @@ impl App {
             }
             UiEvent::Recorders(names) => {
                 if let Some(view) = self.room_view() {
-                    view.recorders = names;
+                    let connected = view.connection == CONNECTION_CONNECTED;
+                    for name in view.recorders_changed(names, connected) {
+                        self.toasts.push(format!("{name} начал(а) запись"));
+                    }
                 }
             }
             UiEvent::EnhancedNoiseSuppression(on) => {
@@ -310,13 +328,17 @@ impl App {
                     view.enhanced = on;
                 }
             }
-            UiEvent::CaptureSources(sources) => {
+            UiEvent::CaptureSources(result) => {
                 // Список нужен, только пока диалог его ждёт: после «Отмена» он окно не открывает.
                 if let Some(view) = self.room_view() {
-                    view.picker.listed(sources);
+                    view.picker.listed(result);
                 }
             }
             UiEvent::Sharing(sharing) => {
+                // Показа нет: кадры своего превью больше не нужны.
+                if !matches!(sharing, Sharing::Active(_) | Sharing::Starting) {
+                    self.media.preview.clear();
+                }
                 if let Some(view) = self.room_view() {
                     view.sharing = sharing;
                 }
@@ -327,25 +349,37 @@ impl App {
                     view.watching_changed(identity);
                 }
             }
+            UiEvent::ShareFailed { reason } => {
+                // Показ не начался: «Что показать» открывается снова с причиной (раздел 8).
+                if let Some(view) = self.room_view()
+                    && view.sharing == Sharing::Idle
+                {
+                    view.picker.failed(reason);
+                }
+            }
+            UiEvent::ScreenFailed { name, reason } => {
+                // Экран выбранного не принимается: сообщение в основную область (раздел 8).
+                if let Some(view) = self.room_view() {
+                    view.watched_name = Some(name.clone());
+                    view.screen_error = Some((name, reason));
+                }
+            }
             UiEvent::JoinFailed(error) => self.join_failed(error),
             UiEvent::Left { notice } => self.meeting_left(notice),
-            // Сообщения сессии, уровень микрофона, отказы показа и тост с папкой становятся
-            // тостами и полями комнаты в задаче 9.
-            UiEvent::Notice(_)
-            | UiEvent::MicLevel(_)
-            | UiEvent::ShareFailed { .. }
-            | UiEvent::ScreenFailed { .. }
-            | UiEvent::NoticeFolder { .. } => {}
+            // Сообщения сессии — тосты: прежний жёлтый блок с «Скрыть» ушёл.
+            UiEvent::Notice(text) => self.toasts.push(text),
+            UiEvent::NoticeFolder { text, folder } => self.toasts.push_folder(text, folder),
+            UiEvent::MicLevel(level) => {
+                if let Some(view) = self.room_view() {
+                    view.mic_level = level;
+                }
+            }
         }
     }
 
     /// Сессия подключилась: комната сменяет лобби; выбранные в приложении устройства
     /// применяются сразу, не дожидаясь списков (решение 10).
     fn room_connected(&mut self, _room: String) {
-        let joining = matches!(&self.screen, Screen::Server(state) if matches!(state.view, ServerView::Lobby(_)));
-        if !joining {
-            return;
-        }
         // Имя комнаты сессия берёт из цели входа, а цель — из лобби; комнате нужен `RoomInfo`
         // лобби — с идентификатором.
         let (server_name, info, user_name) = match &self.screen {
@@ -400,25 +434,32 @@ impl App {
         }
     }
 
-    /// Встреча закончилась: после подтверждённого выхода окно закрывается; из комнаты
-    /// без подтверждения — обрыв связи, открывается лобби того же сервера (автоматический
-    /// вход заново придёт с шагом 5), причина — тостом. «Left» в лобби — поздний конец
-    /// встречи после «Покинуть встречу»: там уже всё сказано.
+    /// Встреча закончилась. После подтверждённого закрытия окна окно закрывается. Обрыв связи
+    /// в комнате открывает лобби того же сервера, причина — тостом (вход заново придёт с
+    /// шагом 5). Если пользователь уже вышел («Выйти», «Выйти с сервера»), причина конца
+    /// встречи — сообщением в лобби под кнопкой (раздел 8: «Запись не закрылась при выходе»).
     fn meeting_left(&mut self, notice: String) {
+        self.question = None;
         let exit_confirmed = self.exit_by.take().is_some();
         self.commands = None;
         if exit_confirmed {
-            // Запись закрыта, встречу отпустило: окно закрывается.
+            // Запись закрыта, комнату отпустило: окно закрывается.
             self.closing = true;
             return;
         }
-        let in_room = matches!(&self.screen, Screen::Server(state) if matches!(state.view, ServerView::Room(_)));
-        if !in_room {
+        let in_room = matches!(&mut self.screen, Screen::Server(state) if matches!(state.view, ServerView::Room(_)));
+        if in_room {
+            self.rebuild_lobby();
+            if !notice.is_empty() {
+                self.toasts.push(notice);
+            }
             return;
         }
-        self.rebuild_lobby();
-        if !notice.is_empty() {
-            self.toasts.push(notice);
+        if !notice.is_empty()
+            && let Screen::Server(state) = &mut self.screen
+            && let ServerView::Lobby(lobby) = &mut state.view
+        {
+            lobby.exit_notice = Some(notice);
         }
     }
 
@@ -459,6 +500,7 @@ impl App {
     /// Ссылка перестала вести на сервер (запуск, опрос, вход): «Ваши серверы» со строкой
     /// состояния. Сервер в списке остаётся: помнить его или забыть — за пользователем.
     fn fail_server(&mut self, link: Link, error: ApiError) {
+        self.question = None;
         self.commands = None;
         self.pending_link = None;
         self.screen = Screen::Servers(Servers { status: Status::Failed { link, error }, forget: None });
@@ -642,6 +684,7 @@ impl App {
     /// «Покинуть встречу» (8.8): команда уходит сессии, лобби открывается не дожидаясь
     /// сети. Поздний конец встречи лобби не тревожит — см. `meeting_left`.
     fn leave_room(&mut self) {
+        self.question = None;
         self.send_command(SessionCommand::Leave);
         self.rebuild_lobby();
     }
@@ -650,6 +693,8 @@ impl App {
     /// (`poll.stop()`) незачем, бросается весь вид; окно возвращается к «Ваших серверах»
     /// без строки состояния, сервер остаётся в списке.
     fn exit_server(&mut self) {
+        // Вопрос о выходе закрывается вместе с комнатой.
+        self.question = None;
         self.commands = None;
         self.pending_link = None;
         self.screen = Screen::Servers(Servers::default());
@@ -828,14 +873,21 @@ impl App {
                 if let Some(view) = self.room_view() {
                     view.chrome.menu_open = false;
                 }
-                let Screen::Server(state) = &self.screen else { return };
-                let url = state.link.url();
+                let url = match &self.screen {
+                    Screen::Server(state) => state.link.url(),
+                    _ => return,
+                };
                 self.ctx.copy_text(url);
                 self.toasts.push("Ссылка скопирована".to_string());
                 return;
             }
             RoomAction::ExitServer => {
-                self.exit_server();
+                // «Выйти с сервера» при записи — тот же вопрос (решение 11).
+                if self.recording_active() {
+                    self.question = Some(ExitQuestion::LeaveServer);
+                } else {
+                    self.exit_server();
+                }
                 return;
             }
             RoomAction::SaveName(name) => {
@@ -870,11 +922,7 @@ impl App {
                 return;
             }
             RoomAction::StartScreenShare(target) => {
-                if let Some(view) = self.room_view() {
-                    view.picker.close();
-                    view.sharing = Sharing::Starting;
-                }
-                self.send_command(SessionCommand::StartScreenShare { target });
+                self.start_share(target);
                 return;
             }
             RoomAction::StopScreenShare => SessionCommand::StopScreenShare,
@@ -910,7 +958,12 @@ impl App {
                 SessionCommand::SelectOutput(id)
             }
             RoomAction::Leave => {
-                self.leave_room();
+                // Идёт запись — сначала вопрос (6.5).
+                if self.recording_active() {
+                    self.question = Some(ExitQuestion::LeaveRoom);
+                } else {
+                    self.leave_room();
+                }
                 return;
             }
             // Диалог системный и модальный: окно ждёт выбора, встреча в это время идёт,
@@ -920,16 +973,60 @@ impl App {
         self.send_command(command);
     }
 
-    fn save_settings(&mut self) {
-        if let Err(error) = self.settings.save(&self.settings_path) {
-            log::warn!("{error}");
+    /// «Показывать» в диалоге: показ запускается, окно сразу показывает «запускается» (MVP 7.4).
+    fn start_share(&mut self, target: CaptureTarget) {
+        if let Some(view) = self.room_view() {
+            view.sharing = Sharing::Starting;
+        }
+        self.send_command(SessionCommand::StartScreenShare { target });
+    }
+
+    /// Ответ в вопросе о выходе: подтверждение выполняет то, что пользователь собирался.
+    fn answer_exit(&mut self, confirmed: bool) {
+        let Some(question) = self.question.take() else { return };
+        if !confirmed {
+            return;
+        }
+        match question {
+            // Лобби открывается сразу, не дожидаясь сети (8.8).
+            ExitQuestion::LeaveRoom => self.leave_room(),
+            ExitQuestion::LeaveServer => self.exit_server(),
+            ExitQuestion::CloseWindow => {
+                self.exit_by = Some(Instant::now() + EXIT_GRACE);
+                // Сессия закроет запись до выхода из комнаты; окно дождётся события `Left`.
+                self.send_command(SessionCommand::Leave);
+            }
         }
     }
 
+    /// Пользователь закрыл окно. Возвращает `true`, когда закрытие надо отменить: идёт
+    /// запись — окно спрашивает (6.5); после подтверждения — окно ждёт, пока комната закроет
+    /// запись и отпустит.
+    fn close_requested(&mut self) -> bool {
+        if self.exit_by.is_some() {
+            return true;
+        }
+        if self.recording_active() {
+            self.question = Some(ExitQuestion::CloseWindow);
+            return true;
+        }
+        false
+    }
+
     /// Загружает в текстуры комнаты новейшие кадры — чужого экрана и своего превью.
-    fn refresh_screen(&mut self, ctx: &egui::Context) {
+    fn refresh_room(&mut self, ctx: &egui::Context) {
         if let Some(view) = self.room_view() {
             view.refresh_textures(ctx);
+        }
+    }
+
+    fn in_room(&self) -> bool {
+        matches!(&self.screen, Screen::Server(state) if matches!(state.view, ServerView::Room(_)))
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(error) = self.settings.save(&self.settings_path) {
+            log::warn!("{error}");
         }
     }
 
@@ -994,7 +1091,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events();
         self.poll_lobby();
-        self.refresh_screen(ctx);
+        self.refresh_room(ctx);
         self.apply_window(ctx);
         // Встреча не отпустила за отведённое время: закрываемся, запись к этому моменту цела.
         if self.exit_by.is_some_and(|by| Instant::now() >= by) {
@@ -1003,8 +1100,8 @@ impl eframe::App for App {
         }
         if self.closing {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if ctx.input(|i| i.viewport().close_requested()) && self.recording_active() {
-            // Идёт запись: закрытие отменяется; вопрос о выходе задаст задача 9.
+        } else if ctx.input(|i| i.viewport().close_requested()) && self.close_requested() {
+            // Идёт запись: закрытие отменяется, и окно спрашивает пользователя.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -1024,6 +1121,10 @@ impl eframe::App for App {
                 ServerView::Lobby(lobby) => lobby_actions = crate::lobby_screen::show(ui, &ctx, lobby),
                 ServerView::Room(view) => {
                     room_actions = crate::room_screen::show(ui, &ctx, view);
+                    // «Что показать» рисуется поверх комнаты; «Показывать» отдаёт источник.
+                    if let Some(target) = dialogs::show_what_to_show(&ctx, &mut view.picker) {
+                        room_actions.push(RoomAction::StartScreenShare(target));
+                    }
                 }
             },
         }
@@ -1045,8 +1146,29 @@ impl eframe::App for App {
                 self.handle_room_action(action);
             }
         }
-        // Тосты — последними: поверх всего нарисованного.
-        self.toasts.show(ui, &ctx);
+        // Вопрос о выходе во время записи — поверх экрана (6.5).
+        if let Some(question) = self.question
+            && let Some(confirmed) = dialogs::show_exit_question(&ctx, question)
+        {
+            self.answer_exit(confirmed);
+        }
+        // Тосты — последними: поверх всего нарисованного; в комнате — над панелью управления (6.4).
+        let bottom = if self.in_room() { toasts::ABOVE_DOCK } else { toasts::MARGIN };
+        for folder in self.toasts.show_at(ui, &ctx, bottom) {
+            open_folder(&folder);
+        }
+    }
+}
+
+/// Открывает папку записи в Проводнике — кнопка «Перейти» у тоста (решение 23).
+fn open_folder(folder: &Path) {
+    let opened = if cfg!(windows) {
+        std::process::Command::new("explorer").arg(folder).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(folder).spawn()
+    };
+    if let Err(error) = opened {
+        log::warn!("папка записи не открылась: {error}");
     }
 }
 
@@ -1063,13 +1185,13 @@ mod tests {
     use crate::api::{ApiParticipant, RoomInfo, ServerBrief};
     use crate::connect_screen::{Connect, CreateServer};
     use crate::devices::DeviceChoice;
-    use crate::dialogs::Picker;
+    use crate::dialogs::{ExitQuestion, Picker};
     use crate::link_check::LinkCheck;
     use crate::lobby_screen::{Lobby, LobbyAction};
     use crate::room_screen::RoomAction;
     use crate::screen_capture::{CaptureKind, CaptureTarget};
     use crate::servers_screen::{Servers, ServersAction, Status};
-    use crate::session::JoinError;
+    use crate::session::{JoinError, ParticipantRow};
     use kiotalk_core::settings::RememberedServer;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1109,6 +1231,7 @@ mod tests {
             rt: tokio::runtime::Builder::new_current_thread().build().unwrap(),
             ctx: egui::Context::default(),
             media: RoomMedia::default(),
+            question: None,
             tx,
             rx,
             lookup_tx,
@@ -1162,6 +1285,51 @@ mod tests {
         let _ = app.tx.send(UiEvent::Connected { room: "Default".to_string() });
         app.pump_events();
         app
+    }
+
+    fn me() -> ParticipantRow {
+        ParticipantRow {
+            identity: "me".into(),
+            name: "Дима".into(),
+            is_self: true,
+            speaking: false,
+            microphone_on: true,
+            screen_on: false,
+            screen_codec: String::new(),
+        }
+    }
+
+    fn other(identity: &str, name: &str, screen_on: bool) -> ParticipantRow {
+        ParticipantRow {
+            identity: identity.into(),
+            name: name.into(),
+            is_self: false,
+            speaking: false,
+            microphone_on: true,
+            screen_on,
+            screen_codec: if screen_on { "VP9".into() } else { String::new() },
+        }
+    }
+
+    /// Участники комнаты: пользователь, Анна и Борис; `anna_shares` — показывает ли Анна экран.
+    fn participants(anna_shares: bool) -> Vec<ParticipantRow> {
+        vec![me(), other("a", "Анна", anna_shares), other("b", "Борис", false)]
+    }
+
+    /// Приложение в комнате с Анной и Борисом. Список приходит событием сессии: трекер
+    /// тостов о показе строится по событиям, как вживую.
+    fn app_in_room_with(anna_shares: bool) -> App {
+        let mut app = app_in_room();
+        let _ = app.tx.send(UiEvent::Participants(participants(anna_shares)));
+        app.pump_events();
+        app
+    }
+
+    /// Идёт ли запись: её нельзя оборвать выходом без вопроса.
+    fn start_recording(app: &mut App) {
+        if let Some(view) = app.room_view() {
+            view.recording = RecordingState::Active { folder: PathBuf::from("C:/Записи/встреча"), started_at: Instant::now() };
+        }
     }
 
     /// Приложение на экране «Добавить сервер» с открытым диалогом «Создать сервер».
@@ -1381,17 +1549,233 @@ mod tests {
         assert!(lobby.joining, "вход по-прежнему идёт");
     }
 
+    /// Спека сервера 11.1: «Выйти» закрывает комнату без сети.
     #[test]
-    fn leaving_the_room_returns_to_the_lobby_without_waiting_for_the_network() {
+    fn leaving_while_reconnecting_returns_to_the_lobby_at_once() {
         let mut app = app_in_room();
+        let _ = app.tx.send(UiEvent::ConnectionChanged("Переподключение…".to_string()));
+        app.pump_events();
+        assert_eq!(app.room_view().unwrap().connection, "Переподключение…");
         app.handle_room_action(RoomAction::Leave);
-        assert!(matches!(app.screen, Screen::Server(ServerState { view: ServerView::Lobby(_), .. })), "лобби открылось сразу");
-        assert!(app.commands.is_some(), "сессии ушла команда Leave");
-        // Поздний Left лобби не тревожит.
+        assert!(
+            matches!(app.screen, Screen::Server(ServerState { view: ServerView::Lobby(_), .. })),
+            "лобби открылось, не дожидаясь сети"
+        );
+        assert!(app.commands.is_some(), "сессия жива: команда Leave ушла, комната закроется сама");
+        // Поздний конец встречи лобби не тревожит.
         let _ = app.tx.send(UiEvent::Left { notice: String::new() });
         app.pump_events();
         assert!(matches!(app.screen, Screen::Server(ServerState { view: ServerView::Lobby(_), .. })));
         assert!(app.commands.is_none(), "встреча закончилась");
+    }
+
+    #[test]
+    fn leaving_with_a_recording_asks_first() {
+        let mut app = app_in_room();
+        start_recording(&mut app);
+        app.handle_room_action(RoomAction::Leave);
+        assert!(
+            matches!(app.screen, Screen::Server(ServerState { view: ServerView::Room(_), .. })),
+            "запись идёт: комната остаётся, пока пользователь не ответит"
+        );
+        assert_eq!(app.question, Some(ExitQuestion::LeaveRoom));
+        app.answer_exit(false);
+        assert_eq!(app.question, None, "«Отмена» закрывает вопрос");
+        assert!(matches!(app.screen, Screen::Server(ServerState { view: ServerView::Room(_), .. })), "после «Отмена» пользователь в комнате");
+        app.handle_room_action(RoomAction::Leave);
+        app.answer_exit(true);
+        assert!(matches!(app.screen, Screen::Server(ServerState { view: ServerView::Lobby(_), .. })), "после «Выйти» — лобби");
+        assert_eq!(app.question, None);
+    }
+
+    #[test]
+    fn leaving_the_server_with_a_recording_asks_the_same_question() {
+        let mut app = app_in_room();
+        app.settings.servers = vec![RememberedServer { id: "Ab3xYzQwEr12".into(), name: "Штаб".into(), url: URL.into() }];
+        start_recording(&mut app);
+        app.handle_room_action(RoomAction::ExitServer);
+        assert_eq!(app.question, Some(ExitQuestion::LeaveServer));
+        assert!(matches!(app.screen, Screen::Server(_)), "до ответа всё на месте");
+        app.answer_exit(true);
+        assert!(matches!(app.screen, Screen::Servers(_)), "«Выйти» завершает исходное действие — «Ваши серверы» (решение 11)");
+        assert_eq!(app.settings.servers.first().map(|s| s.name.as_str()), Some("Штаб"), "сервер остаётся в списке");
+    }
+
+    #[test]
+    fn closing_the_window_with_a_recording_asks_and_then_waits_for_the_room() {
+        let mut app = app_in_room();
+        start_recording(&mut app);
+        assert!(app.close_requested(), "закрытие отменяется");
+        assert_eq!(app.question, Some(ExitQuestion::CloseWindow), "закрытие заменено вопросом (решение 21)");
+        assert!(app.exit_by.is_none(), "окно пока не закрывается");
+        app.answer_exit(true);
+        assert!(app.exit_by.is_some(), "после подтверждения окно ждёт комнату — запись закрывается");
+        assert!(app.close_requested(), "повторное закрытие тоже отменяется, пока комната не отпустит");
+        let _ = app.tx.send(UiEvent::Left { notice: String::new() });
+        app.pump_events();
+        assert!(app.closing, "комната отпустила — окно закрывается");
+        // Без записи окно закрывается сразу, без вопроса.
+        let mut app = app_in_room();
+        assert!(!app.close_requested());
+        assert_eq!(app.question, None);
+    }
+
+    #[test]
+    fn another_recorder_is_announced_once() {
+        let mut app = app_in_room();
+        // Сообщение о записи повторяется раз в 5 секунд — тост один.
+        for _ in 0..3 {
+            let _ = app.tx.send(UiEvent::Recorders(vec!["Вера".to_string()]));
+            app.pump_events();
+        }
+        let shown = app.toasts.texts(Instant::now()).iter().filter(|text| **text == "Вера начал(а) запись").count();
+        assert_eq!(shown, 1, "тост о чужой записи — один раз при появлении пишущего");
+        assert_eq!(app.room_view().unwrap().recorders, vec!["Вера".to_string()]);
+    }
+
+    #[test]
+    fn ended_share_is_announced_unless_reconnecting() {
+        let mut app = app_in_room_with(true);
+        let _ = app.tx.send(UiEvent::Participants(participants(false)));
+        app.pump_events();
+        assert!(
+            app.toasts.texts(Instant::now()).contains(&"Анна закончил(а) показ"),
+            "показ кончился — тост"
+        );
+        // Собственное переподключение: строки исчезают и возвращаются — молча.
+        let mut app = app_in_room_with(true);
+        let _ = app.tx.send(UiEvent::ConnectionChanged("Переподключение…".to_string()));
+        let _ = app.tx.send(UiEvent::Participants(vec![me()]));
+        let _ = app.tx.send(UiEvent::ConnectionChanged(session::CONNECTION_CONNECTED.to_string()));
+        let _ = app.tx.send(UiEvent::Participants(participants(true)));
+        app.pump_events();
+        assert!(app.toasts.texts(Instant::now()).is_empty(), "переподключение не даёт тостов о конце показа");
+    }
+
+    #[test]
+    fn notices_become_toasts_and_a_folder_toast_knows_where_to_go() {
+        let mut app = app_in_room();
+        let _ = app.tx.send(UiEvent::NoticeFolder {
+            text: "Запись остановлена. Файлы: C:/Записи/встреча".to_string(),
+            folder: PathBuf::from("C:/Записи/встреча"),
+        });
+        let _ = app.tx.send(UiEvent::Notice("Не удалось начать запись: мало места".to_string()));
+        app.pump_events();
+        let now = Instant::now();
+        assert_eq!(
+            app.toasts.texts(now),
+            ["Запись остановлена. Файлы: C:/Записи/встреча", "Не удалось начать запись: мало места"]
+        );
+        assert_eq!(
+            app.toasts.folders(now),
+            [("Запись остановлена. Файлы: C:/Записи/встреча".to_string(), PathBuf::from("C:/Записи/встреча"))]
+        );
+    }
+
+    #[test]
+    fn recording_closed_on_exit_is_a_toast_in_the_lobby() {
+        // Решение 23: после «Выйти» с записью тост с папкой приходит уже в лобби.
+        let mut app = app_in_room();
+        app.handle_room_action(RoomAction::Leave);
+        let _ = app.tx.send(UiEvent::NoticeFolder {
+            text: "Запись остановлена. Файлы: C:/Записи/встреча".to_string(),
+            folder: PathBuf::from("C:/Записи/встреча"),
+        });
+        app.pump_events();
+        assert!(app.toasts.texts(Instant::now()).contains(&"Запись остановлена. Файлы: C:/Записи/встреча"));
+    }
+
+    #[test]
+    fn share_failure_reopens_the_picker_with_the_reason() {
+        let mut app = app_in_room();
+        let monitor = CaptureTarget { kind: CaptureKind::Screen, id: 1, label: "Монитор 1".to_string() };
+        app.handle_room_action(RoomAction::PickScreenSource);
+        let _ = app.tx.send(UiEvent::CaptureSources(Ok(vec![monitor.clone()])));
+        app.pump_events();
+        // «Показывать» в диалоге: выбор и подтверждение запоминают источник — иначе
+        // `failed` не откроет диалог снова с прежним выбором.
+        let confirmed = {
+            let view = app.room_view().unwrap();
+            view.picker.choose(&monitor);
+            view.picker.confirm()
+        };
+        app.start_share(confirmed.expect("источник выбран"));
+        assert_eq!(app.room_view().unwrap().sharing, Sharing::Starting);
+        // Сессия сначала снимает «запускается», потом называет причину.
+        let _ = app.tx.send(UiEvent::Sharing(Sharing::Idle));
+        let _ = app.tx.send(UiEvent::ShareFailed { reason: "захватчик не смог начать захват".to_string() });
+        app.pump_events();
+        let view = app.room_view().unwrap();
+        assert_eq!(view.sharing, Sharing::Idle);
+        assert!(matches!(&view.picker.state, Picker::Listed { error: Some(reason), chosen: Some(chosen), .. } if reason == "захватчик не смог начать захват" && *chosen == monitor), "диалог открыт снова с причиной и прежним выбором");
+        assert!(app.toasts.texts(Instant::now()).is_empty(), "тоста нет: причина — в диалоге");
+    }
+
+    #[test]
+    fn screen_failure_is_cleared_by_a_frame_or_a_new_choice() {
+        let mut app = app_in_room_with(true);
+        let _ = app.tx.send(UiEvent::Watching(Some("a".into())));
+        let _ = app.tx.send(UiEvent::ScreenFailed { name: "Анна".to_string(), reason: "тик".to_string() });
+        app.pump_events();
+        let view = app.room_view().unwrap();
+        assert_eq!(view.screen_error, Some(("Анна".to_string(), "тик".to_string())), "отказ — в основную область");
+        assert_eq!(view.watched_name.as_deref(), Some("Анна"), "имя помнится для шапки");
+        let generation = app.media.frames.generation();
+        app.media.frames.replace(generation, (8, 8), egui::ColorImage::filled([8, 8], egui::Color32::WHITE));
+        let ctx = app.ctx.clone();
+        app.refresh_room(&ctx);
+        assert_eq!(app.room_view().unwrap().screen_error, None, "кадр пришёл — отказ снят");
+    }
+
+    #[test]
+    fn recording_failure_on_exit_lands_in_the_lobby_under_the_button() {
+        let mut app = app_in_room();
+        app.handle_room_action(RoomAction::Leave);
+        let _ = app.tx.send(UiEvent::Left { notice: "Запись остановлена с ошибкой: тик".to_string() });
+        app.pump_events();
+        let Screen::Server(state) = &app.screen else { panic!("сервер") };
+        let ServerView::Lobby(lobby) = &state.view else { panic!("лобби") };
+        assert_eq!(lobby.exit_notice.as_deref(), Some("Запись остановлена с ошибкой: тик"), "сообщение в лобби под кнопкой (раздел 8)");
+        assert!(!app.toasts.texts(Instant::now()).iter().any(|text| text.contains("ошибкой")), "тоста нет: сообщение стоит в лобби");
+        // Новый вход снимает сообщение.
+        app.handle_lobby_action(LobbyAction::Join);
+        let Screen::Server(state) = &app.screen else { panic!("сервер") };
+        let ServerView::Lobby(lobby) = &state.view else { panic!("лобби") };
+        assert_eq!(lobby.exit_notice, None);
+    }
+
+    #[test]
+    fn lost_connection_opens_the_lobby_with_a_toast() {
+        let mut app = app_in_room();
+        let _ = app.tx.send(UiEvent::Left { notice: "Связь с комнатой потеряна".to_string() });
+        app.pump_events();
+        assert!(matches!(app.screen, Screen::Server(ServerState { view: ServerView::Lobby(_), .. })));
+        assert!(app.toasts.texts(Instant::now()).contains(&"Связь с комнатой потеряна"), "причина — тостом");
+    }
+
+    #[test]
+    fn question_does_not_outlive_the_room() {
+        let mut app = app_in_room();
+        start_recording(&mut app);
+        app.handle_room_action(RoomAction::Leave);
+        assert!(app.question.is_some());
+        // Обрыв связи снял вопрос вместе с комнатой.
+        let _ = app.tx.send(UiEvent::Left { notice: String::new() });
+        app.pump_events();
+        assert_eq!(app.question, None);
+        assert!(app.commands.is_none());
+    }
+
+    #[test]
+    fn late_room_events_after_leaving_change_nothing() {
+        let mut app = app_in_room();
+        app.handle_room_action(RoomAction::Leave);
+        let _ = app.tx.send(UiEvent::MicLevel(0.7));
+        let _ = app.tx.send(UiEvent::ScreenFailed { name: "Анна".to_string(), reason: "тик".to_string() });
+        let _ = app.tx.send(UiEvent::Recorders(vec!["Вера".to_string()]));
+        app.pump_events();
+        assert!(app.room_view().is_none(), "комнаты нет");
+        assert!(app.toasts.texts(Instant::now()).is_empty(), "о записи чужого в лобби не говорят");
     }
 
     #[test]
@@ -1569,7 +1953,7 @@ mod tests {
         }
         app.media.frames.replace(app.media.frames.generation(), (8, 8), egui::ColorImage::filled([8, 8], egui::Color32::WHITE));
         let ctx = app.ctx.clone();
-        app.refresh_screen(&ctx);
+        app.refresh_room(&ctx);
         let view = app.room_view().expect("встреча открыта");
         assert_eq!(view.screen.size(), Some((8, 8)), "кадр загружен в текстуру");
 
