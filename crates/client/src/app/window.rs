@@ -8,6 +8,7 @@ use kiotalk_core::APP_NAME;
 
 use crate::session::SessionCommand;
 use crate::ui::screens::room::dialogs::{self, ExitQuestion};
+use crate::ui::screens::room::pickers;
 use crate::ui::screens::room::RoomAction;
 use crate::ui::toasts;
 
@@ -114,7 +115,7 @@ impl eframe::App for App {
                 ServerView::Room(view) => {
                     room_actions = crate::ui::screens::room::show(ui, &ctx, view);
                     // «Что показать» рисуется поверх комнаты; «Показывать» отдаёт источник.
-                    if let Some(target) = dialogs::show_what_to_show(&ctx, &mut view.picker) {
+                    if let Some(target) = pickers::show_what_to_show(&ctx, &mut view.picker) {
                         room_actions.push(RoomAction::StartScreenShare(target));
                     }
                 }

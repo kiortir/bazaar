@@ -10,7 +10,8 @@
     use crate::api::{ApiParticipant, RoomInfo, ServerBrief};
     use crate::ui::screens::connect::{Connect, ConnectAction, CreateServer};
     use crate::audio::devices::DeviceChoice;
-    use crate::ui::screens::room::dialogs::{ExitQuestion, Picker};
+    use crate::ui::screens::room::dialogs::ExitQuestion;
+    use crate::ui::screens::room::pickers::Picker;
     use crate::ui::screens::connect::check::LinkCheck;
     use crate::ui::screens::lobby::{Lobby, LobbyAction};
     use crate::ui::screens::room::RoomAction;
