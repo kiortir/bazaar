@@ -1,0 +1,26 @@
+[package]
+name = "kiotalk-e2e"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+# Частный проект; cargo-deny требует лицензию и на собственные крейты (deny.toml).
+license = "LicenseRef-Proprietary"
+
+# Приёмка E2E (спека 2026-11-27-e2e): сценарии против настоящего livekit-server
+# (контейнер через docker CLI) и настоящего сервиса ссылок (in-process через
+# `serve`). Зависит от клиента и сервиса: правило §15 связывает сами крейты,
+# не тестовый крейт. Сценарии — `#[ignore]`-тесты в `tests/`; дефолтный `cargo nt`
+# их не запускает, прогон — `cargo nt e2e`.
+
+[dependencies]
+kiotalk-client = { path = "../client" }
+kiotalk-core.workspace = true
+kiotalk-link-service = { path = "../link-service" }
+# `egui::Context::default()` для `SessionSink`: окна приёмка не открывает.
+egui = "0.37"
+env_logger.workspace = true
+log.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

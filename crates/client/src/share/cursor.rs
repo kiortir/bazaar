@@ -22,6 +22,7 @@ pub struct Sample {
 /// Пакет курсора: little-endian, 13 байт — `seq: u32`, `flags: u8` (бит 0 — видимость),
 /// `x: f32`, `y: f32`. Нормализованные координаты вне 0…1 корректны (курсор мог выйти
 /// за границу источника на пиксель): зритель рисует по ним, видимость правит флаг.
+#[must_use]
 pub fn encode(seq: u32, visible: bool, x: f32, y: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(13);
     out.extend_from_slice(&seq.to_le_bytes());
@@ -32,6 +33,12 @@ pub fn encode(seq: u32, visible: bool, x: f32, y: f32) -> Vec<u8> {
 }
 
 /// Разбор пакета; чужой или битый — `None`.
+///
+/// # Panics
+///
+/// Нарезки не паникуют на честном входе: длина проверена выше — разворачивания ниже
+/// охраняют инвариант.
+#[must_use]
 pub fn parse(bytes: &[u8]) -> Option<Sample> {
     if bytes.len() != 13 {
         return None;
