@@ -1,10 +1,4 @@
 //! Офскрин-харнесс сцены: `egui_kittest` поверх темы приложения (спека, раздел 4).
-#![expect(
-    dead_code,
-    reason = "API харнесса пишется под задачи 2–3 (accept, scenes): до них \
-              часть методов и помощников не вызывается; атрибут истечёт, \
-              когда использование появится"
-)]
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -53,6 +47,11 @@ impl VisualHarness {
         self.inner.run();
     }
 
+    #[expect(
+        dead_code,
+        reason = "метод под задачи после третьей (галерея, запросы к слоям через \
+                  контекст); потребители появятся вместе с ними"
+    )]
     pub(crate) fn ctx(&self) -> &egui::Context {
         &self.inner.ctx
     }
