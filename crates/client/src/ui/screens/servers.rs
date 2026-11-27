@@ -161,6 +161,9 @@ fn server_list(ui: &mut egui::Ui, settings: &Settings, state: &mut Servers, acti
         });
 }
 
+/// Отступ содержимого строки от краёв строки: знак и «Забыть» не прилипают к краям.
+const ROW_INSET: f32 = 12.0;
+
 /// Строка сервера: знак, имя и «Забыть» (5.1). Клик по строке мимо кнопки — войти.
 fn server_row(ui: &mut egui::Ui, server: &RememberedServer) -> (egui::Response, bool) {
     // Строка регистрируется до содержимого: хит-тест egui отдаёт клик нарисованному позже,
@@ -168,16 +171,14 @@ fn server_row(ui: &mut egui::Ui, server: &RememberedServer) -> (egui::Response, 
     let row_id = egui::Id::unique(("servers-row", server.id.as_str()));
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::hover());
     let row = ui.interact(rect, row_id, egui::Sense::click());
-    // Подсветка наведения с прошлого кадра: рисуется до содержимого, чтобы не закрыть текст.
-    if let Some(previous) = ui.ctx().read_response(row_id)
-        && previous.hovered()
-    {
-        ui.painter().rect_filled(previous.rect, 8.0, theme::SURFACE);
+    // Подсветка наведения текущего кадра: рисуется до содержимого, чтобы не закрыть текст.
+    if row.hovered() {
+        ui.painter().rect_filled(rect, 8.0, theme::SURFACE);
     }
     let mut forget_clicked = false;
     let mut row_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect)
+            .max_rect(rect.shrink2(egui::vec2(ROW_INSET, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     server_badge(&mut row_ui, &server.name, 26.0);

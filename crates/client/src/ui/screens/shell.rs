@@ -29,6 +29,8 @@ pub const PEOPLE_AUTO_WIDTH: f32 = 1120.0;
 const HEADER_ROW: f32 = 40.0;
 const ROOM_ROW: f32 = 32.0;
 const USER_ROW: f32 = 44.0;
+/// Отступ содержимого строки пользователя от краёв карточки: аватар не прилипает к краю.
+const USER_ROW_INSET: f32 = 10.0;
 
 /// Тексты сайдбара (спека интерфейса 5.3, P2).
 const ROOMS: &str = "Комнаты";
@@ -340,17 +342,16 @@ fn user_row(
     let id = egui::Id::unique("lobby-user-row");
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), USER_ROW), egui::Sense::hover());
     let response = ui.interact(rect, id, egui::Sense::click());
-    if let Some(previous) = ui.ctx().read_response(id)
-        && previous.hovered()
-    {
-        ui.painter().rect_filled(previous.rect, 8.0, theme::SURFACE);
+    // Подсветка текущего кадра: rect прошлого кадра отставал, и когда список над строкой
+    // менял расклад, «карточка» рисовалась по старому месту — аватар вылезал из неё.
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 8.0, theme::SURFACE);
     }
     let mut row = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect)
+            .max_rect(rect.shrink2(egui::vec2(USER_ROW_INSET, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    row.add_space(2.0);
     widgets::avatar(&mut row, user_name, user_name, 32.0);
     row.add_space(6.0);
     row.vertical(|ui| {

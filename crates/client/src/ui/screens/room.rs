@@ -26,6 +26,8 @@ const DOCK_ID: &str = "room-dock";
 const RECONNECTING: &str = "Связь с комнатой потеряна. Переподключение…";
 const DEVICES_HINT: &str = "Устройства";
 const STARTING_HINT: &str = "Показ вот-вот начнётся";
+/// Комната без участников: подпись в основной области вместо тёмного прямоугольника.
+const NO_ONE: &str = "В комнате пока никого нет";
 
 /// Действие пользователя в комнате.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -835,6 +837,17 @@ fn tiles_area(ui: &mut egui::Ui, state: &Room, area: egui::Rect, actions: &mut V
         recording_active(&state.recording),
         &state.recorders,
     );
+    if tiles.is_empty() {
+        // Комната без участников — не тёмный прямоугольник: подпись по центру, как в лобби.
+        ui.painter().text(
+            area.center(),
+            egui::Align2::CENTER_CENTER,
+            NO_ONE,
+            egui::FontId::proportional(15.0),
+            theme::TEXT_TERTIARY,
+        );
+        return;
+    }
     for (rect, tile) in tile_rects(area, tiles.len()).into_iter().zip(tiles) {
         let mut column = ui.new_child(
             egui::UiBuilder::new()
