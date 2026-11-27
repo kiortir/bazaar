@@ -6,6 +6,11 @@ use std::{fs, io, path::Path};
 /// Сбой посреди записи не портит прежнее содержимое и не оставляет временный файл.
 /// Если заменить цель не вышло — на Windows её может держать открытой другая программа, —
 /// файл перезаписывается на месте.
+///
+/// # Errors
+///
+/// Временный файл не записался — `io::Error` записи; цель не заменилась и на месте
+/// не перезаписалась — `io::Error` перезаписи.
 pub fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let name = path
         .file_name()
@@ -24,6 +29,10 @@ pub fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 /// Перезаписывает файл на месте, не создавая новый: на переполненном диске для нового файла
 /// может не найтись места. Сбой посреди записи портит содержимое.
+///
+/// # Errors
+///
+/// Файл не открылся на запись, запись не удалась или длину не изменили — `io::Error`.
 pub fn overwrite_in_place(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = fs::File::options().write(true).open(path)?;
     io::Write::write_all(&mut file, contents)?;

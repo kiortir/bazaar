@@ -3,6 +3,13 @@
 //! Все виджеты рисуются поверх палитры 7.1 (`theme::*`); экраны задач 7–9
 //! собирают из них формы и шапки.
 
+#![expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "координаты интерфейса: пересчёты px↔points, доли дуг значков и тестовые амплитуды намеренны, значения в диапазоне макета"
+)]
+
 use std::time::Duration;
 
 use crate::ui::theme;
@@ -647,15 +654,15 @@ impl Tone {
     /// Заливка и цвет текста кнопки; `hovered` — курсор на кнопке.
     pub fn colors(self, hovered: bool) -> (Color32, Color32) {
         match (self, hovered) {
-            (Self::Plain, false) => (Color32::TRANSPARENT, theme::TEXT),
+            // Совпадение палитры: покой «Plain» и «Ghost» в любом положении, как и
+            // покой записи с наведённым выходом, дают один и тот же цвет.
+            (Self::Plain, false) | (Self::Ghost, _) => (Color32::TRANSPARENT, theme::TEXT),
             (Self::Plain, true) => (theme::RAISED, theme::TEXT),
             (Self::Live, false) => (theme::blue_tint(), theme::BLUE_TEXT),
             (Self::Live, true) => (theme::BLUE.gamma_multiply(0.28), theme::BLUE_TEXT),
-            (Self::Record, false) => (theme::red_tint(), theme::RED_TEXT),
+            (Self::Record, false) | (Self::Leave, true) => (theme::red_tint(), theme::RED_TEXT),
             (Self::Record, true) => (theme::RED.gamma_multiply(0.28), theme::RED_TEXT),
             (Self::Leave, false) => (Color32::TRANSPARENT, theme::TEXT_SECONDARY),
-            (Self::Leave, true) => (theme::red_tint(), theme::RED_TEXT),
-            (Self::Ghost, _) => (Color32::TRANSPARENT, theme::TEXT),
             (Self::GhostOff, _) => (Color32::TRANSPARENT, theme::RED_TEXT),
         }
     }
@@ -894,7 +901,7 @@ mod tests {
             // Прогревочный кадр: по нему узнаём, где кнопка.
             let mut target = egui::Pos2::ZERO;
             ctx.run_ui(input.clone(), |ui| {
-                target = primary_button_on(ui, "Показывать", enabled).rect.center()
+                target = primary_button_on(ui, "Показывать", enabled).rect.center();
             })
             .drop_without_applying_deltas();
             let frame = |events| egui::RawInput {

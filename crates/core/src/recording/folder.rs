@@ -11,6 +11,11 @@ use chrono::DateTime;
 use super::{MIN_FREE_BYTES, RecordingError};
 
 /// Проверяет, что на диске хватит места для начала записи.
+///
+/// # Errors
+///
+/// Свободно меньше `MIN_FREE_BYTES` — `RecordingError::NotEnoughSpace`, в значении —
+/// сколько свободно.
 pub fn check_free_space(free: u64) -> Result<(), RecordingError> {
     if free < MIN_FREE_BYTES {
         Err(RecordingError::NotEnoughSpace(free))

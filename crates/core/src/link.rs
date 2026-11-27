@@ -33,11 +33,18 @@ impl Link {
     /// Разбирает ссылку, полученную от участника: путь кончается на `/j`, после `#` есть
     /// `s=<секрет>` ровно из `SECRET_LEN` символов base64url. Пробелы по краям отбрасываются,
     /// остальные параметры не читаются.
+    ///
+    /// # Errors
+    ///
+    /// Нет схемы `http`/`https` или путь не кончается на `/j` — `LinkError::NotServerLink`;
+    /// после `#` нет параметра `s=` — `LinkError::MissingSecret`; секрет не `SECRET_LEN`
+    /// символов base64url — `LinkError::InvalidSecret`.
     pub fn parse(url: &str) -> Result<Self, LinkError> {
         let url = url.trim();
         let base = service_base(url).ok_or(LinkError::NotServerLink)?;
-        // `base` собран из начала той же строки: за ним идут путь, запрос и фрагмент.
-        let rest = url.strip_prefix(base.as_str()).expect("адрес сервиса — начало ссылки");
+        // `base` собран из начала той же строки: за ним идут путь, запрос и фрагмент,
+        // поэтому префикс всегда совпадает — отказ здесь переживается как «не ссылка».
+        let rest = url.strip_prefix(base.as_str()).ok_or(LinkError::NotServerLink)?;
         let (before_fragment, fragment) = rest.split_once('#').unwrap_or((rest, ""));
         let path = before_fragment.split('?').next().unwrap_or_default();
         if !path.ends_with("/j") {

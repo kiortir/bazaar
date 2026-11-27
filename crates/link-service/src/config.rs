@@ -14,6 +14,11 @@ pub struct Config {
 
 impl Config {
     /// Читает настройки через `lookup`: окружение на практике, словарь в тестах.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает текст ошибки, если обязательная переменная не задана или
+    /// `KIOTALK_TOKEN_TTL_SECS` задана не числом.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let required = |name: &str| lookup(name).ok_or_else(|| format!("не задана переменная {name}"));
         let secs = |name: &str, default: u64| match lookup(name) {
@@ -36,6 +41,10 @@ impl Config {
         })
     }
 
+    /// # Errors
+    ///
+    /// Возвращает текст ошибки чтения окружения: обязательная переменная не задана
+    /// или число в `KIOTALK_TOKEN_TTL_SECS` не разбирается.
     pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }

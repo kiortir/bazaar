@@ -103,14 +103,14 @@ fn header_describes_mono_16_bit_48_khz() {
 /// Диск, на который помещается `capacity` байт; дальше — «нет места».
 #[derive(Debug)]
 struct SmallDisk {
-    bytes: std::io::Cursor<Vec<u8>>,
+    bytes: io::Cursor<Vec<u8>>,
     capacity: usize,
 }
 
 impl SmallDisk {
     fn new(capacity: usize) -> Self {
         Self {
-            bytes: std::io::Cursor::new(Vec::new()),
+            bytes: io::Cursor::new(Vec::new()),
             capacity,
         }
     }
@@ -122,9 +122,13 @@ impl SmallDisk {
 
 impl Write for SmallDisk {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let accepted = buf
-            .len()
-            .min(self.capacity.saturating_sub(self.bytes.position() as usize));
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "позиция курсора — объём уже записанного в тестовый диск, заведомо \
+                      меньше `usize`"
+        )]
+        let written = self.bytes.position() as usize;
+        let accepted = buf.len().min(self.capacity.saturating_sub(written));
         if accepted == 0 {
             // Windows: ERROR_DISK_FULL; Unix: ENOSPC.
             #[cfg(windows)]
@@ -148,7 +152,12 @@ impl Seek for SmallDisk {
 
 impl Sink for SmallDisk {
     fn truncate_to(&mut self, len: u64) -> io::Result<()> {
-        self.bytes.get_mut().truncate(len as usize);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "тестовый диск — `Cursor` над `Vec`: его длины заведомо помещаются в `usize`"
+        )]
+        let byte_len = len as usize;
+        self.bytes.get_mut().truncate(byte_len);
         if self.bytes.position() > len {
             self.bytes.set_position(len);
         }
@@ -157,6 +166,10 @@ impl Sink for SmallDisk {
 }
 
 #[test]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`WAV_HEADER_BYTES` — константа 44 байта, в `usize` помещается всегда"
+)]
 fn full_disk_leaves_header_matching_what_reached_the_disk() {
     // Заголовок и 1000 байт под данные; порции звука по 960 байт в буфере писателя.
     let mut wav = WavFile::open(SmallDisk::new(WAV_HEADER_BYTES as usize + 1_000)).unwrap();
@@ -406,7 +419,7 @@ fn tail_after_leave_moment_is_cut() {
     let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
     recording.participant_joined("a", "Анна", millis(0)).unwrap();
     // Кадры пришли раньше, чем время записи дошло до них.
-    recording.write("a", &[7; 9600], millis(0)).unwrap();
+    recording.write("a", &vec![7; 9600], millis(0)).unwrap();
     let path = track_path(&recording, 0);
     recording.participant_left("a", millis(100)).unwrap();
     assert_eq!(data_size(&path), 9600, "в файле остались только 100 мс");
@@ -419,7 +432,7 @@ fn finish_does_not_cut_audio_that_arrived_ahead_of_time() {
     let mut recording = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
     recording.participant_joined("a", "Анна", millis(0)).unwrap();
     // Кадры пришли раньше, чем время записи дошло до них.
-    recording.write("a", &[7; 9600], millis(0)).unwrap();
+    recording.write("a", &vec![7; 9600], millis(0)).unwrap();
     let path = track_path(&recording, 0);
     recording.finish(millis(5), Status::Complete, None).unwrap();
     assert_eq!(data(&path).len(), 19_200, "все 200 мс звука на месте");

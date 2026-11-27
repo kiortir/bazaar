@@ -5,13 +5,8 @@ use super::*;
 
 #[test]
 fn exit_questions_share_the_ask_and_name_their_confirming_button() {
-    for question in [
-        ExitQuestion::LeaveRoom,
-        ExitQuestion::LeaveServer,
-        ExitQuestion::CloseWindow,
-    ] {
-        assert_eq!(question.ask(), "Остановить запись и выйти из комнаты?");
-    }
+    // Текст вопроса — один на все три случая (решение 21).
+    assert_eq!(ExitQuestion::ask(), "Остановить запись и выйти из комнаты?");
     assert_eq!(ExitQuestion::LeaveRoom.confirm(), "Выйти");
     assert_eq!(ExitQuestion::LeaveServer.confirm(), "Выйти");
     assert_eq!(ExitQuestion::CloseWindow.confirm(), "Остановить запись и выйти");
@@ -42,7 +37,7 @@ fn draw_frame<R>(
     };
     let mut result = None;
     let mut output = ctx.run_ui(input, |ui| result = Some(draw(ui)));
-    let shapes: Vec<_> = output.shapes.drain(..).collect();
+    let shapes = std::mem::take(&mut output.shapes);
     output.drop_without_applying_deltas();
     let drawn = shapes
         .iter()
@@ -75,8 +70,7 @@ fn top(drawn: &[Drawn], s: &str) -> f32 {
     drawn
         .iter()
         .find(|d| d.text == s)
-        .map(|d| d.rect.top())
-        .unwrap_or_else(|| panic!("«{s}» не нарисован"))
+        .map_or_else(|| panic!("«{s}» не нарисован"), |d| d.rect.top())
 }
 
 fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
@@ -88,15 +82,6 @@ fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
     }
 }
 
-fn key(key: egui::Key) -> egui::Event {
-    egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::default(),
-    }
-}
 #[test]
 fn exit_question_is_drawn_with_its_buttons() {
     let ctx = egui::Context::default();
@@ -180,8 +165,7 @@ fn click_devices(ctx: &egui::Context, state: Devices<'_>, label: &str) -> Vec<Di
     let target = drawn
         .iter()
         .find(|d| d.text == label)
-        .map(|d| d.rect.center())
-        .unwrap_or_else(|| panic!("«{label}» не нарисован"));
+        .map_or_else(|| panic!("«{label}» не нарисован"), |d| d.rect.center());
     let _ = draw_devices(ctx, state, vec![press(target, true)], &mut open);
     draw_devices(ctx, state, vec![press(target, false)], &mut open).0
 }
@@ -227,7 +211,10 @@ fn off_microphone_disables_the_checkbox_and_names_itself() {
     assert!(text(&drawn, "Микрофон выключен"), "вместо «Уровень сигнала»");
     assert!(!text(&drawn, "Уровень сигнала"));
     // Клик по неактивной галочке ничего не переключает; у включённого микрофона — переключает.
-    assert!(click_devices(&ctx, off, "Улучшенное шумоподавление").is_empty());
+    assert_eq!(
+        click_devices(&ctx, off, "Улучшенное шумоподавление"),
+        Vec::<DialogAction>::new()
+    );
     let on = devices(true, &microphones, &outputs);
     assert_eq!(
         click_devices(&ctx, on, "Улучшенное шумоподавление"),

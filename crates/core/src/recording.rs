@@ -62,6 +62,12 @@ impl Recording {
     /// со статусом `recording`. `title` — имя сервера: оно даёт папке понятное название.
     /// `room` — техническое имя комнаты `LiveKit`, оно попадает только в манифест.
     /// Время на шкале записи отсчитывается от `started_at`.
+    ///
+    /// # Errors
+    ///
+    /// Свободное место не узнать или папку не создать — `RecordingError::Folder`;
+    /// свободно меньше `MIN_FREE_BYTES` — `RecordingError::NotEnoughSpace`;
+    /// манифест не записался — `RecordingError::File`.
     pub fn start(parent: &Path, title: &str, room: &str, started_at: SystemTime) -> Result<Self, RecordingError> {
         let free = free_space(parent).map_err(|error| RecordingError::Folder(parent.to_path_buf(), error))?;
         check_free_space(free)?;
@@ -104,6 +110,11 @@ impl Recording {
 
     /// Заводит файл участника. Для того, кто уже есть в записи, ничего не меняет;
     /// вернувшийся после выхода получает новый файл и новую запись в манифесте.
+    ///
+    /// # Errors
+    ///
+    /// Файл дорожки не создать — `RecordingError::File`; манифест не записать —
+    /// `RecordingError::File`.
     pub fn participant_joined(&mut self, identity: &str, name: &str, now: Duration) -> Result<(), RecordingError> {
         if self.live_index(identity).is_some() {
             return Ok(());
@@ -128,6 +139,11 @@ impl Recording {
     }
 
     /// Заканчивает файл участника моментом `now`. Кадры после этого пропускаются.
+    ///
+    /// # Errors
+    ///
+    /// Файл дорожки не закрыть — `RecordingError::File`; манифест не записать —
+    /// `RecordingError::File`.
     pub fn participant_left(&mut self, identity: &str, now: Duration) -> Result<(), RecordingError> {
         let Some(index) = self.live_index(identity) else {
             return Ok(());
@@ -142,12 +158,25 @@ impl Recording {
 
     /// Дописывает кадр дорожки участника, 48 кГц, моно. Кадры вышедшего или незнакомого
     /// участника пропускаются.
+    ///
+    /// # Errors
+    ///
+    /// Отставшая дорожка не дополнена тишиной или кадр не записался — `RecordingError::File`.
+    ///
+    /// # Panics
+    ///
+    /// Паникует на нарушении инварианта: у живой дорожки нет открытого файла — невозможно,
+    /// `live_index` отбирает только дорожки с открытым файлом.
     pub fn write(&mut self, identity: &str, samples: &[i16], now: Duration) -> Result<(), RecordingError> {
         let Some(index) = self.live_index(identity) else {
             return Ok(());
         };
         self.tracks[index].catch_up(now)?;
         let track = &mut self.tracks[index];
+        #[expect(
+            clippy::expect_used,
+            reason = "инвариант `live_index`: живая дорожка держит открытый файл, `None` недостижим"
+        )]
         let result = track
             .wav
             .as_mut()
@@ -158,6 +187,11 @@ impl Recording {
 
     /// Сверяет дорожки со временем: отставшие больше чем на `MAX_LAG` дополняет тишиной.
     /// Раз в `REFRESH_PERIOD` обновляет заголовки WAV и манифест.
+    ///
+    /// # Errors
+    ///
+    /// Отставшую дорожку не дополнить тишиной, заголовки WAV или манифест не обновить —
+    /// `RecordingError::File`.
     pub fn tick(&mut self, now: Duration) -> Result<(), RecordingError> {
         for track in &mut self.tracks {
             track.catch_up(now)?;
@@ -171,6 +205,10 @@ impl Recording {
 
     /// Закрывает запись: живые дорожки дописываются тишиной до `now`, в манифест — итог.
     /// Записанный звук не обрезается.
+    ///
+    /// # Errors
+    ///
+    /// Живую дорожку не закрыть или манифест не записать — `RecordingError::File`.
     pub fn finish(
         mut self,
         now: Duration,
@@ -186,6 +224,11 @@ impl Recording {
 
     /// Закрывает запись после ошибки. Тишина в конец не дописывается, а манифест
     /// перезаписывается на месте: на переполненном диске для временного файла может не найтись места.
+    ///
+    /// # Errors
+    ///
+    /// Дорожку не закрыть, манифест не сериализовать или не перезаписать на месте —
+    /// `RecordingError::File`.
     pub fn interrupt(mut self, now: Duration, reason: InterruptReason) -> Result<(), RecordingError> {
         let tracks = self.close_tracks(Track::close_short);
         self.manifest.status = Status::Interrupted;
@@ -203,7 +246,7 @@ impl Recording {
     fn flush(&mut self) {
         for track in &mut self.tracks {
             if let Some(wav) = &mut track.wav {
-                std::io::Write::flush(&mut wav.file).unwrap();
+                io::Write::flush(&mut wav.file).unwrap();
             }
         }
     }

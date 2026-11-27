@@ -34,11 +34,21 @@ pub struct SqliteStore(Mutex<Connection>);
 
 impl SqliteStore {
     /// Открывает файл `path`; схема создаётся при первом старте.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку SQLite, если файл базы не открылся, схема не создаётся
+    /// или версия схемы в базе новее, чем знает сервис.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         Self::connect(Connection::open(path)?)
     }
 
     /// База в памяти — для тестов.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку SQLite, если базу в памяти не удалось создать или
+    /// инициализировать схемой.
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         Self::connect(Connection::open_in_memory()?)
     }
@@ -110,6 +120,7 @@ impl Store for SqliteStore {
         Ok(Some(StoredServer { id, name, key, rooms }))
     }
 
+    #[expect(clippy::cast_possible_wrap, reason = "unix-секунды укладываются в i64 до 2262 года")]
     fn create_server(&self, server: &StoredServer, link_hash: &[u8; 32], created_at: u64) -> Result<(), StoreError> {
         let mut conn = self.lock();
         let transaction = conn.transaction().map_err(error)?;

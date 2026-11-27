@@ -141,6 +141,8 @@ pub fn reduced_motion() -> bool {
     #[cfg(windows)]
     {
         let mut animation: windows_sys::core::BOOL = 0;
+        // SAFETY: при `SPI_GETCLIENTAREAANIMATION` функция пишет `BOOL` по переданному
+        // указателю; передаём валидный адрес локальной переменной и нулевой размер.
         let ok = unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
                 windows_sys::Win32::UI::WindowsAndMessaging::SPI_GETCLIENTAREAANIMATION,

@@ -22,6 +22,13 @@ pub struct FitRect {
 /// Область из поинтов в пиксели устройства: начало округляется до целого пикселя, размер —
 /// вниз: рисование по дробному хвосту пикселя всё равно не целочисленно.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "геометрия вписывания: дробные величины округляются до целого пикселя по замыслу \
+              (начало — к ближайшему, размер — вниз), отрицательных размеров нет — они \
+              обрезаны max(0.0) перед приведением"
+)]
 pub fn area_in_pixels(origin: (f32, f32), size: (f32, f32), pixels_per_point: f32) -> ((i32, i32), (u32, u32)) {
     (
         (
@@ -39,6 +46,11 @@ pub fn area_in_pixels(origin: (f32, f32), size: (f32, f32), pixels_per_point: f3
 /// `MAX_EDGE`, обе стороны чётные и не меньше двух — кодировщику нужны положительные чётные
 /// размеры. Кадр меньше потолка не увеличивается.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "геометрия вписывания: обе стороны после вычислений не превосходят исходных \
+              `u32` и `MAX_EDGE`, поэтому усечение `u64` → `u32` недостижимо"
+)]
 pub fn frame_size(width: u32, height: u32) -> (u32, u32) {
     let (width, height) = (u64::from(width.max(2)), u64::from(height.max(2)));
     let long = width.max(height);
@@ -62,6 +74,11 @@ pub fn frame_size(width: u32, height: u32) -> (u32, u32) {
 /// чётности ждёт масштабировщик зрителя. Область без размера даёт пустой прямоугольник в её
 /// середине.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "геометрия вписывания: все величины происходят из `u32`-входов и в 64-битной \
+              арифметике не увеличиваются, поэтому усечение `u64` → `u32` недостижимо"
+)]
 pub fn fitted(frame: (u32, u32), area: (u32, u32)) -> FitRect {
     let (area_width, area_height) = (u64::from(area.0), u64::from(area.1));
     if area_width == 0 || area_height == 0 {

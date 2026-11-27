@@ -66,7 +66,7 @@ fn draw_frame(
     };
     let mut actions = Vec::new();
     let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state));
-    let shapes: Vec<_> = output.shapes.drain(..).collect();
+    let shapes = std::mem::take(&mut output.shapes);
     output.drop_without_applying_deltas();
     let drawn = shapes
         .iter()
@@ -135,8 +135,7 @@ fn click(ctx: &egui::Context, state: &mut Room, label: &str) -> Vec<RoomAction> 
     let target = drawn
         .iter()
         .find(|d| d.text == label)
-        .map(|d| d.rect.center())
-        .unwrap_or_else(|| panic!("«{label}» не нарисован"));
+        .map_or_else(|| panic!("«{label}» не нарисован"), |d| d.rect.center());
     let _ = draw_frame(ctx, state, WINDOW, vec![press(target, true)]);
     draw_frame(ctx, state, WINDOW, vec![press(target, false)]).0
 }
@@ -168,21 +167,28 @@ fn load_preview(ctx: &egui::Context, state: &mut Room) {
 #[test]
 fn content_follows_the_table_of_states() {
     use Content::*;
+    let input = |watching, has_frame, failed, sharing, has_preview| ContentInput {
+        watching,
+        has_frame,
+        failed,
+        sharing,
+        has_preview,
+    };
     // Смотрю чужой показ — его экран, даже при своём показе.
-    assert_eq!(content(true, true, false, true, true), Screen);
+    assert_eq!(content(&input(true, true, false, true, true)), Screen);
     assert_eq!(
-        content(true, true, true, false, false),
+        content(&input(true, true, true, false, false)),
         Screen,
         "кадр есть — показываем его, отказ не мешает"
     );
     // Кадр ещё не пришёл — плитки (решение 22); экран не принимается — сообщение.
-    assert_eq!(content(true, false, false, false, false), Tiles);
-    assert_eq!(content(true, false, true, false, false), ScreenFailed);
+    assert_eq!(content(&input(true, false, false, false, false)), Tiles);
+    assert_eq!(content(&input(true, false, true, false, false)), ScreenFailed);
     // Своё превью — только когда чужой экран не смотрится; без своего кадра — плитки.
-    assert_eq!(content(false, false, false, true, true), OwnPreview);
-    assert_eq!(content(false, false, false, true, false), Tiles);
+    assert_eq!(content(&input(false, false, false, true, true)), OwnPreview);
+    assert_eq!(content(&input(false, false, false, true, false)), Tiles);
     assert_eq!(
-        content(false, true, false, false, false),
+        content(&input(false, true, false, false, false)),
         Tiles,
         "кадр без выбора не показывается"
     );
@@ -273,7 +279,7 @@ fn header_counts_people_and_names_recorders() {
     assert_eq!(count_line(2), "2 человека в комнате");
     assert_eq!(count_line(5), "5 человек в комнате");
     assert_eq!(recorders_line(&[]), None, "чужой записи нет — метки нет");
-    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let names = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
     assert_eq!(recorders_line(&names(&["Вера"])).as_deref(), Some("Запись ведёт Вера"));
     assert_eq!(
         recorders_line(&names(&["Анна", "Вера"])).as_deref(),
@@ -289,7 +295,7 @@ fn header_counts_people_and_names_recorders() {
 
 #[test]
 fn record_toast_is_shown_once_per_recording() {
-    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let names = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
     let mut toasts = RecordToasts::default();
     assert_eq!(
         toasts.update(&names(&["Вера"]), true),
@@ -310,13 +316,13 @@ fn record_toast_is_shown_once_per_recording() {
         "новый пишущий — новый тост"
     );
     // Собственное переподключение: список пустеет и возвращается — молча.
-    assert!(toasts.update(&[], false).is_empty());
+    assert_eq!(toasts.update(&[], false), Vec::<String>::new());
     assert!(
         toasts.update(&names(&["Вера"]), true).is_empty(),
         "после переподключения о прежнем не говорят"
     );
     // Запись закончилась при живой связи и началась снова — тост снова.
-    assert!(toasts.update(&[], true).is_empty());
+    assert_eq!(toasts.update(&[], true), Vec::<String>::new());
     assert_eq!(toasts.update(&names(&["Вера"]), true), vec!["Вера".to_string()]);
 }
 
@@ -327,11 +333,11 @@ fn share_toast_names_who_stopped_and_skips_reconnects() {
         toasts.update(&[me(), anna()], true).is_empty(),
         "вход в комнату с идущим показом — без тоста"
     );
-    assert!(toasts.update(&[me(), anna()], true).is_empty());
+    assert_eq!(toasts.update(&[me(), anna()], true), Vec::<String>::new());
     // Анна закончила показ.
     assert_eq!(toasts.update(&[me(), row("a", "Анна")], true), vec!["Анна".to_string()]);
     // Анна снова показывает и выходит из комнаты — показ кончился.
-    assert!(toasts.update(&[me(), anna()], true).is_empty());
+    assert_eq!(toasts.update(&[me(), anna()], true), Vec::<String>::new());
     assert_eq!(
         toasts.update(&[me()], true),
         vec!["Анна".to_string()],
@@ -433,8 +439,8 @@ fn room_shows_tiles_header_dock_and_the_people_panel() {
     let tile = |name: &str| {
         drawn
             .iter()
-            .filter(|d| d.text == name && d.rect.top() > 300.0)
-            .last()
+            .rev()
+            .find(|d| d.text == name && d.rect.top() > 300.0)
             .unwrap_or_else(|| panic!("плитка «{name}»"))
             .rect
             .left()
@@ -531,7 +537,9 @@ fn own_share_shows_the_preview_and_recording_shows_the_timer() {
     state.sharing = Sharing::Active("Монитор 1".to_string());
     state.recording = RecordingState::Active {
         folder: std::path::PathBuf::from("C:/Записи/встреча"),
-        started_at: Instant::now() - Duration::from_secs(754),
+        started_at: Instant::now()
+            .checked_sub(Duration::from_secs(754))
+            .expect("монотонные часы тикают дольше 754 секунд к моменту теста"),
     };
     load_preview(&ctx, &mut state);
     let (_, drawn, shapes) = show_offscreen(&ctx, &mut state);

@@ -64,6 +64,11 @@ impl<S: Sink> WavFile<S> {
     /// Дописывает тишину, пока в файле меньше `samples` отсчётов.
     pub(crate) fn pad_to(&mut self, samples: u64) -> io::Result<()> {
         while self.samples < samples {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "объём тишины в байтах: усечение не влияет на результат — ниже кусок \
+                          режется до размера `SILENCE`, и цикл допишет остальное"
+            )]
             let missing = ((samples - self.samples) * 2) as usize;
             let chunk = missing.min(SILENCE.len());
             self.file.write_all(&SILENCE[..chunk])?;
@@ -131,6 +136,11 @@ pub(crate) fn wav_header(sample_rate: u32, data_bytes: u32) -> [u8; 44] {
 }
 
 /// Позиция на шкале записи в отсчётах.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "микросекунды `Duration` в `u64` не усекаются ни для какой реальной записи: \
+              `u64` микросекунд — это 584 тысячи лет"
+)]
 fn samples_in(duration: Duration) -> u64 {
     duration.as_micros() as u64 * u64::from(SAMPLE_RATE) / 1_000_000
 }

@@ -1,4 +1,4 @@
-//! Тесты «Что показать»: машина SourcePicker и рисование диалога.
+//! Тесты «Что показать»: машина `SourcePicker` и рисование диалога.
 use crate::share::capture::{CaptureKind, CaptureTarget};
 
 use super::*;
@@ -105,7 +105,7 @@ fn draw_frame<R>(
     };
     let mut result = None;
     let mut output = ctx.run_ui(input, |ui| result = Some(draw(ui)));
-    let shapes: Vec<_> = output.shapes.drain(..).collect();
+    let shapes = std::mem::take(&mut output.shapes);
     output.drop_without_applying_deltas();
     let drawn = shapes
         .iter()
@@ -138,8 +138,7 @@ fn top(drawn: &[Drawn], s: &str) -> f32 {
     drawn
         .iter()
         .find(|d| d.text == s)
-        .map(|d| d.rect.top())
-        .unwrap_or_else(|| panic!("«{s}» не нарисован"))
+        .map_or_else(|| panic!("«{s}» не нарисован"), |d| d.rect.top())
 }
 
 fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
@@ -169,8 +168,7 @@ fn click(ctx: &egui::Context, picker: &mut SourcePicker, label: &str) -> Option<
     let target = drawn
         .iter()
         .find(|d| d.text == label)
-        .map(|d| d.rect.center())
-        .unwrap_or_else(|| panic!("«{label}» не нарисован"));
+        .map_or_else(|| panic!("«{label}» не нарисован"), |d| d.rect.center());
     let _ = draw_frame(ctx, vec![press(target, true)], |ui| show_what_to_show(ui.ctx(), picker)).0;
     draw_frame(ctx, vec![press(target, false)], |ui| {
         show_what_to_show(ui.ctx(), picker)

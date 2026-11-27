@@ -56,8 +56,8 @@ pub enum ExitQuestion {
 }
 
 impl ExitQuestion {
-    /// Текст вопроса — один на все три случая (решение 21).
-    pub fn ask(self) -> &'static str {
+    /// Текст вопроса — один на все три случая (решение 21), поэтому без `self`.
+    pub fn ask() -> &'static str {
         "Остановить запись и выйти из комнаты?"
     }
 
@@ -185,7 +185,7 @@ pub fn show_exit_question(ctx: &egui::Context, question: ExitQuestion) -> Option
         // «Узкий» диалог: 460 px, как у вопроса «Забыть сервер»; кнопки — «Отмена» и
         // подтверждающая (основная).
         ui.set_min_width(460.0);
-        ui.label(egui::RichText::new(question.ask()).font(egui::FontId::new(18.0, theme::heavy_family())));
+        ui.label(egui::RichText::new(ExitQuestion::ask()).font(egui::FontId::new(18.0, theme::heavy_family())));
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if primary_button_on(ui, question.confirm(), true).clicked() {

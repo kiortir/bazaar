@@ -30,8 +30,18 @@ pub struct StoreError(pub String);
 
 pub trait Store: Send + Sync {
     /// Сервер с комнатами по SHA-256 секрета ссылки. `None` — секрета в базе нет.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна или ответила ошибкой:
+    /// сбой соединения, запрос не выполнен.
     fn server_by_link(&self, link_hash: &[u8; 32]) -> Result<Option<StoredServer>, StoreError>;
     /// Создаёт сервер с комнатами одной операцией: в базе либо есть и сервер, и комнаты, либо ничего.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если вставка не удалась и операция откатилась
+    /// целиком: дубликат идентификатора сервера или хеша ссылки, недоступность базы.
     fn create_server(&self, server: &StoredServer, link_hash: &[u8; 32], created_at: u64) -> Result<(), StoreError>;
 }
 

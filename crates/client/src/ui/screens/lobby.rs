@@ -331,10 +331,7 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
         .as_mut()
         .map_or_else(|| (Vec::new(), Vec::new()), LobbyAudio::devices);
     let level = state.audio.as_mut().map_or(0.0, LobbyAudio::poll_level);
-    let microphone_on = state
-        .audio
-        .as_ref()
-        .is_some_and(LobbyAudio::microphone_on);
+    let microphone_on = state.audio.as_ref().is_some_and(LobbyAudio::microphone_on);
     let choice = state
         .audio
         .as_ref()
@@ -456,7 +453,7 @@ mod tests {
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
         let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state));
-        let shapes: Vec<_> = output.shapes.drain(..).collect();
+        let shapes = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
         let texts = shapes
             .iter()

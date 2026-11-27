@@ -67,7 +67,7 @@ const SIDE: i8 = 72;
 const TOP: i8 = 40;
 /// Видимых строк списка — пять, дальше прокрутка (5.1); строка — 40 px.
 const ROW_HEIGHT: f32 = 40.0;
-const VISIBLE_ROWS: usize = 5;
+const VISIBLE_ROWS: f32 = 5.0;
 /// Заглушка пустого списка: рамка высотой 132 px по прототипу.
 const EMPTY_HEIGHT: f32 = 132.0;
 
@@ -146,7 +146,7 @@ fn empty_list(ui: &mut egui::Ui) -> egui::Rect {
 /// Список серверов: видно пять строк, дальше прокрутка (5.1).
 fn server_list(ui: &mut egui::Ui, settings: &Settings, state: &mut Servers, actions: &mut Vec<ServersAction>) {
     egui::ScrollArea::vertical()
-        .max_height(ROW_HEIGHT * VISIBLE_ROWS as f32)
+        .max_height(ROW_HEIGHT * VISIBLE_ROWS)
         .id_salt("servers-list")
         .show(ui, |ui| {
             for remembered in &settings.servers {
@@ -263,7 +263,7 @@ mod tests {
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
         let mut output = ctx.run_ui(input, |ui| actions = show(ui, state, settings));
-        let shapes: Vec<_> = output.shapes.drain(..).collect();
+        let shapes = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
         let texts = shapes
             .iter()
@@ -352,8 +352,10 @@ mod tests {
     fn forgetting_asks_and_then_reports_the_id() {
         let ctx = egui::Context::default();
         let settings = settings_with(&[("id-штаб", "Штаб")]);
-        let mut state = Servers::default();
-        state.forget = Some(settings.servers[0].clone());
+        let mut state = Servers {
+            forget: Some(settings.servers[0].clone()),
+            ..Servers::default()
+        };
         let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
         assert!(texts.iter().any(|(t, _)| t == "Забыть сервер «Штаб»?"));
         assert!(

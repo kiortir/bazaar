@@ -12,10 +12,10 @@ use livekit_api::services::LiveKitApi;
 #[tokio::main]
 // Ошибки конфигурации и старта: stderr до журнала и выход с кодом 2 — поведение сервиса.
 #[expect(
-    clippy::exit,
+    clippy::expect_used,
     clippy::panic,
     clippy::print_stderr,
-    reason = "ошибки конфигурации и старта: печать в stderr и выход с кодом 2 — легальное поведение сервиса"
+    reason = "старт сервиса: без конфигурации, базы и слушателя продолжать бессмысленно; stderr печатается до инициализации журнала"
 )]
 async fn main() {
     env_logger::init();

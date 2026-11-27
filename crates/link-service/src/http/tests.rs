@@ -12,6 +12,7 @@ use axum::http::{Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use http_body_util::BodyExt;
+use std::collections::HashMap;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -50,7 +51,11 @@ impl RoomGate for FakeGate {
 
     fn participants(&self, room: String) -> BoxFut<'static, Result<Vec<proto::ParticipantInfo>, RoomError>> {
         self.asked.lock().unwrap().push(room);
-        let answer = if self.participants_fail.load(Ordering::SeqCst) { Err(RoomError("livekit не ответил".to_string())) } else { Ok(self.participants.lock().unwrap().clone()) };
+        let answer = if self.participants_fail.load(Ordering::SeqCst) {
+            Err(RoomError("livekit не ответил".to_string()))
+        } else {
+            Ok(self.participants.lock().unwrap().clone())
+        };
         Box::pin(async move { answer })
     }
 }
@@ -485,7 +490,7 @@ fn missing_livekit_room_is_an_empty_list() {
         ServiceError::Twirp(ServerError::Twirp(ServerErrorCode {
             code: code.to_string(),
             msg: "room not found".to_string(),
-            meta: Default::default(),
+            meta: HashMap::default(),
         }))
     };
     assert_eq!(

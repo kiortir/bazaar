@@ -79,7 +79,7 @@ pub struct RoomMedia {
 
 /// Состояние комнаты: всё, что окно знает о встрече, и раскладка между кадрами.
 pub struct Room {
-    pub room: RoomInfo,
+    pub info: RoomInfo,
     pub server_name: String,
     /// Имя пользователя: строка пользователя сайдбара и черновик поповера «Имя».
     pub user_name: String,
@@ -121,7 +121,7 @@ pub struct Room {
 impl Room {
     pub fn new(media: RoomMedia, room: RoomInfo, server_name: String, user_name: String, enhanced: bool) -> Self {
         Self {
-            room,
+            info: room,
             server_name,
             user_name,
             connection: CONNECTION_CONNECTED.to_string(),
@@ -179,7 +179,6 @@ impl Room {
         if self.watching == identity {
             return;
         }
-        self.watching = identity.clone();
         self.screen.clear();
         self.media.screen.set(None);
         self.screen_error = None;
@@ -190,6 +189,7 @@ impl Room {
         {
             self.watched_name = Some(row.name.clone());
         }
+        self.watching = identity;
     }
 }
 
@@ -204,18 +204,37 @@ enum Content {
     ScreenFailed,
 }
 
+/// Что известно о комнате для выбора основной области.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "таблица решений расклада: пять независимых сведений о комнате, каждый — свой член таблицы, а не режим работы"
+)]
+#[derive(Debug, PartialEq, Eq)]
+struct ContentInput {
+    /// Смотрим ли чужой экран.
+    watching: bool,
+    /// Пришёл ли кадр чужого экрана.
+    has_frame: bool,
+    /// Отказ приёма экрана выбранного показывающего (раздел 8).
+    failed: bool,
+    /// Идёт ли собственный показ.
+    sharing: bool,
+    /// Есть ли кадр своего превью.
+    has_preview: bool,
+}
+
 /// Выбор основной области: смотрим чужой экран, если выбор есть и кадр пришёл; без кадра —
 /// плитки, кроме отказа приёма (решение 22); свой показ без чужого — своё превью; иначе плитки.
-fn content(watching: bool, has_frame: bool, failed: bool, sharing: bool, has_preview: bool) -> Content {
-    if watching {
-        if has_frame {
+fn content(input: &ContentInput) -> Content {
+    if input.watching {
+        if input.has_frame {
             Content::Screen
-        } else if failed {
+        } else if input.failed {
             Content::ScreenFailed
         } else {
             Content::Tiles
         }
-    } else if sharing && has_preview {
+    } else if input.sharing && input.has_preview {
         Content::OwnPreview
     } else {
         Content::Tiles
@@ -300,6 +319,12 @@ const TILE_GAP_X: f32 = 16.0;
 const TILE_GAP_Y: f32 = 28.0;
 
 /// Прямоугольники плиток: ряды по ширине области, каждый ряд и вся стопка — по центру (7.3).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "расклад плиток: число рядов и столбцов намеренно округляется вниз, значения в диапазоне макета"
+)]
 fn tile_rects(area: egui::Rect, count: usize) -> Vec<egui::Rect> {
     // Отступы по прототипу: 28 по бокам, 24 сверху, 4 снизу.
     let inner = area.shrink2(egui::vec2(28.0, 0.0));
@@ -504,7 +529,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Room) -> Vec<Roo
 fn sidebar(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
     let Room {
         server_name,
-        room,
+        info,
         participants,
         sharing,
         recording,
@@ -524,7 +549,7 @@ fn sidebar(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
         ui,
         shell::Server {
             name: server_name.as_str(),
-            room: &*room,
+            room: &*info,
         },
         &occupants,
         flags,
@@ -647,7 +672,7 @@ fn header(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
             state.screen.size().map(|(width, height)| format!("{width}×{height}")),
         ),
         (None, Sharing::Active(source)) => (format!("Вы показываете «{source}»"), None),
-        (None, _) => (state.room.name.clone(), Some(count_line(state.participants.len()))),
+        (None, _) => (state.info.name.clone(), Some(count_line(state.participants.len()))),
     };
     let last_frame = watched.as_ref().is_some_and(|watched| !watched.live);
     let hint = watched
@@ -744,13 +769,13 @@ fn main_area(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>)
     let watched = watched(state);
     let has_frame = state.screen.size().is_some();
     let failed = state.screen_error.is_some();
-    match content(
-        state.watching.is_some(),
+    match content(&ContentInput {
+        watching: state.watching.is_some(),
         has_frame,
         failed,
-        matches!(state.sharing, Sharing::Active(_)),
-        state.preview.size().is_some(),
-    ) {
+        sharing: matches!(state.sharing, Sharing::Active(_)),
+        has_preview: state.preview.size().is_some(),
+    }) {
         Content::Screen => show_screen(ui, state, area),
         Content::ScreenFailed => {
             let reason = state
@@ -886,6 +911,67 @@ fn status_line(ui: &mut egui::Ui, tile: &Tile, actions: &mut Vec<RoomAction>) {
     }
 }
 
+/// Группа «Микрофон»: кнопка и «▾» в одной подложке; выключенный — красная группа.
+/// Возвращает «▾» — якорь поповера устройств.
+fn microphone_group(
+    ui: &mut egui::Ui,
+    state: &mut Room,
+    microphone_on: bool,
+    actions: &mut Vec<RoomAction>,
+) -> egui::Response {
+    let group = egui::Frame::new()
+        .fill(if microphone_on {
+            egui::Color32::from_white_alpha(0x0D)
+        } else {
+            theme::red_tint()
+        })
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(2, 0));
+    let caret = group
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let (symbol, tone) = if microphone_on {
+                    (Icon::Mic, Tone::Ghost)
+                } else {
+                    (Icon::MicOff, Tone::GhostOff)
+                };
+                if widgets::status_button(ui, symbol, "Микрофон", None, tone).clicked() {
+                    actions.push(RoomAction::ToggleMicrophone);
+                }
+                // ▾ — устройства: поповер открывается над ним.
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, widgets::DOCK_BUTTON), egui::Sense::hover());
+                let caret = ui.interact(rect, egui::Id::unique("room-devices-caret"), egui::Sense::click());
+                if ui
+                    .ctx()
+                    .read_response(caret.id)
+                    .is_some_and(|previous| previous.hovered())
+                {
+                    ui.painter()
+                        .rect_filled(rect, 8.0, egui::Color32::from_black_alpha(0x38));
+                }
+                widgets::icon(
+                    ui.painter(),
+                    Icon::ChevronDown,
+                    egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
+                    if microphone_on {
+                        theme::TEXT_SECONDARY
+                    } else {
+                        theme::RED_TEXT
+                    },
+                );
+                caret
+            })
+        })
+        .inner
+        .inner;
+    if caret.clicked() {
+        state.devices_open = !state.devices_open;
+    }
+    let _ = caret.clone().on_hover_text(DEVICES_HINT);
+    caret
+}
+
 /// Панель управления (5.3): микрофон с ▾, показ, запись, «Выйти». Возвращает «▾» — якорь
 /// поповера устройств.
 fn dock(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>) -> egui::Response {
@@ -926,58 +1012,7 @@ fn dock(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>) -> e
         container.show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                // Микрофон: кнопка и ▾ в одной группе; выключенный — красная группа.
-                let group = egui::Frame::new()
-                    .fill(if microphone_on {
-                        egui::Color32::from_white_alpha(0x0D)
-                    } else {
-                        theme::red_tint()
-                    })
-                    .corner_radius(10.0)
-                    .inner_margin(egui::Margin::symmetric(2, 0));
-                let caret = group
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            let (symbol, tone) = if microphone_on {
-                                (Icon::Mic, Tone::Ghost)
-                            } else {
-                                (Icon::MicOff, Tone::GhostOff)
-                            };
-                            if widgets::status_button(ui, symbol, "Микрофон", None, tone).clicked() {
-                                actions.push(RoomAction::ToggleMicrophone);
-                            }
-                            // ▾ — устройства: поповер открывается над ним.
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(26.0, widgets::DOCK_BUTTON), egui::Sense::hover());
-                            let caret = ui.interact(rect, egui::Id::unique("room-devices-caret"), egui::Sense::click());
-                            if ui
-                                .ctx()
-                                .read_response(caret.id)
-                                .is_some_and(|previous| previous.hovered())
-                            {
-                                ui.painter()
-                                    .rect_filled(rect, 8.0, egui::Color32::from_black_alpha(0x38));
-                            }
-                            widgets::icon(
-                                ui.painter(),
-                                Icon::ChevronDown,
-                                egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
-                                if microphone_on {
-                                    theme::TEXT_SECONDARY
-                                } else {
-                                    theme::RED_TEXT
-                                },
-                            );
-                            caret
-                        })
-                    })
-                    .inner
-                    .inner;
-                if caret.clicked() {
-                    state.devices_open = !state.devices_open;
-                }
-                let _ = caret.clone().on_hover_text(DEVICES_HINT);
+                let caret = microphone_group(ui, state, microphone_on, actions);
                 // Показ экрана: пока запускается, кнопка недоступна с подсказкой (6.2).
                 let share = ui
                     .add_enabled_ui(!starting, |ui| {

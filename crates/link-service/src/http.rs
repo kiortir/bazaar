@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, State},
-    http::HeaderMap,
+    http::{HeaderMap, header},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -48,7 +48,7 @@ async fn page() -> impl IntoResponse {
          <body style=\"font-family:sans-serif;padding:2rem\"><h1>{APP_NAME}</h1>\
          <p>Откройте эту ссылку в приложении {APP_NAME}.</p></body></html>"
     );
-    ([(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], html)
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html)
 }
 
 /// Секрет из заголовка `Authorization: Bearer …`.
@@ -78,11 +78,11 @@ fn server_for(state: &AppState, headers: &HeaderMap) -> Result<StoredServer, Api
     state
         .store
         .server_by_link(&store::link_hash(secret))
-        .map_err(storage_error)?
+        .map_err(|error| storage_error(&error))?
         .ok_or(ApiError::InvalidLink)
 }
 
-fn storage_error(error: store::StoreError) -> ApiError {
+fn storage_error(error: &store::StoreError) -> ApiError {
     log::error!("база сервиса ссылок: {error}");
     ApiError::RoomUnavailable(format!("база данных: {error}"))
 }
@@ -130,7 +130,7 @@ async fn create_server(
     state
         .store
         .create_server(&server, &store::link_hash(&secret), store::now_unix())
-        .map_err(storage_error)?;
+        .map_err(|error| storage_error(&error))?;
     let link = Link {
         base: state.cfg.public_url.clone(),
         secret,

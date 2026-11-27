@@ -1,6 +1,13 @@
 //! Текстуры показа экрана: кадр в текстуре окна (`ScreenTexture`), прямоугольник
 //! показа на пиксельной сетке устройства и курсор отдельным слоем.
 
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "пиксельная математика показа: размеры кадров и области устройства в диапазоне макета, переводы usize↔u32↔i32↔f32 намеренны"
+)]
+
 use kiotalk_core::screen;
 
 use crate::share::view::{LatestFrame, ScreenTarget};

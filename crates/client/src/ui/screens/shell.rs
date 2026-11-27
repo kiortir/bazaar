@@ -483,7 +483,7 @@ mod tests {
         let mut output = ctx.run_ui(input, |ui| {
             actions = show_sidebar(ui, server, occupants, flags, status, "Дима", &mut chrome);
         });
-        let shapes: Vec<_> = output.shapes.drain(..).collect();
+        let shapes = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
         let texts = shapes
             .iter()

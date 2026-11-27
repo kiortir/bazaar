@@ -483,7 +483,7 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| actions.extend(show(ui, ctx, state, settings)));
-        let shapes: Vec<_> = output.shapes.drain(..).collect();
+        let shapes = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
         shapes
             .iter()
@@ -607,9 +607,11 @@ mod tests {
     #[test]
     fn create_dialog_prefills_secret_and_address() {
         let ctx = egui::Context::default();
-        let mut settings = Settings::default();
-        settings.organizer_secret = "organizer".into();
-        settings.server_url = "https://<service-domain>".into();
+        let mut settings = Settings {
+            organizer_secret: "organizer".into(),
+            server_url: "https://<service-domain>".into(),
+            ..Settings::default()
+        };
         let mut state = connect();
         let (actions, _) = show_offscreen(&ctx, &mut state, &settings);
         assert!(

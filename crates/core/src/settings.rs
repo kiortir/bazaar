@@ -71,15 +71,31 @@ pub enum SettingsError {
 }
 
 impl Settings {
+    /// Читает настройки из текста TOML.
+    ///
+    /// # Errors
+    ///
+    /// Текст не разбирается как настройки — `SettingsError::Parse`.
     pub fn parse(text: &str) -> Result<Self, SettingsError> {
         toml::from_str(text).map_err(|error| SettingsError::Parse(format!("файл настроек испорчен: {error}")))
     }
 
+    /// Сериализует настройки в текст TOML.
+    ///
+    /// # Errors
+    ///
+    /// Настройки не сериализуются — `SettingsError::Serialize` (для корректных значений
+    /// не встречается: все поля — строки и булевы).
     pub fn to_toml(&self) -> Result<String, SettingsError> {
         toml::to_string(self).map_err(|error| SettingsError::Serialize(error.to_string()))
     }
 
     /// Нет файла — пустые настройки, а не ошибка: так выглядит первый запуск.
+    ///
+    /// # Errors
+    ///
+    /// Файл есть, но не прочитался — `SettingsError::Read`; содержимое не разобралось —
+    /// `SettingsError::Parse`.
     pub fn load(path: &Path) -> Result<Self, SettingsError> {
         match fs::read_to_string(path) {
             Ok(text) => Self::parse(&text),
@@ -89,6 +105,11 @@ impl Settings {
     }
 
     /// Создаёт недостающие каталоги и перезаписывает файл целиком.
+    ///
+    /// # Errors
+    ///
+    /// Настройки не сериализовались — `SettingsError::Serialize`; каталог не создался
+    /// или файл не записался — `SettingsError::Write`.
     pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
         let text = self.to_toml()?;
         let dir = path
@@ -281,7 +302,7 @@ mod tests {
     #[test]
     fn old_file_without_servers_reads_as_empty_list() {
         let parsed = Settings::parse("name = \"Борис\"\nserver_url = \"https://<service-domain>\"\n").unwrap();
-        assert!(parsed.servers.is_empty());
+        assert_eq!(parsed.servers, [] as [RememberedServer; 0]);
     }
 
     #[test]

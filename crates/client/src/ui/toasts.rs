@@ -124,7 +124,7 @@ impl Toasts {
                                     );
                                     // «Перейти» — только у тостов с папкой (решение 23).
                                     if folder.is_some() && crate::ui::widgets::link_button(ui, JUMP).clicked() {
-                                        jump = folder.clone();
+                                        jump.clone_from(folder);
                                     }
                                 });
                             });
@@ -145,8 +145,8 @@ mod tests {
     #[test]
     fn toasts_with_a_folder_remember_it_and_expire_with_the_toast() {
         let mut toasts = Toasts::default();
-        let now = std::time::Instant::now();
-        let folder = std::path::PathBuf::from("C:/Записи/встреча");
+        let now = Instant::now();
+        let folder = PathBuf::from("C:/Записи/встреча");
         let text = "Запись остановлена. Файлы: C:/Записи/встреча";
         toasts.push_folder_at(text.to_string(), Some(folder.clone()), now);
         toasts.push_folder_at("Ссылка скопирована".to_string(), None, now);
@@ -155,9 +155,9 @@ mod tests {
             [(text.to_string(), folder)],
             "папку знает только тост о записи"
         );
-        let gone: [(String, std::path::PathBuf); 0] = [];
+        let gone: [(String, PathBuf); 0] = [];
         assert_eq!(
-            toasts.folders(now + std::time::Duration::from_millis(3601)),
+            toasts.folders(now + Duration::from_millis(3601)),
             gone,
             "3,6 с — тост с кнопкой ушёл"
         );
@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn toasts_keep_three_and_expire() {
         let mut toasts = Toasts::default();
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         for text in ["один", "два", "три", "четыре"] {
             toasts.push_at(text.to_string(), now);
         }
@@ -174,7 +174,7 @@ mod tests {
         // Краткий план писал `[""] as [&str; 0]`: приведение массивов не primitive и не собирается.
         let gone: [&str; 0] = [];
         assert_eq!(
-            toasts.texts(now + std::time::Duration::from_millis(3601)),
+            toasts.texts(now + Duration::from_millis(3601)),
             gone,
             "3,6 с — все ушли"
         );
