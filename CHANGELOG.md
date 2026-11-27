@@ -37,3 +37,13 @@
   закрывает SQLite.
 - Property-тесты проводки (курсор, WAV-заголовок, ключ шифрования) и thiserror
   вместо ручных `impl Display`.
+
+### Визуальная приёмка (conventions.md, §5)
+- Каркас `ui/visual/`: offscreen-харнесс `egui_kittest` (1280×800, тема и
+  замороженные анимации), правила вёрстки `no_overlaps` / `text_fits_container`
+  (горизонталь) / `within_viewport`, по-сценные allowlist'ы с «почему».
+- Реестр `inventory()` — 19 сцен на пяти экранах (`servers`, `connect`, `lobby`,
+  `room`, `shell`); снапшоты со строгим сравнением — эталоны в
+  `crates/client/assets/golden/`, bless — только `UPDATE_SNAPSHOTS=1`,
+  артефакты падения — в temp; галерея — `cargo nt visual_gallery`,
+  HTML-альбом в temp.
