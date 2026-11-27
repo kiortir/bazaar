@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::api::{ApiError, Created, ServerInfo};
 use crate::connect_screen::{Connect, ConnectAction};
-use crate::devices::{DeviceChoice, LobbyAudio};
+use crate::audio::devices::{DeviceChoice, LobbyAudio};
 use crate::dialogs::{self, ExitQuestion};
 use crate::link_check::LinkCheck;
 use crate::lobby_screen::{Lobby, LobbyAction, Poll};
@@ -1184,7 +1184,7 @@ mod tests {
     use std::sync::Arc;
     use crate::api::{ApiParticipant, RoomInfo, ServerBrief};
     use crate::connect_screen::{Connect, CreateServer};
-    use crate::devices::DeviceChoice;
+    use crate::audio::devices::DeviceChoice;
     use crate::dialogs::{ExitQuestion, Picker};
     use crate::link_check::LinkCheck;
     use crate::lobby_screen::{Lobby, LobbyAction};

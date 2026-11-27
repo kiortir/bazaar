@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 // Модуль подключается из исходника бинаря: у крейта нет библиотечной цели.
-#[path = "../src/capture.rs"]
+#[path = "../src/audio/capture.rs"]
 mod capture;
 
 use capture::Capture;

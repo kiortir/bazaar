@@ -11,14 +11,11 @@
 
 mod api;
 mod app;
-mod capture;
+mod audio;
 mod connect_screen;
 mod dialogs;
-mod devices;
-mod dfn;
 mod link_check;
 mod lobby_screen;
-mod mic_tract;
 mod room_screen;
 mod session;
 mod servers_screen;

@@ -22,8 +22,8 @@ use tokio::sync::mpsc;
 
 use crate::{
     api,
-    mic_tract::MicTract,
-    devices::LevelMeter,
+    audio::devices::LevelMeter,
+    audio::tract::MicTract,
     share::capture::{self, CaptureTarget, NOT_CONNECTED, ScreenShare},
     share::cursor::{self, CursorState},
     share::view::{LatestFrame, PreviewSink, ScreenTarget, Viewer, Watch},

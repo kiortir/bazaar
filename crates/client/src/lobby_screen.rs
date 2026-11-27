@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use crate::api::{ApiParticipant, RoomInfo};
-use crate::devices::LobbyAudio;
+use crate::audio::devices::LobbyAudio;
 use crate::session::JoinError;
 use crate::shell;
 
@@ -287,7 +287,7 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
     // Списки устройств и уровень живут только с трактом; в тестах (`audio: None`) их нет.
     let (microphones, outputs) = state.audio.as_mut().map_or_else(|| (Vec::new(), Vec::new()), |audio| audio.devices());
     let level = state.audio.as_mut().map_or(0.0, |audio| audio.poll_level());
-    let microphone_on = state.audio.as_ref().is_some_and(crate::devices::LobbyAudio::microphone_on);
+    let microphone_on = state.audio.as_ref().is_some_and(crate::audio::devices::LobbyAudio::microphone_on);
     let choice = state
         .audio
         .as_ref()

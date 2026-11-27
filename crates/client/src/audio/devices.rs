@@ -14,7 +14,7 @@ use std::sync::{
 use livekit::prelude::{PlatformAudio, PlayoutDeviceId};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::mic_tract::MicTract;
+use crate::audio::tract::MicTract;
 use crate::session::Device;
 use crate::widgets::frame_level;
 
@@ -85,7 +85,7 @@ pub struct LobbyAudio {
 
 impl LobbyAudio {
     /// Стартует аудио лобби. Вызывается внутри tokio-контекста: и тракт, и задача отказов
-    /// спавнятся `tokio::spawn` из текущего контекста, как в `mic_tract.rs` (в окне —
+    /// спавнятся `tokio::spawn` из текущего контекста, как в `tract.rs` (в окне —
     /// под `_guard = rt.handle().enter()`).
     pub fn start(microphone_on: bool, enhanced: bool) -> Self {
         let audio = match PlatformAudio::new() {

@@ -23,7 +23,7 @@ use std::time::Duration;
 use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::Array2;
 
-use crate::mic_tract::pcm_i16;
+use crate::audio::tract::pcm_i16;
 
 /// Кадр тракта, отсчётов (10 мс при 48 кГц) — размер, которого ждёт модель.
 pub(crate) const FRAME: usize = 480;
