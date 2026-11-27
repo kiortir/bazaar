@@ -1,5 +1,13 @@
-//! Тесты улучшенного шумоподавления: уставка A9, машина состояний DfnFilter,
+//! Тесты улучшенного шумоподавления: уставка A9, машина состояний `DfnFilter`,
 //! проводка кадров и конверсии PCM.
+
+// Синтетические отсчёты: маркеры и индексы тестов приводятся к PCM-масштабу по замыслу.
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "синтетические отсчёты тестов: маркеры-индексы приводятся к PCM-масштабу по замыслу, значения заведомо в диапазоне"
+)]
 
 use super::engine::DfEngine;
 use super::stage::{FakeStage, ThreadStage};
@@ -81,7 +89,7 @@ fn marker_frame(k: i32) -> [i16; FRAME] {
     frame
 }
 
-/// Прогоняет кадры 0..n: выход RNNoise всегда [700; 480], вероятность речи — k/1000.
+/// Прогоняет кадры 0..n: выход `RNNoise` всегда [700; 480], вероятность речи — k/1000.
 fn run(machine: &mut DfnFilter, n: usize) -> Vec<(Vec<i16>, f32)> {
     let mut aired = Vec::new();
     let rn: Vec<i16> = vec![700; FRAME];

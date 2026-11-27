@@ -70,10 +70,19 @@ fn main() {
             );
         }
     }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "метрики зонда — диагностика на глаз: точность u64 сверх f64 не нужна"
+    )]
     let seconds = seconds.max(1) as f64;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "метрики зонда — диагностика на глаз: точность u64 сверх f64 не нужна"
+    )]
+    let rate = frames as f64 / seconds;
     println!(
         "итог: {} кадров/с, пик {} — {}",
-        frames as f64 / seconds,
+        rate,
         peak,
         if peak > 0 {
             "звук идёт"

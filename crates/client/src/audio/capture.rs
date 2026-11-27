@@ -38,6 +38,14 @@ const RATE: u32 = 48_000;
 /// Отсчёты пакета в моно [-1.0, 1.0]: каналы усредняются, float32 и int16 распознаются
 /// по формату микширования.
 #[cfg(any(windows, test))]
+#[expect(
+    clippy::unwrap_used,
+    reason = "чанк из `chunks_exact(4)`/`chunks_exact(2)` заведомо ровно нужной длины: `try_into` в массив не может отказать"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "сумма i16-отсчётов по каналам: |sum| ≤ 32768·channels, у формата микширования каналы исчисляются единицами — в i32 помещается заведомо"
+)]
 fn packet_samples(bytes: &[u8], channels: u32, float: bool) -> Vec<f64> {
     if float {
         let stride = 4 * channels as usize;
@@ -102,6 +110,10 @@ impl Resampler {
 }
 
 #[cfg(any(windows, test))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "отсчёты PCM: `clamp(-1.0, 1.0)` перед округлением гарантирует |значение| ≤ 32767 — в i16 помещается по замыслу"
+)]
 fn to_i16(sample: f64) -> i16 {
     (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
@@ -232,6 +244,10 @@ mod imp {
     /// Столько нить ждёт событие захвата, прежде чем проверить флаг остановки.
     const WAIT_MS: u32 = 200;
     /// COM уже запущен на нити в другом режиме: для захвата это не помеха.
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "HRESULT — i32: u32-литерал кода ошибки со старшим битом читается знаком, как задумано в Windows"
+    )]
     const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
     /// `WAVE_FORMAT_EXTENSIBLE` и `IEEE_FLOAT` в windows-sys нет: значения из заголовков Windows.
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -422,8 +438,18 @@ mod imp {
         }
     }
 
+    /// HRESULT как 32-битный код: коды ошибок Windows печатаются hex без знаковой трактовки.
+    fn hex_hr(hr: HRESULT) -> u32 {
+        #[expect(
+            clippy::cast_sign_loss,
+            reason = "HRESULT хранится как i32, но печать кода ошибки Windows — всегда 32-битный hex без знака"
+        )]
+        let raw = hr as u32;
+        raw
+    }
+
     fn failed(context: &str, hr: HRESULT) -> String {
-        format!("{context}: ошибка 0x{:08X}", hr as u32)
+        format!("{context}: ошибка 0x{:08X}", hex_hr(hr))
     }
 
     fn try_hr(hr: HRESULT, context: &str) -> Result<(), String> {
@@ -439,9 +465,12 @@ mod imp {
         stop: &AtomicBool,
         ready: &std::sync::mpsc::Sender<Outcome>,
     ) {
+        // SAFETY: `CoInitializeEx` допускает нулевой reserved-указатель; инициализация
+        // выполняется ровно один раз на этой нити, `CoUninitialize` — только при успешной
+        // (com == 0) инициализации, как требует баланс COM.
         unsafe {
             let com = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED as u32);
-            log::debug!("самозахват: CoInitializeEx -> 0x{:08X}", com as u32);
+            log::debug!("самозахват: CoInitializeEx -> 0x{:08X}", hex_hr(com));
             if com != 0 && com != RPC_E_CHANGED_MODE {
                 let _ = ready.send(Outcome::Failed(failed("инициализация COM", com)));
                 return;
@@ -467,7 +496,38 @@ mod imp {
         stop: &AtomicBool,
         ready: &std::sync::mpsc::Sender<Outcome>,
     ) -> Result<(), String> {
+        // SAFETY: цепочка помощников держит валидные COM-указатели: `open_audio_client`
+        // возвращает активированный клиент или ошибку (освободив промежуточные объекты),
+        // `mix_format_of` и `start_capture` при неудаче освобождают клиента сами; после
+        // успеха `capture` и `event` живы до разбора тракта в конце функции.
+        unsafe {
+            let client = open_audio_client(device)?;
+            let mix = mix_format_of(client)?;
+            let (capture, event) = start_capture(client, mix)?;
+
+            // Захват пошёл: стартер отпускаем, дальше нить читает кадры до флага остановки.
+            let _ = ready.send(Outcome::Started);
+            let reading = read_packets(capture, event, frames, stop, mix);
+            if let Err(error) = &reading {
+                // Захват умер сам (не по флагу остановки): причина уходит в канал смерти тракта.
+                let _ = ended.send(error.clone());
+            }
+
+            let _ = ((*client).vtable.read().stop)(client);
+            let _ = ((*capture).vtable.read().release)(capture);
+            let _ = ((*client).vtable.read().release)(client);
+            CloseHandle(event);
+            reading
+        }
+    }
+
+    /// Перечислитель COM-устройств, открытие устройства ввода, активация аудиоклиента.
+    /// При неудаче всё созданное к этому моменту освобождено.
+    unsafe fn open_audio_client(device: Option<&str>) -> Result<*mut IAudioClient, String> {
         // Издание 2024 требует явных unsafe-блоков и внутри unsafe-функций.
+        // SAFETY: перечислитель и устройство получены от `CoCreateInstance`/WASAPI с
+        // проверкой кода возврата (успешный HRESULT гарантирует валидность out-указателя);
+        // `release` вызывается сразу после последнего использования каждого указателя.
         unsafe {
             let mut enumerator: *mut IMMDeviceEnumerator = ptr::null_mut();
             try_hr(
@@ -507,7 +567,17 @@ mod imp {
             );
             let _ = ((*endpoint).vtable.read().release)(endpoint);
             try_hr(activated, "активация аудиоклиента")?;
+            Ok(client)
+        }
+    }
 
+    /// Формат микширования устройства. Не получен или не распознан — клиент освобождается,
+    /// сообщается ошибка.
+    unsafe fn mix_format_of(client: *mut IAudioClient) -> Result<MixFormat, String> {
+        // SAFETY: `client` — валидный указатель активированного аудиоклиента (HRESULT
+        // активации проверен); `format` владеет памятью от WASAPI и освобождается
+        // `CoTaskMemFree` на обоих путях выхода.
+        unsafe {
             // Формат микширования — то, с чем разделяемый режим принимает кадры.
             let mut format: *mut WAVEFORMATEX = ptr::null_mut();
             if let Err(error) = try_hr(
@@ -517,15 +587,26 @@ mod imp {
                 let _ = ((*client).vtable.read().release)(client);
                 return Err(error);
             }
-            let mix = if let Some(mix) = mix_format(&*format) {
-                mix
-            } else {
+            let Some(mix) = mix_format(&*format) else {
                 CoTaskMemFree(format.cast());
                 let _ = ((*client).vtable.read().release)(client);
                 return Err("формат микширования не распознан (не PCM и не float)".to_string());
             };
             CoTaskMemFree(format.cast());
+            Ok(mix)
+        }
+    }
 
+    /// Инициализация разделяемого захвата, событие, клиент захвата, старт потока. При любой
+    /// неудаче трак разбирается (stop/release/`CloseHandle`) и сообщается ошибка.
+    unsafe fn start_capture(
+        client: *mut IAudioClient,
+        mix: MixFormat,
+    ) -> Result<(*mut IAudioCaptureClient, HANDLE), String> {
+        // SAFETY: `client` — валидный указатель активированного аудиоклиента; шаги идут в
+        // порядке WASAPI (initialize → событие → get_service → start), при каждом отказе
+        // созданное освобождается: release клиента, release захвата, `CloseHandle` события.
+        unsafe {
             // Разделяемый режим инициализируется копией формата с тегом без расширения.
             let request = request_format(&mix);
             let initialized = ((*client).vtable.read().initialize)(
@@ -585,20 +666,7 @@ mod imp {
                 CloseHandle(event);
                 return Err(error);
             }
-
-            // Захват пошёл: стартер отпускаем, дальше нить читает кадры до флага остановки.
-            let _ = ready.send(Outcome::Started);
-            let reading = read_packets(capture, event, frames, stop, mix);
-            if let Err(error) = &reading {
-                // Захват умер сам (не по флагу остановки): причина уходит в канал смерти тракта.
-                let _ = ended.send(error.clone());
-            }
-
-            let _ = ((*client).vtable.read().stop)(client);
-            let _ = ((*capture).vtable.read().release)(capture);
-            let _ = ((*client).vtable.read().release)(client);
-            CloseHandle(event);
-            reading
+            Ok((capture, event))
         }
     }
 
@@ -628,6 +696,10 @@ mod imp {
                 // Расширение лежит сразу после базового формата; сам он packed(1), поэтому
                 // SubFormat копируется по байтам: ссылка на поле была бы не выровнена.
                 let ext = ptr::from_ref::<WAVEFORMATEX>(format).cast::<WAVEFORMATEXTENSIBLE>();
+                // SAFETY: `ext` указывает на WAVEFORMATEXTENSIBLE, который WASAPI вернул в
+                // `get_mix_format` (формат валиден и жив до `CoTaskMemFree`); базовый формат
+                // packed(1), поэтому SubFormat читается `read_unaligned` по `addr_of`, без
+                // ссылки на невыровненное поле.
                 let sub: GUID = unsafe { ptr::addr_of!((*ext).SubFormat).read_unaligned() };
                 if guid_eq(&sub, &SUBTYPE_IEEE_FLOAT) {
                     Some(MixFormat {
@@ -664,7 +736,7 @@ mod imp {
             nSamplesPerSec: mix.rate,
             nAvgBytesPerSec: mix.rate * u32::from(channels) * u32::from(bytes_per_sample),
             nBlockAlign: channels * bytes_per_sample,
-            wBitsPerSample: u16::try_from(bytes_per_sample * 8).unwrap_or(16),
+            wBitsPerSample: bytes_per_sample * 8,
             cbSize: 0,
         }
     }
@@ -678,6 +750,10 @@ mod imp {
         stop: &AtomicBool,
         mix: MixFormat,
     ) -> Result<(), String> {
+        // SAFETY: `capture` и `event` — валидные указатель клиента захвата (из `get_service`)
+        // и HANDLE события, живые до конца функции (release/`CloseHandle` в `capture_setup`);
+        // `data` из `get_buffer` валиден ровно на `count·channels·байт` — эта длина и задаёт
+        // границы среза `from_raw_parts`.
         unsafe {
             let mut resampler = Resampler::new();
             loop {
@@ -686,7 +762,12 @@ mod imp {
                 }
                 let wait = WaitForSingleObject(event, WAIT_MS);
                 if wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT {
-                    return Err(failed("ожидание кадров", wait as i32));
+                    #[expect(
+                        clippy::cast_possible_wrap,
+                        reason = "код возврата `WaitForSingleObject` — DWORD (u32); печатается как HRESULT — i32 без знаковой трактовки"
+                    )]
+                    let hr = wait as i32;
+                    return Err(failed("ожидание кадров", hr));
                 }
                 loop {
                     let mut packet = 0u32;

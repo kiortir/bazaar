@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{fmt::Write as _, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use kiotalk_core::link::Link;
@@ -92,7 +92,7 @@ pub enum ApiError {
 }
 
 impl ApiError {
-    pub fn text(&self) -> String {
+    pub fn text(self) -> String {
         match self {
             Self::ServerUnavailable => "Сервер недоступен".to_string(),
             Self::InvalidLink => "Ссылка неверна. Попросите её у участников сервера.".to_string(),
@@ -103,7 +103,7 @@ impl ApiError {
     }
 
     /// «Повторить» показывается, только когда сервер не ответил.
-    pub fn retryable(&self) -> bool {
+    pub fn retryable(self) -> bool {
         matches!(self, Self::ServerUnavailable)
     }
 }
@@ -118,7 +118,10 @@ fn authorized(request: ureq::Request, secret: &str) -> ureq::Request {
     for byte in secret.bytes() {
         match byte {
             0x21..=0x7E => on_the_wire.push(byte as char),
-            _ => on_the_wire.push_str(&format!("%{byte:02X}")),
+            // Запись в String не отказывает.
+            _ => {
+                let _ = write!(on_the_wire, "%{byte:02X}");
+            }
         }
     }
     request
@@ -461,7 +464,7 @@ mod tests {
         assert!(head.starts_with("post /api/servers http/1.1"), "{head}");
         assert!(head.contains("authorization: bearer organizer"), "{head}");
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
             json!({ "name": "Штаб" })
         );
     }
@@ -530,7 +533,8 @@ mod tests {
     #[test]
     fn empty_participants_are_an_empty_list() {
         let (base, _) = serve_once("200 OK", r#"{"participants":[]}"#);
-        assert!(fetch_participants(&link(&base), "default").unwrap().is_empty());
+        let rows = fetch_participants(&link(&base), "default").unwrap();
+        assert_eq!(rows, Vec::new());
     }
 }
 

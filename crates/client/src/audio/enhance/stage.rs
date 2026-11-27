@@ -22,6 +22,10 @@ pub(crate) enum StagePoll {
 }
 
 /// Ответ нити на поданный кадр.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "кадр 480 отсчётов i16 — штатный груз стадии: `Box` добавил бы аллокацию на каждый кадр тракта ради пары байтов выигрыша"
+)]
 #[derive(Debug)]
 pub(crate) enum StageReply {
     /// Выход фильтра для кадра, поданного тремя вызовами раньше.
@@ -83,6 +87,10 @@ impl ThreadStage {
 }
 
 /// Тело нити: ничего, кроме модели. Умирает вместе с каналом кадров (`shutdown`).
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "тело нити принимает владение каналами и флагами: передача по значению переносит их из `move`-замыкания в нить, где они живут до её конца"
+)]
 fn thread_body(
     input: std::sync::mpsc::Receiver<[i16; FRAME]>,
     output: std::sync::mpsc::Sender<[i16; FRAME]>,
@@ -167,6 +175,10 @@ pub(crate) struct FakeStage {
 
 #[cfg(test)]
 impl FakeStage {
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "`new` — фабрика `StageFactory`: возвращает `Box<dyn EnhancedStage>`, подменяя рабочую нить в тестах; `Self` скрыт за объектной безопасностью"
+    )]
     pub(crate) fn new() -> Box<dyn EnhancedStage> {
         Box::new(Self {
             queue: std::collections::VecDeque::new(),

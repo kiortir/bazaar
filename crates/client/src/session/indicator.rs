@@ -30,6 +30,10 @@ struct Body {
 
 /// Сообщение всем участникам: пишущий представляется именем. Надёжное: доходит и после потерь,
 /// ведь по нему другие узнают, что их записывают.
+#[expect(
+    clippy::expect_used,
+    reason = "инвариант: сериализация структуры со строковым полем в Vec<u8> не отказывает"
+)]
 pub fn message(signal: Signal, name: &str) -> DataPacket {
     let payload = serde_json::to_vec(&Body { name: name.to_string() }).expect("имя всегда записывается в JSON");
     DataPacket {
@@ -88,7 +92,7 @@ mod tests {
         assert_eq!(packet.topic.as_deref(), Some("recording_started"));
         assert_eq!(packet.payload, r#"{"name":"Анна"}"#.as_bytes());
         assert!(packet.reliable);
-        assert!(packet.destination_identities.is_empty());
+        assert_eq!(packet.destination_identities, Vec::new());
         assert_eq!(
             message(Signal::Stopped, "Анна").topic.as_deref(),
             Some("recording_stopped")

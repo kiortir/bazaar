@@ -164,7 +164,7 @@ impl LobbyAudio {
     /// Выбор микрофона: запоминается, живому тракту — переключение захвата. `None` —
     /// системное по умолчанию.
     pub fn select_microphone(&mut self, id: Option<String>) {
-        self.choice.microphone = id.clone();
+        self.choice.microphone.clone_from(&id);
         if let Some(tract) = &self.tract {
             tract.switch_device(id);
         }

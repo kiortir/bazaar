@@ -47,6 +47,10 @@ struct ParticipantsOutcome {
     result: Result<Vec<crate::api::ApiParticipant>, ApiError>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "машина состояний экрана: вариант — экран целиком со своим состоянием, бокчить ради выравнивания размера нет смысла"
+)]
 enum Screen {
     Servers(Servers),
     Connect(Connect),
@@ -61,6 +65,10 @@ struct ServerState {
     view: ServerView,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "машина состояний вида сервера: комната несёт медиа и списки целиком, бокчить ради выравнивания размера нет смысла"
+)]
 enum ServerView {
     Lobby(Lobby),
     Room(Room),
@@ -68,7 +76,7 @@ enum ServerView {
 
 /// Желаемый вид окна по экрану (P5): заголовок, размер, минимум.
 #[derive(Clone, Debug, PartialEq)]
-struct DesiredWindow {
+pub(crate) struct DesiredWindow {
     title: String,
     size: (f32, f32),
     min: (f32, f32),
@@ -122,6 +130,10 @@ pub struct App {
 impl App {
     pub fn new(ctx: egui::Context) -> Self {
         crate::ui::theme::install(&ctx);
+        #[expect(
+            clippy::expect_used,
+            reason = "старт приложения: без runtime продолжать бессмысленно (conventions.md §11)"
+        )]
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

@@ -83,6 +83,11 @@ fn growth(previous: Counters, current: Counters) -> Option<Growth> {
 }
 
 /// Строка журнала: прирост за интервал и текущий джиттер.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "инвариант: джиттер из статистики WebRTC неотрицателен и конечен, округлённые миллисекунды заведомо влезают в u64"
+)]
 fn line(name: &str, growth: Growth, jitter: f64) -> String {
     format!(
         "звук {name}: за {} с принято {} пакетов ({} КБ), потеряно {}, джиттер {} мс, \

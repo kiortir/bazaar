@@ -71,8 +71,8 @@ impl App {
                 if let Some(view) = self.room_view() {
                     view.microphones = microphones;
                     view.outputs = outputs;
-                    view.microphone = microphone.clone();
-                    view.output = output.clone();
+                    view.microphone.clone_from(&microphone);
+                    view.output.clone_from(&output);
                 }
                 // Сессия отчиталась фактическим выбором (по спискам устройств) — он и
                 // есть выбор приложения: лобби и следующий вход начнутся с него.
@@ -306,7 +306,7 @@ impl App {
         // Сервер ставится первым в список — новый добавляет. Адрес сервиса берётся
         // из первой ссылки, по которой вошли, если его ещё не задали.
         if self.settings.server_url.is_empty() {
-            self.settings.server_url = link.base.clone();
+            self.settings.server_url.clone_from(&link.base);
         }
         self.settings
             .touch_server(&info.server.id, &info.server.name, &link.url());

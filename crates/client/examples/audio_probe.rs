@@ -19,7 +19,6 @@
 #![expect(
     clippy::print_stdout,
     clippy::unwrap_used,
-    clippy::expect_used,
     reason = "зонд разбирает путь аудио вживую: вывод в терминал — его назначение"
 )]
 
@@ -97,6 +96,10 @@ impl Wav {
     }
 
     fn finish(mut self) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "инвариант формата WAV: размер данных дорожки зонда — минуты звука, заведомо влезает в u32"
+        )]
         let data_bytes = (self.samples * 2) as u32;
         let _ = self.file.seek(SeekFrom::Start(4));
         let _ = self.file.write_all(&data_bytes.saturating_add(36).to_le_bytes());
@@ -131,6 +134,10 @@ impl Metrics {
         }
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "метрики зонда — диагностика на глаз: точность u64 сверх f64 не нужна"
+    )]
     fn rms(&self) -> f64 {
         if self.samples == 0 {
             return 0.0;
@@ -157,7 +164,13 @@ fn spawn_reader(label: String, stream: NativeAudioStream, wav: Wav, shared: Shar
                         let sum: i32 = (0..channels)
                             .map(|ch| i32::from(frame.data[index * channels + ch]))
                             .sum();
-                        (sum / channels as i32) as i16
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_possible_wrap,
+                            reason = "усреднение каналов даёт отсчёт в диапазоне i16 по построению; каналов у кадра WebRTC — единицы"
+                        )]
+                        let sample = (sum / channels as i32) as i16;
+                        sample
                     })
                     .collect()
             };
@@ -169,6 +182,10 @@ fn spawn_reader(label: String, stream: NativeAudioStream, wav: Wav, shared: Shar
     });
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "зонд — линейный сценарий прогона: одна select-петля со всеми измерениями, резать её — терять читаемость отладочного инструмента"
+)]
 async fn join(
     name: &str,
     seconds: u64,
@@ -296,20 +313,22 @@ async fn join(
             }
             () = tokio::time::sleep_until(stat_next) => {
                 stat_next += Duration::from_secs(5);
-                let mut metrics = shared.lock().unwrap();
-                for (label, metric) in metrics.iter_mut() {
-                    println!(
-                        "[{name}] t={:>3}s {label:<22} кадры={:>4} отсчёты={:>7} RMS={:7.1} пик={:>5} за_окно={}",
-                        started.elapsed().as_secs(),
-                        metric.frames,
-                        metric.samples,
-                        metric.rms(),
-                        metric.peak,
-                        metric.window_samples,
-                    );
-                    metric.window_samples = 0;
+                // Замок не должен жить до await статистики ниже: читаем метрики в отдельной области.
+                {
+                    let mut metrics = shared.lock().unwrap();
+                    for (label, metric) in metrics.iter_mut() {
+                        println!(
+                            "[{name}] t={:>3}s {label:<22} кадры={:>4} отсчёты={:>7} RMS={:7.1} пик={:>5} за_окно={}",
+                            started.elapsed().as_secs(),
+                            metric.frames,
+                            metric.samples,
+                            metric.rms(),
+                            metric.peak,
+                            metric.window_samples,
+                        );
+                        metric.window_samples = 0;
+                    }
                 }
-                drop(metrics);
                 if let Ok(stats) = room.get_stats().await {
                     for stat in stats.publisher_stats.iter().chain(stats.subscriber_stats.iter()) {
                         match stat {

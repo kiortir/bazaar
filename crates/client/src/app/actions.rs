@@ -174,8 +174,9 @@ impl App {
                 self.save_settings();
                 self.open_server(link, info);
             }
-            // Диалог предзаполняет сам экран при рисовании — машине состояний делать нечего.
-            ConnectAction::OpenCreate => {}
+            // Диалог предзаполняет сам экран при рисовании (`OpenCreate`); после `CancelCreate`
+            // поздний ответ отбрасывается в `apply_created` — машине состояний делать нечего.
+            ConnectAction::OpenCreate | ConnectAction::CancelCreate => {}
             ConnectAction::Check(link) => {
                 let tx = self.check_tx.clone();
                 self.rt.spawn(async move {
@@ -201,8 +202,6 @@ impl App {
                     let _ = tx.send(result);
                 });
             }
-            // Диалог экран уже закрыл: поздний ответ отбрасывается в `apply_created`.
-            ConnectAction::CancelCreate => {}
         }
     }
 
@@ -251,7 +250,7 @@ impl App {
                 if name.is_empty() {
                     return;
                 }
-                self.settings.name = name.clone();
+                self.settings.name.clone_from(&name);
                 self.save_settings();
                 if let Screen::Server(state) = &mut self.screen {
                     let ServerView::Lobby(lobby) = &mut state.view else {
@@ -306,7 +305,7 @@ impl App {
                 if name.is_empty() {
                     return;
                 }
-                self.settings.name = name.clone();
+                self.settings.name.clone_from(&name);
                 self.save_settings();
                 if let Some(view) = self.room_view() {
                     view.chrome.name_draft = None;

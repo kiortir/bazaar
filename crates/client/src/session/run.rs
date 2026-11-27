@@ -16,7 +16,7 @@ use crate::audio::devices::LevelMeter;
 use crate::audio::tract::MicTract;
 use crate::session::devices::{device_lists, devices_event};
 use crate::session::indicator::{self, Recorders, Signal};
-use crate::session::microphone::{drain_level, set_microphone, sync_level_tap};
+use crate::session::microphone::{MicSwitch, drain_level, set_microphone, sync_level_tap};
 use crate::session::participants::{
     note_screen, participants_event, set_microphone_state, set_screen_state, upsert_row,
 };
@@ -37,6 +37,10 @@ use super::{
 };
 
 /// Подключается к комнате и обслуживает встречу, пока не случится `End`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "select-петля встречи — монолит по замыслу (conventions.md §4), состояние общее между ветвями"
+)]
 pub(crate) async fn run(
     params: JoinParams,
     target: &Target,
@@ -105,23 +109,19 @@ pub(crate) async fn run(
     // Ошибки улучшенного шумоподавления: тракт продолжает работать на RNNoise.
     let (enhanced_failed_tx, mut enhanced_failed_rx) = mpsc::unbounded_channel::<String>();
     if microphone_on {
-        if let Err(error) = set_microphone(
-            &room,
-            &mut tract,
-            microphone.clone(),
+        let switch = MicSwitch {
+            device: microphone.clone(),
             enhanced_noise_suppression,
-            &tract_failed_tx,
-            &enhanced_failed_tx,
-            &mut published,
-            true,
-        )
-        .await
-        {
+            failures: &tract_failed_tx,
+            enhanced_failures: &enhanced_failed_tx,
+            on: true,
+        };
+        if let Err(error) = set_microphone(&room, &mut tract, &mut published, switch).await {
             log::warn!("микрофон: {error}");
             notices.push(MICROPHONE_UNAVAILABLE.to_string());
         }
     }
-    sync_level_tap(&tract, false, &mut level_tap, &mut level_meter);
+    sync_level_tap(tract.as_ref(), false, &mut level_tap, &mut level_meter);
 
     let _ = tx.send(UiEvent::Connected {
         room: target.room_name.clone(),
@@ -243,9 +243,8 @@ pub(crate) async fn run(
     let end = loop {
         tokio::select! {
             event = events.recv() => {
-                let event = match event {
-                    Some(event) => event,
-                    None => break End::Lost(CONNECTION_LOST.to_string()),
+                let Some(event) = event else {
+                    break End::Lost(CONNECTION_LOST.to_string());
                 };
                 match event {
                     RoomEvent::ConnectionStateChanged(state) => {
@@ -490,9 +489,8 @@ pub(crate) async fn run(
                 }
             }
             command = commands.recv() => {
-                let command = match command {
-                    Some(command) => command,
-                    None => break End::Left,
+                let Some(command) = command else {
+                    break End::Left;
                 };
                 match command {
                     SessionCommand::Leave => break End::Left,
@@ -503,7 +501,14 @@ pub(crate) async fn run(
                         if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
                             let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
                         } else {
-                            match set_microphone(&room, &mut tract, microphone.clone(), enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, on).await {
+                            let switch = MicSwitch {
+                                device: microphone.clone(),
+                                enhanced_noise_suppression,
+                                failures: &tract_failed_tx,
+                                enhanced_failures: &enhanced_failed_tx,
+                                on,
+                            };
+                            match set_microphone(&room, &mut tract, &mut published, switch).await {
                                 Ok(installed) => replaced = installed,
                                 Err(error) => {
                                     log::warn!("микрофон: {error}");
@@ -512,7 +517,7 @@ pub(crate) async fn run(
                                 }
                             }
                         }
-                        sync_level_tap(&tract, replaced, &mut level_tap, &mut level_meter);
+                        sync_level_tap(tract.as_ref(), replaced, &mut level_tap, &mut level_meter);
                         send_participants!();
                     }
                     SessionCommand::SelectMicrophone(id) => {
@@ -631,9 +636,8 @@ pub(crate) async fn run(
                 }
             }
             error = tract_failed_rx.recv() => {
-                let error = match error {
-                    Some(error) => error,
-                    None => break End::Lost("тракт микрофона прервался без причины".to_string()),
+                let Some(error) = error else {
+                    break End::Lost("тракт микрофона прервался без причины".to_string());
                 };
                 log::warn!("тракт микрофона: {error}");
                 // Тракт уже остановлен: публикация без источника кадров — тишина в эфире.
@@ -643,7 +647,7 @@ pub(crate) async fn run(
                     let _ = room.local_participant().unpublish_track(&sid).await;
                 }
                 tract = None;
-                sync_level_tap(&tract, false, &mut level_tap, &mut level_meter);
+                sync_level_tap(tract.as_ref(), false, &mut level_tap, &mut level_meter);
                 let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
                 send_participants!();
             }
@@ -757,6 +761,10 @@ pub(crate) async fn run(
             // Уровень своего микрофона: окно показывает его в поповере устройств.
             _ = level_tick.tick() => {
                 let level = drain_level(level_tap.as_ref(), &mut level_meter);
+                #[expect(
+                    clippy::float_cmp,
+                    reason = "уровень каждый тик считается одним и тем же детерминированным путём: точное равенство и означает «не изменился»"
+                )]
                 if level != level_sent {
                     level_sent = level;
                     let _ = tx.send(UiEvent::MicLevel(level));

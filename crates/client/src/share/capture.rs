@@ -1,6 +1,13 @@
 //! Показ своего экрана: захват монитора или окна в отдельном потоке, кадры не больше 2560
 //! по длинной стороне (натив до потолка идёт как есть) и публикация трека с источником «экран».
 
+// Координаты кадра: u32-стороны в i32-аргументы libyuv (`argb_to_i420`) и масштабирования
+// I420-буфера; стороны экрана заведомо в пределах i32.
+#![expect(
+    clippy::cast_possible_wrap,
+    reason = "координаты захвата: пиксели u32 в i32-аргументы libyuv и scale, стороны экрана меньше 2³¹"
+)]
+
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -97,7 +104,16 @@ pub fn list_sources() -> Result<Vec<CaptureTarget>, String> {
     // На Windows перечислению нужен COM, и инициализация его не должна оставаться на
     // потоке, который вызвал `list_sources`: перечисление идёт в собственном потоке,
     // который вместе с квартирой COM закончится.
-    thread::scope(|scope| scope.spawn(enumerate_sources).join().unwrap())
+    thread::scope(|scope| {
+        // Паника перечисления — сбой SDK, а не вина пользователя: деградация до отказа,
+        // чтобы сбой не ронял задачу сессии.
+        if let Ok(sources) = scope.spawn(enumerate_sources).join() {
+            sources
+        } else {
+            log::warn!("перечисление источников показа паниковало, список недоступен");
+            Err(UNAVAILABLE.to_string())
+        }
+    })
 }
 
 /// Само перечисление; идёт в отдельном потоке.
@@ -132,6 +148,9 @@ fn enumerate_sources() -> Result<Vec<CaptureTarget>, String> {
 /// а на Windows Windows Graphics Capture работает лишь там, где COM инициализирован.
 #[cfg(windows)]
 fn prepare_thread() {
+    // SAFETY: CoInitializeEx требует в lpvReserved ровно null (аргумент зарезервирован);
+    // инициализация MTA-квартиры привязана к текущему потоку и освобождается системой
+    // при его завершении, поэтому парный CoUninitialize не нужен.
     unsafe {
         windows_sys::Win32::System::Com::CoInitializeEx(
             std::ptr::null(),
@@ -294,7 +313,7 @@ impl Capture {
             .name("screen-capture".to_string())
             .spawn({
                 let stop = stop.clone();
-                move || capture_loop(target, id, slot, stop, first_tx, failed, preview)
+                move || capture_loop(&target, id, &slot, &stop, first_tx, &failed, preview)
             })
             .map_err(|error| format!("не удалось запустить захват: {error}"))?;
         Ok((
@@ -382,12 +401,13 @@ fn capturer(kind: CaptureKind) -> Option<DesktopCapturer> {
 }
 
 fn capture_loop(
-    target: CaptureTarget,
+    target: &CaptureTarget,
     id: u64,
-    slot: Arc<OnceLock<NativeVideoSource>>,
-    stop: Arc<AtomicBool>,
+    slot: &Arc<OnceLock<NativeVideoSource>>,
+    stop: &Arc<AtomicBool>,
     first: oneshot::Sender<First>,
-    failed: UnboundedSender<CaptureFailed>,
+    failed: &UnboundedSender<CaptureFailed>,
+    // PreviewSink должен владеться: замыкание кадра SDK требует 'static.
     preview: PreviewSink,
 ) {
     prepare_thread();
@@ -437,6 +457,10 @@ fn capture_loop(
         }
         thread::sleep(SLEEP_STEP);
     };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "распаковка размера, упакованного в u64: высота живёт в младших 32 битах, усечение и есть её чтение"
+    )]
     let _ = first.send(First::Frame {
         width: (size >> 32) as u32,
         height: size as u32,
@@ -493,7 +517,7 @@ fn capture_loop(
         }
         // Отставший цикл не наверстывает упущенное: следующий кадр идёт через полный период.
         next = next.max(Instant::now()) + period;
-        if !sleep_until(&stop, next) {
+        if !sleep_until(stop, next) {
             return;
         }
     }
@@ -539,6 +563,10 @@ fn on_frame(
     seen.errors.store(0, Ordering::Relaxed);
     seen.temporary.store(0, Ordering::Relaxed);
     seen.frames.fetch_add(1, Ordering::Relaxed);
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "стороны кадра после max(0) неотрицательны: отрицательный размер кадра не бывает"
+    )]
     let (width, height) = (frame.width().max(0) as u32, frame.height().max(0) as u32);
     if width == 0 || height == 0 {
         return;
@@ -707,6 +735,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "плоскости теста имеют 48 и 12 байт: индексы 0…47 заведомо влезают в u8"
+    )]
     fn last_frame_snapshot_roundtrips_planes() {
         let mut buf = I420Buffer::new(8, 6);
         {
@@ -715,7 +747,7 @@ mod tests {
                 *byte = at as u8;
             }
             for (at, byte) in u.iter_mut().enumerate() {
-                *byte = (at + 0) as u8;
+                *byte = at as u8;
             }
             for (at, byte) in v.iter_mut().enumerate() {
                 *byte = (at + 12) as u8;

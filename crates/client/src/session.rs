@@ -154,6 +154,10 @@ pub enum Sharing {
 
 /// Строка списка участников. Первая строка — сам участник.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "строка участников повторяет состояние треков протокола 1:1: каждый флаг — отдельное свойство участника"
+)]
 pub struct ParticipantRow {
     pub identity: String,
     pub name: String,

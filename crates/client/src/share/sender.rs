@@ -5,6 +5,12 @@
 //! keep-alive раз в 200 мс, чтобы зритель отличал покой от потерь. Источник координат
 //! опознаётся один раз при старте показа (HWND окна, HMONITOR монитора).
 
+// Нормализация координат: пиксели COM-источника переводятся в доли 0…1 (f32).
+#![expect(
+    clippy::cast_precision_loss,
+    reason = "координаты COM: пиксели в доли источника, диапазон 0…1"
+)]
+
 use std::{
     sync::{
         Arc,
@@ -24,10 +30,10 @@ const POLL: Duration = Duration::from_millis(16);
 const KEEPALIVE: Duration = Duration::from_millis(200);
 
 /// Правило отправки: изменилась позиция или видимость — пакет; покой — не чаще keep-alive.
-fn should_send(last: &Option<(Instant, bool, f32, f32)>, at: Instant, visible: bool, x: f32, y: f32) -> bool {
-    match *last {
+fn should_send(last: Option<&(Instant, bool, f32, f32)>, at: Instant, visible: bool, x: f32, y: f32) -> bool {
+    match last {
         None => true,
-        Some((sent, last_visible, last_x, last_y)) => {
+        Some(&(sent, last_visible, last_x, last_y)) => {
             (last_visible, last_x, last_y) != (visible, x, y) || at.duration_since(sent) >= KEEPALIVE
         }
     }
@@ -64,7 +70,7 @@ impl CursorSender {
                 let Some(((x, y), visible)) = imp::read_cursor(&source) else {
                     continue;
                 };
-                if !should_send(&last, Instant::now(), visible, x, y) {
+                if !should_send(last.as_ref(), Instant::now(), visible, x, y) {
                     continue;
                 }
                 seq = seq.wrapping_add(1);
@@ -170,16 +176,18 @@ mod tests {
     #[test]
     fn send_rule_changes_and_keepalive() {
         let mut last: Option<(Instant, bool, f32, f32)> = None;
-        let mut at = Instant::now() - std::time::Duration::from_secs(10);
+        let at = Instant::now();
         // Первое чтение уходит всегда.
-        assert!(should_send(&last, at, true, 0.1, 0.2));
-        at = Instant::now();
+        assert!(should_send(last.as_ref(), at, true, 0.1, 0.2));
         last = Some((at, true, 0.1, 0.2));
-        assert!(!should_send(&last, at, true, 0.1, 0.2), "покой, keep-alive не пора");
-        assert!(should_send(&last, at, true, 0.3, 0.2), "позиция изменилась");
-        assert!(should_send(&last, at, false, 0.1, 0.2), "видимость изменилась");
-        let later = at + KEEPALIVE + std::time::Duration::from_millis(1);
-        assert!(should_send(&last, later, true, 0.1, 0.2), "пора keep-alive");
+        assert!(
+            !should_send(last.as_ref(), at, true, 0.1, 0.2),
+            "покой, keep-alive не пора"
+        );
+        assert!(should_send(last.as_ref(), at, true, 0.3, 0.2), "позиция изменилась");
+        assert!(should_send(last.as_ref(), at, false, 0.1, 0.2), "видимость изменилась");
+        let later = at + KEEPALIVE + Duration::from_millis(1);
+        assert!(should_send(last.as_ref(), later, true, 0.1, 0.2), "пора keep-alive");
     }
 }
 
@@ -210,6 +218,8 @@ mod imp {
     /// Per-monitor DPI awareness v2: без неё `GetCursorInfo` вернёт масштабированные
     /// координаты. winit ставит режим сам при старте; повторный вызов безвреден.
     pub(crate) fn ensure_pm2() {
+        // SAFETY: аргумент — константа-контекст DPI, не указатель; режим процесса меняется
+        // до создания окон и повторный вызов безопасен (функция лишь вернёт отказ).
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     }
 
@@ -226,21 +236,37 @@ mod imp {
         );
         match target.kind {
             CaptureKind::Window => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap,
+                    reason = "id источника SDK — адрес HWND, указатель размером с машинное слово: в isize ложится без потерь"
+                )]
                 let as_hwnd = target.id as isize;
+                // SAFETY: IsWindow безопасна для любого значения дескриптора — невалидный
+                // HWND она не разыменовывает, а возвращает 0.
                 if unsafe { IsWindow(as_hwnd as HWND) } != 0 {
                     return SourceRef::Window(as_hwnd);
                 }
                 let label = target.label.clone();
+                // SAFETY: перечисление синхронно: контекст замыкания жив в стеке вызывающего
+                // до возврата enum_windows.
                 match unsafe { enum_windows(&mut |hwnd| window_matches(hwnd, &label, frame)) } {
                     Some(handle) => SourceRef::Window(handle),
                     None => SourceRef::Unknown,
                 }
             }
             CaptureKind::Screen => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap,
+                    reason = "id источника SDK — адрес HMONITOR, указатель размером с машинное слово: в isize ложится без потерь"
+                )]
                 let as_hmon = target.id as isize;
                 if monitor_rect(as_hmon).is_some_and(|rect| rect_size(rect) == frame) {
                     return SourceRef::Monitor(as_hmon);
                 }
+                // SAFETY: перечисление синхронно: контекст замыкания жив в стеке вызывающего
+                // до возврата enum_monitors.
                 match unsafe {
                     enum_monitors(&mut |hmon| monitor_rect(hmon).is_some_and(|rect| rect_size(rect) == frame))
                 } {
@@ -251,6 +277,10 @@ mod imp {
         }
     }
 
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "разности сторон RECT после max(0) неотрицательны: размер монитора или окна не бывает отрицательным"
+    )]
     fn rect_size(rect: RECT) -> (u32, u32) {
         (
             (rect.right - rect.left).max(0) as u32,
@@ -260,6 +290,10 @@ mod imp {
 
     /// Прямоугольник монитора в виртуальном экране; адрес не HMONITOR — `None`.
     fn monitor_rect(handle: isize) -> Option<RECT> {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "cbSize — размер Win32-структуры MONITORINFO: десятки байт, в u32 помещается всегда"
+        )]
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             rcMonitor: RECT {
@@ -276,11 +310,22 @@ mod imp {
             },
             dwFlags: 0,
         };
+        // SAFETY: handle — адрес HMONITOR из перечисления системы (мониторы живут, пока
+        // подсоединены) или списка захватчика; info — валидный локальный буфер с заданным
+        // cbSize, как требует контракт GetMonitorInfoW.
         (unsafe { GetMonitorInfoW(handle as HMONITOR, &raw mut info) } != 0).then_some(info.rcMonitor)
     }
 
     fn window_matches(hwnd: isize, label: &str, frame: (u32, u32)) -> bool {
         let mut buf = [0u16; 512];
+        #[expect(
+            clippy::cast_sign_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "буфер [u16; 512]: длина 512 помещается в i32-аргумент WinAPI, а возвращённое число скопированных символов неотрицательно"
+        )]
+        // SAFETY: hwnd жив — пришёл из EnumWindows и существует во время обратного вызова;
+        // buf — локальный буфер достаточной длины, третий аргумент равен его ёмкости.
         let len = unsafe { GetWindowTextW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32) } as usize;
         if len == 0 || len > label.len() || !buf[..len].iter().copied().eq(label.encode_utf16().take(len)) {
             return false;
@@ -291,6 +336,7 @@ mod imp {
             right: 0,
             bottom: 0,
         };
+        // SAFETY: hwnd жив на время перечисления; rect — валидный локальный буфер под RECT.
         if unsafe { GetWindowRect(hwnd as HWND, &raw mut rect) } == 0 {
             return false;
         }
@@ -305,30 +351,38 @@ mod imp {
 
     /// Перечисление окон верхнего уровня до первого, для которого проверка вернула true.
     unsafe fn enum_windows(check: &mut dyn FnMut(isize) -> bool) -> Option<isize> {
-        let mut probe = Probe { check, found: None };
         unsafe extern "system" fn procedure(hwnd: HWND, lparam: LPARAM) -> i32 {
-            let probe = unsafe { &mut *(lparam as *mut Probe) };
+            // SAFETY: lparam — адрес Probe, переданный вызовом EnumWindows ниже; перечисление
+            // синхронно, контекст жив в стеке до возврата EnumWindows.
+            let probe = unsafe { &mut *(lparam as *mut Probe<'_>) };
             if (probe.check)(hwnd as isize) {
                 probe.found = Some(hwnd as isize);
                 return 0; // 0 останавливает перечисление
             }
             1
         }
+        let mut probe = Probe { check, found: None };
+        // SAFETY: probe жив в стеке до возврата EnumWindows (перечисление синхронно), его
+        // адрес передаётся в процедуру как контекст; процедура — валидный WNDENUMPROC.
         unsafe { EnumWindows(Some(procedure), &raw mut probe as LPARAM) };
         probe.found
     }
 
     /// Перечисление мониторов до первого подходящего.
     unsafe fn enum_monitors(check: &mut dyn FnMut(isize) -> bool) -> Option<isize> {
-        let mut probe = Probe { check, found: None };
         unsafe extern "system" fn procedure(hmonitor: HMONITOR, _hdc: HDC, _rect: *mut RECT, lparam: LPARAM) -> i32 {
-            let probe = unsafe { &mut *(lparam as *mut Probe) };
+            // SAFETY: lparam — адрес Probe, переданный вызовом EnumDisplayMonitors ниже;
+            // перечисление синхронно, контекст жив в стеке до возврата.
+            let probe = unsafe { &mut *(lparam as *mut Probe<'_>) };
             if (probe.check)(hmonitor as isize) {
                 probe.found = Some(hmonitor as isize);
                 return 0;
             }
             1
         }
+        let mut probe = Probe { check, found: None };
+        // SAFETY: probe жив в стеке до возврата EnumDisplayMonitors (перечисление синхронно);
+        // нулевые hdc и прямоугольник отсечения означают перечисление всех мониторов экрана.
         unsafe {
             EnumDisplayMonitors(
                 std::ptr::null_mut(),
@@ -343,10 +397,16 @@ mod imp {
     /// Позиция курсора в долях источника и видимость: `None` — источник неизвестен или
     /// курсор системы недоступен.
     pub(crate) fn read_cursor(source: &SourceRef) -> Option<((f32, f32), bool)> {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "cbSize — размер Win32-структуры CURSORINFO: десятки байт, в u32 помещается всегда"
+        )]
         let mut info = CURSORINFO {
             cbSize: size_of::<CURSORINFO>() as u32,
             ..Default::default()
         };
+        // SAFETY: info — валидный локальный буфер с заданным cbSize, как требует контракт
+        // GetCursorInfo; функция заполняет его и не хранит указатель после возврата.
         if unsafe { GetCursorInfo(&raw mut info) } == 0 {
             return None;
         }
@@ -368,10 +428,14 @@ mod imp {
                     right: 0,
                     bottom: 0,
                 };
+                // SAFETY: handle — HWND, опознанный при старте показа; закрытое окно даёт
+                // отказ (0), который обработан ниже; rect — валидный локальный буфер.
                 if unsafe { GetWindowRect(*handle as HWND, &raw mut rect) } == 0 {
                     return None;
                 }
                 let bounds = (rect.left, rect.top, rect.right, rect.bottom);
+                // SAFETY: POINT передаётся значением; WindowFromPoint и GetAncestor принимают
+                // любые координаты и дескрипторы, невалидные дают 0 — сравнение просто ложно.
                 let over = unsafe { GetAncestor(WindowFromPoint(POINT { x: point.0, y: point.1 }), GA_ROOT) }
                     == *handle as HWND;
                 Some((

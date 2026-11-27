@@ -906,12 +906,7 @@ fn copy_link_shows_the_toast() {
         lobby.chrome.menu_open = true;
     }
     app.handle_lobby_action(LobbyAction::CopyLink);
-    assert!(
-        app.toasts
-            .texts(Instant::now())
-            .iter()
-            .any(|t| *t == "Ссылка скопирована")
-    );
+    assert!(app.toasts.texts(Instant::now()).contains(&"Ссылка скопирована"));
     let Screen::Server(state) = &app.screen else {
         panic!("ожидается сервер")
     };
@@ -941,8 +936,7 @@ fn saved_name_lands_in_the_settings_and_shows_the_toast() {
     assert!(
         app.toasts
             .texts(Instant::now())
-            .iter()
-            .any(|t| *t == "Имя изменено. Новое имя появится при следующем входе в комнату")
+            .contains(&"Имя изменено. Новое имя появится при следующем входе в комнату")
     );
 }
 
@@ -1065,7 +1059,7 @@ fn create_failure_lands_in_the_dialog() {
     let mut output = ctx.run_ui(input, |ui| {
         let _ = crate::ui::screens::connect::show(ui, &ctx, &mut connect, &Settings::default());
     });
-    let shapes: Vec<_> = output.shapes.drain(..).collect();
+    let shapes = std::mem::take(&mut output.shapes);
     output.drop_without_applying_deltas();
     assert!(
             shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "Неверный секрет организатора")),

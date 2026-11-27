@@ -14,6 +14,13 @@
     clippy::expect_used,
     reason = "инварианты тракта и тапов: expect с сообщением — их документация"
 )]
+// Отсчёты PCM: приведение f32/f64→i16 по замыслу — диапазон защищён клиппингом
+// (`pcm_i16`); длины кадров (480 отсчётов) заведомо помещаются в f32/f64/u32.
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "аудио-математика тракта: отсчёты f32/f64→i16 с клиппингом по замыслу, длины кадров (480) заведомо в диапазоне приёмников"
+)]
 
 use nnnoiseless::DenoiseState;
 
@@ -81,19 +88,19 @@ impl MicTract {
         // поток tokio на дольше нечему.
         let capture = Capture::start(device, frames_tx.clone(), ended_tx.clone())?;
         let taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>> = Arc::default();
-        rt_spawn(
-            source.clone(),
+        rt_spawn(TractWiring {
+            source: source.clone(),
             capture,
             frames_tx,
             frames_rx,
             control_rx,
             ended_tx,
             ended_rx,
-            taps.clone(),
+            taps: taps.clone(),
             enhanced_noise_suppression,
             failures,
             enhanced_failures,
-        );
+        });
         Ok(Self { control, taps, source })
     }
 
@@ -122,8 +129,10 @@ impl MicTract {
     }
 }
 
-/// Запускает задачу конвейера на текущем runtime (сессия всегда внутри tokio).
-fn rt_spawn(
+/// Проводка конвейера тракта: источник SDK, захват, каналы кадров/команд/смерти, тапы
+/// записи и настройка улучшенного шумоподавления. Собирается в `MicTract::start` и целиком
+/// уходит в задачу конвейера.
+struct TractWiring {
     source: NativeAudioSource,
     capture: Capture,
     frames_tx: UnboundedSender<Vec<i16>>,
@@ -135,37 +144,29 @@ fn rt_spawn(
     enhanced_noise_suppression: bool,
     failures: UnboundedSender<String>,
     enhanced_failures: UnboundedSender<String>,
-) {
-    tokio::spawn(run_tract(
-        source,
-        capture,
-        frames_tx,
-        frames_rx,
-        control_rx,
-        ended_tx,
-        ended_rx,
-        taps,
-        enhanced_noise_suppression,
-        failures,
-        enhanced_failures,
-    ));
+}
+
+/// Запускает задачу конвейера на текущем runtime (сессия всегда внутри tokio).
+fn rt_spawn(wiring: TractWiring) {
+    tokio::spawn(run_tract(wiring));
 }
 
 /// Цикл конвейера: кадры захвата обрабатываются и уходят в источник и подписчикам,
 /// команды владельца применяются на ходу. Возврат — тракт остановлен, причина в `failures`.
-async fn run_tract(
-    source: NativeAudioSource,
-    mut capture: Capture,
-    frames_tx: UnboundedSender<Vec<i16>>,
-    mut frames_rx: UnboundedReceiver<Vec<i16>>,
-    mut control_rx: UnboundedReceiver<Control>,
-    ended_tx: UnboundedSender<String>,
-    mut ended_rx: UnboundedReceiver<String>,
-    taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
-    enhanced_noise_suppression: bool,
-    failures: UnboundedSender<String>,
-    enhanced_failures: UnboundedSender<String>,
-) {
+async fn run_tract(wiring: TractWiring) {
+    let TractWiring {
+        source,
+        mut capture,
+        frames_tx,
+        mut frames_rx,
+        mut control_rx,
+        ended_tx,
+        mut ended_rx,
+        taps,
+        enhanced_noise_suppression,
+        failures,
+        enhanced_failures,
+    } = wiring;
     let mut denoise = DenoiseState::new();
     let mut gate = SpeechGate::new();
     let mut autogain = AutoGain::new();
@@ -236,7 +237,7 @@ async fn run_tract(
                                 let _ = failures.send("источник микрофона закрылся".to_string());
                                 return;
                             }
-                            publish_to_taps(&taps, air);
+                            publish_to_taps(&taps, &air);
                         }
                         // Ошибка нити DFN не останавливает тракт: воздух уже на RNNoise.
                         // Причина уходит в сессию — та пишет её в журнал и показывает окну
@@ -257,9 +258,9 @@ async fn run_tract(
 }
 
 /// Отдаёт обработанные кадры подписчикам записи; отваленные каналы убирает.
-fn publish_to_taps(taps: &Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>, samples: Vec<i16>) {
+fn publish_to_taps(taps: &Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>, samples: &[i16]) {
     let mut taps = taps.lock().expect("мьютокс тапов не отравлен");
-    taps.retain(|tap| tap.send(samples.clone()).is_ok());
+    taps.retain(|tap| tap.send(samples.to_vec()).is_ok());
 }
 
 /// Отсчёт i16 в масштабе 16-бит PCM: фильтр ждёт ±32768, а не нормализованный float.
@@ -473,7 +474,7 @@ mod tests {
 
     /// Среднеквадратичный уровень кадра.
     fn rms(frame: &[i16]) -> f32 {
-        (frame.iter().map(|&s| (s as f32).powi(2)).sum::<f32>() / frame.len() as f32).sqrt()
+        (frame.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>() / frame.len() as f32).sqrt()
     }
 
     #[test]
@@ -504,7 +505,7 @@ mod tests {
             let mut out = frame.to_vec();
             autogain.process(&mut out);
             out_rms += rms(&out);
-            peak = peak.max(out.iter().map(|&s| s as i32).max().unwrap_or(0));
+            peak = peak.max(out.iter().map(|&s| i32::from(s)).max().unwrap_or(0));
         }
         out_rms /= 200.0;
         assert!(peak <= 32767, "пик выхода {peak} превысил диапазон");
@@ -526,7 +527,7 @@ mod tests {
             assert!(out.iter().all(|&s| s == 0), "тишина должна остаться тишиной");
         }
         assert!(autogain.gain < 1.01, "тишина подняла усиление до {}", autogain.gain);
-        let speech = sine_frame(1600.0 * std::f32::consts::SQRT_2 as f64); // RMS ≈ 1600
+        let speech = sine_frame(1600.0 * f64::from(std::f32::consts::SQRT_2)); // RMS ≈ 1600
         let mut out = speech.to_vec();
         autogain.process(&mut out);
         let gain_applied = rms(&out) / rms(&speech);
@@ -550,7 +551,7 @@ mod tests {
         let loud = sine_frame(31000.0); // пик ≈ 31000
         let mut out = loud.to_vec();
         autogain.process(&mut out);
-        let peak = out.iter().map(|&s| s as i32).max().unwrap_or(0);
+        let peak = out.iter().map(|&s| i32::from(s)).max().unwrap_or(0);
         assert!(peak <= 32767, "пик выхода {peak} превысил диапазон");
         assert!(peak >= 28000, "пик выхода {peak} порезан в ноль");
     }
@@ -586,8 +587,8 @@ mod tests {
         for step in 0..30 {
             let (out, _) = process_frame(&frame, &mut denoise);
             if step >= 10 {
-                power_in += frame.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
-                power_out += out.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
+                power_in += frame.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
+                power_out += out.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
                 count += 480;
             }
         }
@@ -627,10 +628,7 @@ mod tests {
             let expected = 1.0 - (step as f32 + 1.0) / GATE_RELEASE_FRAMES;
             assert!(
                 (factor - expected.max(0.0)).abs() < 1e-4,
-                "кадр {}: фактор {} против линейного {}",
-                step,
-                factor,
-                expected
+                "кадр {step}: фактор {factor} против линейного {expected}"
             );
         }
         assert_eq!(factors[39], 0.0, "через 40 кадров (400 мс) гейт должен быть закрыт");
@@ -662,17 +660,10 @@ mod tests {
             for _ in 0..5 {
                 let factor = gate.process(prob);
                 let delta = factor - previous;
-                assert!(
-                    delta <= GATE_ATTACK_STEP + 1e-4,
-                    "скачок вверх {} на prob {}",
-                    delta,
-                    prob
-                );
+                assert!(delta <= GATE_ATTACK_STEP + 1e-4, "скачок вверх {delta} на prob {prob}");
                 assert!(
                     delta >= -1.0 / GATE_RELEASE_FRAMES - 1e-4,
-                    "скачок вниз {} на prob {}",
-                    delta,
-                    prob
+                    "скачок вниз {delta} на prob {prob}"
                 );
                 previous = factor;
             }

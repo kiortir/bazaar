@@ -36,12 +36,17 @@ pub fn parse(bytes: &[u8]) -> Option<Sample> {
     if bytes.len() != 13 {
         return None;
     }
-    Some(Sample {
+    #[expect(
+        clippy::expect_used,
+        reason = "длина входа проверена выше (13 байт): нарезки точно по размеру u32 и f32, разворачивание — инвариант"
+    )]
+    let sample = Sample {
         seq: u32::from_le_bytes(bytes[..4].try_into().expect("длина проверена")),
         visible: bytes[4] & 1 == 1,
         x: f32::from_le_bytes(bytes[5..9].try_into().expect("длина проверена")),
         y: f32::from_le_bytes(bytes[9..13].try_into().expect("длина проверена")),
-    })
+    };
+    Some(sample)
 }
 
 #[derive(Debug, Default)]
@@ -224,9 +229,9 @@ mod tests {
     fn visibility_is_bit_zero_and_other_bits_are_ignored() {
         let mut bytes = encode(1, true, 0.0, 0.0);
         bytes[4] = 0b0000_0010; // чужой бит — не видимость
-        assert_eq!(parse(&bytes).expect("пакет разобран").visible, false);
+        assert!(!parse(&bytes).expect("пакет разобран").visible);
         bytes[4] = 0b0000_0011; // бит 0 среди прочих
-        assert_eq!(parse(&bytes).expect("пакет разобран").visible, true);
+        assert!(parse(&bytes).expect("пакет разобран").visible);
     }
 
     #[test]
@@ -370,7 +375,7 @@ mod tests {
         state.update("a", at(100, 0.5, 0.5), now1);
         // Показ перезапустился (seq начался с малого), запись успела протухнуть: её seq
         // больше не отбрасывает новые пакеты.
-        let now2 = now1 + std::time::Duration::from_secs(2);
+        let now2 = now1 + Duration::from_secs(2);
         assert!(
             state.update("a", at(1, 0.6, 0.6), now2),
             "протухшая запись принимает любой seq"
@@ -384,13 +389,11 @@ mod tests {
         let now1 = Instant::now();
         state.update("a", at(9, 0.5, 0.5), now1);
         assert_eq!(
-            state
-                .get("a", now1 + std::time::Duration::from_millis(500))
-                .map(|s| s.x),
+            state.get("a", now1 + Duration::from_millis(500)).map(|s| s.x),
             Some(0.5)
         );
         assert_eq!(
-            state.get("a", now1 + std::time::Duration::from_secs(2)),
+            state.get("a", now1 + Duration::from_secs(2)),
             None,
             "протухшая запись не отдаётся"
         );
@@ -472,13 +475,13 @@ mod tests {
         // Цель уехала в пределах порога скачка: позиция подтягивается, не переносится.
         state.update("a", at(2, 0.04, 0.0), Instant::now());
         view.observe(Some("a"), &state);
-        now += std::time::Duration::from_millis(16);
+        now += Duration::from_millis(16);
         let (x, _) = view.tick(now).expect("курсор виден");
         assert!(x > 0.0 && x < 0.04, "позиция между старой и целью: {x}");
         // Достаточно тиков — позиция сходится к цели (50×16 мс = 800 мс, в пределах
         // секунды тишины, иначе врато ALIVE спрячет курсор раньше сходимости).
         for _ in 0..50 {
-            now += std::time::Duration::from_millis(16);
+            now += Duration::from_millis(16);
             view.tick(now);
         }
         let (x, _) = view.tick(now).expect("курсор виден");
@@ -496,7 +499,7 @@ mod tests {
         state.update("a", at(2, 0.9, 0.1), Instant::now());
         view.observe(Some("a"), &state);
         assert_eq!(
-            view.tick(now + std::time::Duration::from_millis(1)),
+            view.tick(now + Duration::from_millis(1)),
             Some((0.9, 0.1)),
             "далёкий скачок переносится"
         );
@@ -511,12 +514,12 @@ mod tests {
         let now = Instant::now();
         assert_eq!(view.tick(now), Some((0.5, 0.5)));
         assert_eq!(
-            view.tick(now + std::time::Duration::from_millis(900)),
+            view.tick(now + Duration::from_millis(900)),
             Some((0.5, 0.5)),
             "пока жив — рисуется"
         );
         assert_eq!(
-            view.tick(now + std::time::Duration::from_millis(1100)),
+            view.tick(now + Duration::from_millis(1100)),
             None,
             "тишина дольше секунды — скрыт"
         );

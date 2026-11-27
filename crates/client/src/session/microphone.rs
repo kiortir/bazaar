@@ -27,14 +27,18 @@ pub(crate) fn drain_level(tap: Option<&std::sync::mpsc::Receiver<Vec<i16>>>, met
 /// сброшен. `replaced` — тракт заменён новым при живом тапе (републикация микрофона после
 /// снятия): прежний тап смотрит на брошенный тракт и кадров больше не приносит. Вызывается
 /// после каждой смены тракта.
+#[expect(
+    clippy::expect_used,
+    reason = "инвариант: замыкание зовётся только при живом тракте — разбор в level_tap_follows"
+)]
 pub(crate) fn sync_level_tap(
-    tract: &Option<MicTract>,
+    tract: Option<&MicTract>,
     replaced: bool,
     tap: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>,
     meter: &mut LevelMeter,
 ) {
     level_tap_follows(tract.is_some(), replaced, tap, meter, || {
-        tract.as_ref().expect("тракт есть: тап открывается у него").add_tap()
+        tract.expect("тракт есть: тап открывается у него").add_tap()
     });
 }
 
@@ -56,19 +60,32 @@ pub(crate) fn level_tap_follows(
     }
 }
 
+/// Разовый приказ микрофону: устройство, режим тракта, включённость и каналы, куда тракт
+/// и шумоподавление сообщают об отказах.
+pub(crate) struct MicSwitch<'a> {
+    pub(crate) device: Option<String>,
+    pub(crate) enhanced_noise_suppression: bool,
+    pub(crate) failures: &'a tokio::sync::mpsc::UnboundedSender<String>,
+    pub(crate) enhanced_failures: &'a tokio::sync::mpsc::UnboundedSender<String>,
+    pub(crate) on: bool,
+}
+
 /// Публикует или снимает трек микрофона; `Ok(true)` — установлен новый тракт (републикация
 /// микрофона после снятия): прежний брошен, тапу уровня нужен новый. Трек создаётся из
 /// собственного тракта (`MicTract`): встроенная обработка SDK выключена, обработка — в тракте.
 pub(crate) async fn set_microphone(
     room: &Room,
     tract: &mut Option<MicTract>,
-    device: Option<String>,
-    enhanced_noise_suppression: bool,
-    failures: &tokio::sync::mpsc::UnboundedSender<String>,
-    enhanced_failures: &tokio::sync::mpsc::UnboundedSender<String>,
     published: &mut Option<TrackSid>,
-    on: bool,
+    switch: MicSwitch<'_>,
 ) -> Result<bool, String> {
+    let MicSwitch {
+        device,
+        enhanced_noise_suppression,
+        failures,
+        enhanced_failures,
+        on,
+    } = switch;
     let installed = match (on, published.clone()) {
         (true, None) => {
             let new_tract = MicTract::start(
@@ -77,10 +94,10 @@ pub(crate) async fn set_microphone(
                 failures.clone(),
                 enhanced_failures.clone(),
             )?;
-            let track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
+            let audio_track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
             let publication = match room
                 .local_participant()
-                .publish_track(LocalTrack::Audio(track), microphone_publish_options())
+                .publish_track(LocalTrack::Audio(audio_track), microphone_publish_options())
                 .await
             {
                 Ok(publication) => publication,

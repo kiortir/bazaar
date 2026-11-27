@@ -94,7 +94,7 @@ impl Recorder {
         let stranded = folder.clone();
         let writer = thread::Builder::new().name("recording".to_string()).spawn(move || {
             let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                write_loop(recording, rx, started, interrupted.clone());
+                write_loop(recording, &rx, started, &interrupted);
             }));
             // Писатель упал: сессия должна узнать, что записи больше нет.
             if written.is_err() {
@@ -126,6 +126,10 @@ impl Recorder {
             .map(|participant| participant.identity().to_string())
             .collect();
         for identity in recording_order(remotes, &present) {
+            #[expect(
+                clippy::expect_used,
+                reason = "инвариант: идентификатор взят из этой же карты участников, между получением и поиском она не менялась"
+            )]
             let participant = participants
                 .get(&ParticipantIdentity::from(identity.as_str()))
                 .expect("взято из карты");
@@ -160,7 +164,12 @@ impl Recorder {
     /// Подключает чтение дорожки — своего или удалённого микрофона.
     pub fn capture(&mut self, identity: &str, track: RtcAudioTrack) {
         self.detach(identity);
-        let mut stream = NativeAudioStream::new(track, SAMPLE_RATE as i32, 1);
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "инвариант: SAMPLE_RATE — 48 000 Гц, константа заведомо положительна и влезает в i32"
+        )]
+        let rate = SAMPLE_RATE as i32;
+        let mut stream = NativeAudioStream::new(track, rate, 1);
         let tx = self.tx.clone();
         let identity = identity.to_string();
         self.captures.insert(
@@ -296,6 +305,11 @@ fn remote_microphone(participant: &RemoteParticipant) -> Option<RemoteAudioTrack
 
 /// Отсчёты кадра одной дорожкой: каналы усредняются. Поток запрошен в формате 48 кГц моно,
 /// поэтому на практике кадр уже моно.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "усреднение каналов даёт отсчёт в диапазоне i16 по построению; каналов у кадра WebRTC — единицы"
+)]
 fn mono(frame: &AudioFrame<'_>) -> Vec<i16> {
     let channels = frame.num_channels as usize;
     if channels <= 1 {
@@ -316,9 +330,9 @@ fn mono(frame: &AudioFrame<'_>) -> Vec<i16> {
 /// опоздавшие кадры дописываются подряд, и вставлять вместо них тишину не нужно.
 fn write_loop(
     recording: Recording,
-    rx: mpsc::Receiver<Message>,
+    rx: &mpsc::Receiver<Message>,
     started: Instant,
-    interrupted: UnboundedSender<Interrupted>,
+    interrupted: &UnboundedSender<Interrupted>,
 ) {
     let mut recording = recording;
     let mut next_tick = TICK;
@@ -352,7 +366,7 @@ fn write_loop(
                 }
             };
             if let Err(error) = outcome {
-                abort(recording, started.elapsed(), error, interrupted);
+                abort(recording, started.elapsed(), &error, interrupted);
                 return;
             }
             queued = rx.try_recv().ok();
@@ -360,7 +374,7 @@ fn write_loop(
         if queued.is_none() && started.elapsed() >= next_tick {
             next_tick = started.elapsed() + TICK;
             if let Err(error) = recording.tick(started.elapsed()) {
-                abort(recording, started.elapsed(), error, interrupted);
+                abort(recording, started.elapsed(), &error, interrupted);
                 return;
             }
         }
@@ -368,8 +382,8 @@ fn write_loop(
 }
 
 /// Запись прервана ошибкой: закрывает файлы со статусом `interrupted` и сообщает сессии.
-fn abort(recording: Recording, now: Duration, error: RecordingError, interrupted: UnboundedSender<Interrupted>) {
-    let reason = match &error {
+fn abort(recording: Recording, now: Duration, error: &RecordingError, interrupted: &UnboundedSender<Interrupted>) {
+    let reason = match error {
         RecordingError::File(_, cause) => InterruptReason::of(cause),
         RecordingError::NotEnoughSpace(_) | RecordingError::Folder(..) => InterruptReason::WriteError,
     };
@@ -442,7 +456,7 @@ mod tests {
         let present = ["c".to_string(), "a".to_string(), "b".to_string()];
         assert_eq!(recording_order(&listed, &present), ["b", "a", "c"]);
         assert_eq!(recording_order(&listed, &["a".to_string()]), ["a"]);
-        assert!(recording_order(&[], &[] as &[String]).is_empty());
+        assert_eq!(recording_order(&[], &[] as &[String]), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -453,7 +467,7 @@ mod tests {
         let folder = recording.folder().to_path_buf();
         let (tx, rx) = mpsc::channel();
         let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();
-        let writer = thread::spawn(move || write_loop(recording, rx, started, interrupted_tx));
+        let writer = thread::spawn(move || write_loop(recording, &rx, started, &interrupted_tx));
         tx.send(Message::Joined {
             identity: "me".to_string(),
             name: "Я".to_string(),
@@ -498,7 +512,7 @@ mod tests {
         let folder = recording.folder().to_path_buf();
         let (tx, rx) = mpsc::channel();
         let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();
-        let writer = thread::spawn(move || write_loop(recording, rx, Instant::now(), interrupted_tx));
+        let writer = thread::spawn(move || write_loop(recording, &rx, Instant::now(), &interrupted_tx));
         tx.send(Message::Joined {
             identity: "me".to_string(),
             name: "Я".to_string(),
@@ -526,7 +540,7 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(folder.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["status"], "complete");
-        assert!(manifest["participants"][0]["file"] == "01_Я.wav");
+        assert_eq!(manifest["participants"][0]["file"], "01_Я.wav");
         fs::remove_dir_all(parent).unwrap();
     }
 }

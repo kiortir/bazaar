@@ -69,6 +69,10 @@ enum Phase {
 
 /// Вес выхода DFN в смеси кадра перехода: линейно по трём кадрам — 1/4, 1/2, 3/4 при
 /// включении и 3/4, 1/2, 1/4 при выключении (спека A9, раздел 4).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "индексы перехода 0…3 и `LAG_FRAMES` в f32 — значения крошечные, точность на них не теряется"
+)]
 fn dfn_weight(step: usize, rising: bool) -> f32 {
     let step = step as f32;
     if rising {
@@ -166,116 +170,157 @@ impl DfnFilter {
             self.phase = Phase::Off;
         }
         match self.phase {
-            Phase::Off | Phase::Creating => {
-                if let Phase::Creating = self.phase {
-                    let poll = self.stage.as_mut().expect("стадия при создании есть").poll();
-                    match poll {
-                        StagePoll::Ready => {
-                            // Модель готова: кадр уходит в прогрев в этом же вызове — так прогрев
-                            // не теряет кадр на RNNoise-пути, а оракулы тестов сходятся по индексам.
-                            let stage = self.stage.as_mut().expect("стадия при создании есть");
-                            stage.feed(frame);
-                            self.phase = if WARMUP_FRAMES > 1 {
-                                Phase::Warmup(1)
-                            } else {
-                                Phase::Holding(0)
-                            };
-                            return vec![(rn_out.to_vec(), prob)];
-                        }
-                        StagePoll::Building => {}
-                        StagePoll::Failed(message) => return self.fail(message, rn_out, prob),
-                    }
+            Phase::Off | Phase::Creating => self.process_off_or_creating(frame, rn_out, prob),
+            Phase::Warmup(submitted) => self.process_warmup(submitted, frame, rn_out, prob),
+            Phase::Holding(held) => self.process_holding(held, frame, rn_out, prob),
+            Phase::ToDfn(mixed) => self.process_to_dfn(mixed, frame, rn_out, prob),
+            Phase::On => self.process_on(effective, frame, rn_out, prob),
+            Phase::ToRn(mixed) => self.process_to_rn(mixed, frame, rn_out, prob),
+        }
+    }
+
+    /// Фазы «выключено» и «создание модели»: воздух — выход `RNNoise`; готовая модель
+    /// забирает кадр в прогрев в этом же вызове (спека A9, раздел 4).
+    fn process_off_or_creating(&mut self, frame: &[i16; FRAME], rn_out: &[i16], prob: f32) -> Vec<(Vec<i16>, f32)> {
+        if let Phase::Creating = self.phase {
+            let poll = self.stage.as_mut().expect("стадия при создании есть").poll();
+            match poll {
+                StagePoll::Ready => {
+                    // Модель готова: кадр уходит в прогрев в этом же вызове — так прогрев
+                    // не теряет кадр на RNNoise-пути, а оракулы тестов сходятся по индексам.
+                    let stage = self.stage.as_mut().expect("стадия при создании есть");
+                    stage.feed(frame);
+                    self.phase = if WARMUP_FRAMES > 1 {
+                        Phase::Warmup(1)
+                    } else {
+                        Phase::Holding(0)
+                    };
+                    return vec![(rn_out.to_vec(), prob)];
                 }
-                vec![(rn_out.to_vec(), prob)]
+                StagePoll::Building => {}
+                StagePoll::Failed(message) => return self.fail(message, rn_out, prob),
             }
-            Phase::Warmup(submitted) => {
-                self.stage.as_mut().expect("стадия при прогреве есть").feed(frame);
-                if submitted + 1 >= WARMUP_FRAMES {
-                    self.phase = Phase::Holding(0);
-                } else {
-                    self.phase = Phase::Warmup(submitted + 1);
-                }
-                vec![(rn_out.to_vec(), prob)]
-            }
-            Phase::Holding(held) => {
-                // Три кадра не уходят сразу: копятся для смесей (спека A9, раздел 4).
-                self.stage.as_mut().expect("стадия при накоплении есть").feed(frame);
+        }
+        vec![(rn_out.to_vec(), prob)]
+    }
+
+    /// Прогрев: кадры уходят в нить, в эфире — `RNNoise`; после `WARMUP_FRAMES` подач
+    /// машина переходит в накопление.
+    fn process_warmup(
+        &mut self,
+        submitted: usize,
+        frame: &[i16; FRAME],
+        rn_out: &[i16],
+        prob: f32,
+    ) -> Vec<(Vec<i16>, f32)> {
+        self.stage.as_mut().expect("стадия при прогреве есть").feed(frame);
+        if submitted + 1 >= WARMUP_FRAMES {
+            self.phase = Phase::Holding(0);
+        } else {
+            self.phase = Phase::Warmup(submitted + 1);
+        }
+        vec![(rn_out.to_vec(), prob)]
+    }
+
+    /// Накопление: `LAG_FRAMES` кадров копятся для смесей перехода, в эфир ничего
+    /// не уходит (спека A9, раздел 4).
+    fn process_holding(
+        &mut self,
+        held: usize,
+        frame: &[i16; FRAME],
+        rn_out: &[i16],
+        prob: f32,
+    ) -> Vec<(Vec<i16>, f32)> {
+        self.stage.as_mut().expect("стадия при накоплении есть").feed(frame);
+        self.history.push_back((rn_out.to_vec(), prob));
+        if held + 1 >= LAG_FRAMES {
+            self.phase = Phase::ToDfn(0);
+        } else {
+            self.phase = Phase::Holding(held + 1);
+        }
+        Vec::new()
+    }
+
+    /// Переход на DFN: `LAG_FRAMES` кадров смешиваются с накопленными выходами `RNNoise`,
+    /// вес DFN растёт (спека A9, раздел 4).
+    fn process_to_dfn(
+        &mut self,
+        mixed: usize,
+        frame: &[i16; FRAME],
+        rn_out: &[i16],
+        prob: f32,
+    ) -> Vec<(Vec<i16>, f32)> {
+        let stage = self.stage.as_mut().expect("стадия при переходе на DFN есть");
+        stage.feed(frame);
+        match stage.take() {
+            StageReply::Frame(enhanced) => {
+                // История может быть пустой после смены устройства: нить продолжает работу,
+                // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
+                // заменяет пара текущей подачи.
+                let (rn_old, prob_old) = self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
                 self.history.push_back((rn_out.to_vec(), prob));
-                if held + 1 >= LAG_FRAMES {
-                    self.phase = Phase::ToDfn(0);
+                if mixed + 1 >= LAG_FRAMES {
+                    self.phase = Phase::On;
                 } else {
-                    self.phase = Phase::Holding(held + 1);
+                    self.phase = Phase::ToDfn(mixed + 1);
                 }
-                Vec::new()
+                vec![(mix(&rn_old, &enhanced, dfn_weight(mixed, true)), prob_old)]
             }
-            Phase::ToDfn(mixed) => {
-                let stage = self.stage.as_mut().expect("стадия при переходе на DFN есть");
-                stage.feed(frame);
-                match stage.take() {
-                    StageReply::Frame(enhanced) => {
-                        // История может быть пустой после смены устройства: нить продолжает работу,
-                        // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
-                        // заменяет пара текущей подачи.
-                        let (rn_old, prob_old) = self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
-                        self.history.push_back((rn_out.to_vec(), prob));
-                        if mixed + 1 >= LAG_FRAMES {
-                            self.phase = Phase::On;
-                        } else {
-                            self.phase = Phase::ToDfn(mixed + 1);
-                        }
-                        vec![(mix(&rn_old, &enhanced, dfn_weight(mixed, true)), prob_old)]
-                    }
-                    StageReply::Failed(message) => self.fail(message, rn_out, prob),
+            StageReply::Failed(message) => self.fail(message, rn_out, prob),
+        }
+    }
+
+    /// DFN на воздухе: выход DFN уходит чистым; выключенный тумблер вступает в силу
+    /// после этого кадра (спека A9, раздел 4).
+    fn process_on(&mut self, effective: bool, frame: &[i16; FRAME], rn_out: &[i16], prob: f32) -> Vec<(Vec<i16>, f32)> {
+        let stage = self.stage.as_mut().expect("стадия в DFN есть");
+        stage.feed(frame);
+        match stage.take() {
+            StageReply::Frame(enhanced) => {
+                // RNNoise-кадр выбрасывается: в эфир уходит чистый выход DFN.
+                // История может быть пустой после смены устройства: нить продолжает работу,
+                // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
+                // заменяет пара текущей подачи.
+                let (_rn_old, prob_old) = self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
+                self.history.push_back((rn_out.to_vec(), prob));
+                if !effective {
+                    // Выключение вступает в силу после DFN: три кадра смеси назад
+                    // на RNNoise — нити нужен её выход, чтобы смешать кадры обратно.
+                    self.phase = Phase::ToRn(0);
                 }
+                vec![(enhanced.to_vec(), prob_old)]
             }
-            Phase::On => {
-                let stage = self.stage.as_mut().expect("стадия в DFN есть");
-                stage.feed(frame);
-                match stage.take() {
-                    StageReply::Frame(enhanced) => {
-                        // RNNoise-кадр выбрасывается: в эфир уходит чистый выход DFN.
-                        // История может быть пустой после смены устройства: нить продолжает работу,
-                        // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
-                        // заменяет пара текущей подачи.
-                        let (_rn_old, prob_old) = self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
-                        self.history.push_back((rn_out.to_vec(), prob));
-                        if !effective {
-                            // Выключение вступает в силу после DFN: три кадра смеси назад
-                            // на RNNoise — нити нужен её выход, чтобы смешать кадры обратно.
-                            self.phase = Phase::ToRn(0);
-                        }
-                        vec![(enhanced.to_vec(), prob_old)]
-                    }
-                    StageReply::Failed(message) => self.fail(message, rn_out, prob),
+            StageReply::Failed(message) => self.fail(message, rn_out, prob),
+        }
+    }
+
+    /// Переход на `RNNoise`: `LAG_FRAMES` кадров смеси с падающим весом DFN, затем
+    /// накопленные выходы `RNNoise` подряд; нить останавливается (спека A9, раздел 4).
+    fn process_to_rn(&mut self, mixed: usize, frame: &[i16; FRAME], rn_out: &[i16], prob: f32) -> Vec<(Vec<i16>, f32)> {
+        let stage = self.stage.as_mut().expect("стадия при переходе на RNNoise есть");
+        stage.feed(frame);
+        match stage.take() {
+            StageReply::Frame(enhanced) => {
+                // История может быть пустой после смены устройства: нить продолжает работу,
+                // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
+                // заменяет пара текущей подачи.
+                let (rn_old, prob_old) = self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
+                self.history.push_back((rn_out.to_vec(), prob));
+                let mut aired = vec![(mix(&rn_old, &enhanced, dfn_weight(mixed, false)), prob_old)];
+                if mixed + 1 >= LAG_FRAMES {
+                    // Нить больше не нужна: после трёх смешанных накопленные
+                    // выходы RNNoise уходят подряд (спека A9, раздел 4).
+                    // `shutdown` владеет нитью — забираем её из машины.
+                    let stage = self.stage.take().expect("стадия при переходе на RNNoise есть");
+                    stage.shutdown();
+                    self.phase = Phase::Off;
+                    aired.extend(self.history.drain(..));
+                } else {
+                    self.phase = Phase::ToRn(mixed + 1);
                 }
+                aired
             }
-            Phase::ToRn(mixed) => {
-                let stage = self.stage.as_mut().expect("стадия при переходе на RNNoise есть");
-                stage.feed(frame);
-                match stage.take() {
-                    StageReply::Frame(enhanced) => {
-                        // История может быть пустой после смены устройства: нить продолжает работу,
-                        // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
-                        // заменяет пара текущей подачи.
-                        let (rn_old, prob_old) = self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
-                        self.history.push_back((rn_out.to_vec(), prob));
-                        let mut aired = vec![(mix(&rn_old, &enhanced, dfn_weight(mixed, false)), prob_old)];
-                        if mixed + 1 >= LAG_FRAMES {
-                            // Нить больше не нужна: после трёх смешанных накопленные
-                            // выходы RNNoise уходят подряд (спека A9, раздел 4).
-                            // `shutdown` владеет нитью — забираем её из машины.
-                            let stage = self.stage.take().expect("стадия при переходе на RNNoise есть");
-                            stage.shutdown();
-                            self.phase = Phase::Off;
-                            aired.extend(self.history.drain(..));
-                        } else {
-                            self.phase = Phase::ToRn(mixed + 1);
-                        }
-                        aired
-                    }
-                    StageReply::Failed(message) => self.fail(message, rn_out, prob),
-                }
-            }
+            StageReply::Failed(message) => self.fail(message, rn_out, prob),
         }
     }
 }

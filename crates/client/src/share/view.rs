@@ -187,6 +187,10 @@ fn to_image(frame: &BoxVideoFrame, target: Option<(u32, u32)>) -> Option<((u32, 
     if width < MIN_FRAME_EDGE || height < MIN_FRAME_EDGE {
         return None;
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "стороны кадра взяты из u32 (buffer.width()/height()) и в u32 возвращаются без потерь"
+    )]
     let source = (width as u32, height as u32);
     Some((source, i420_to_image(&mut buffer.to_i420(), target)))
 }
@@ -194,6 +198,11 @@ fn to_image(frame: &BoxVideoFrame, target: Option<(u32, u32)>) -> Option<((u32, 
 /// Переводит кадр I420 в изображение окна: RGBA, построчно, без запаса в строках. Кадр больше
 /// цели уменьшается средствами SDK (`screen::scaled_size`, libyuv в пребилде, усреднением —
 /// проверено пробой шага 8); увеличения нет. Общий путь чужого экрана и своего превью.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "геометрия кадра: usize/u32-размеры уходят в i32/u32-аргументы to_argb и scale libwebrtc; стороны экрана заведомо в пределах i32"
+)]
 fn i420_to_image(buffer: &mut I420Buffer, target: Option<(u32, u32)>) -> ColorImage {
     let source = (buffer.width(), buffer.height());
     let scaled = screen::scaled_size(source, target);
@@ -521,7 +530,7 @@ mod tests {
         frames.replace(
             frames.generation(),
             (4, 4),
-            ColorImage::from_rgba_unmultiplied([4, 4], &vec![128u8; 4 * 4 * 4]),
+            ColorImage::from_rgba_unmultiplied([4, 4], &[128u8; 4 * 4 * 4]),
         );
         let idle = frames.idle().expect("кадр был");
         assert!(idle < Duration::from_secs(1), "отметка свежего кадра: {idle:?}");
