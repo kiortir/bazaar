@@ -180,7 +180,7 @@ pub fn show(
                 actions.push(RoomAction::Leave);
             }
         });
-        if let RecordingState::Active(folder) = state.recording {
+        if let RecordingState::Active { folder, .. } = state.recording {
             ui.add(
                 egui::Label::new(egui::RichText::new(format!("Пишется в {}", folder.display())).weak()).truncate(),
             );
@@ -489,7 +489,7 @@ fn recording_controls(ui: &mut egui::Ui, recording: &RecordingState, actions: &m
                 actions.push(RoomAction::StartRecording);
             }
         }
-        RecordingState::Active(_) => {
+        RecordingState::Active { .. } => {
             ui.colored_label(egui::Color32::RED, "● Идёт запись");
             if ui.button("Остановить запись").clicked() {
                 actions.push(RoomAction::StopRecording);
@@ -712,7 +712,10 @@ mod tests {
         assert!(position(&texts, "Запись").is_some(), "есть кнопка «Запись»");
         assert!(position(&texts, "Пишется в").is_none());
 
-        let active = RecordingState::Active(std::path::PathBuf::from("C:/Записи/встреча"));
+        let active = RecordingState::Active {
+            folder: std::path::PathBuf::from("C:/Записи/встреча"),
+            started_at: Instant::now(),
+        };
         let (_, texts, _) = show_offscreen(
             &ctx,
             RoomState { recording: &active, ..base },

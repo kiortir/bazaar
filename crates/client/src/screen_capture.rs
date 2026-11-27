@@ -29,6 +29,7 @@ use livekit::{
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use crate::cursor_sender::CursorSender;
+use crate::screen_view::PreviewSink;
 
 const UNAVAILABLE: &str = "захват экрана недоступен на этой системе";
 const NO_FRAME: &str = "захват не отдал ни одного кадра";
@@ -83,12 +84,12 @@ enum First {
     Failed(String),
 }
 
-/// Поток захвата остановился сам.
+/// Поток захвата остановился сам: показываемый монитор или окно исчезли — причину пишет
+/// в журнал сам поток захвата, сессии достаточно знать номер показа.
 #[derive(Debug)]
 pub struct CaptureFailed {
     /// Номер показа: совпадает с `ScreenShare::id`, пока показ идёт.
     pub id: u64,
-    pub reason: String,
 }
 
 /// Перечисляет мониторы и окна. Мониторы идут первыми, по порядку; окна — с непустыми
@@ -159,15 +160,16 @@ pub struct ScreenShare {
 impl ScreenShare {
     /// Начинает показ `target`: запускает захват, дожидается первого кадра — он задаёт
     /// размер трека — и публикует трек. Если источник исчезнет позже, поток захвата
-    /// сообщит об этом в `failed`.
+    /// сообщит об этом в `failed`; уменьшенные копии кадров уходят в `preview`.
     pub async fn start(
         local: &LocalParticipant,
         target: CaptureTarget,
         failed: UnboundedSender<CaptureFailed>,
+        preview: PreviewSink,
     ) -> Result<Self, String> {
         let codec = codec();
         let slot = Arc::new(OnceLock::new());
-        let (capture, first) = Capture::start(target.clone(), slot.clone(), failed)?;
+        let (capture, first) = Capture::start(target.clone(), slot.clone(), failed, preview)?;
         // Windows Graphics Capture отдаёт кадр из своего потока: первого кадра ждём, а не берём на месте.
         let size = match tokio::time::timeout(FIRST_FRAME + Duration::from_secs(1), first).await {
             Ok(Ok(First::Frame { width, height })) => (width, height),
@@ -258,6 +260,7 @@ impl Capture {
         target: CaptureTarget,
         slot: Arc<OnceLock<NativeVideoSource>>,
         failed: UnboundedSender<CaptureFailed>,
+        preview: PreviewSink,
     ) -> Result<(Self, oneshot::Receiver<First>), String> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -268,7 +271,7 @@ impl Capture {
             .name("screen-capture".to_string())
             .spawn({
                 let stop = stop.clone();
-                move || capture_loop(target, id, slot, stop, first_tx, failed)
+                move || capture_loop(target, id, slot, stop, first_tx, failed, preview)
             })
             .map_err(|error| format!("не удалось запустить захват: {error}"))?;
         Ok((Self { id, stop, thread: Some(thread) }, first_rx))
@@ -349,6 +352,7 @@ fn capture_loop(
     stop: Arc<AtomicBool>,
     first: oneshot::Sender<First>,
     failed: UnboundedSender<CaptureFailed>,
+    preview: PreviewSink,
 ) {
     prepare_thread();
     let Some(mut capturer) = capturer(target.kind) else {
@@ -368,7 +372,7 @@ fn capture_loop(
         let seen = seen.clone();
         let slot = slot.clone();
         let last = last.clone();
-        move |result| on_frame(result, &seen, &slot, &last)
+        move |result| on_frame(result, &seen, &slot, &last, &preview)
     });
 
     // Первый кадр решает размер трека.
@@ -413,7 +417,7 @@ fn capture_loop(
         // Источник исчез — окно закрыли, монитор отключили: показа больше нет.
         if seen.errors.load(Ordering::Relaxed) >= GONE_AFTER {
             log::warn!("показ экрана остановлен: {SOURCE_GONE}");
-            let _ = failed.send(CaptureFailed { id, reason: SOURCE_GONE.to_string() });
+            let _ = failed.send(CaptureFailed { id });
             return;
         }
         capturer.capture_frame();
@@ -468,6 +472,7 @@ fn on_frame(
     seen: &Seen,
     slot: &OnceLock<NativeVideoSource>,
     last: &Mutex<Option<LastFrame>>,
+    preview: &PreviewSink,
 ) {
     let frame = match result {
         Ok(frame) => frame,
@@ -499,7 +504,7 @@ fn on_frame(
     };
     // Паника не должна уходить через стек захвата SDK: кадр просто пропускается.
     let converted = catch_unwind(AssertUnwindSafe(|| to_i420(frame.data(), frame.stride(), width, height)));
-    let buffer = match converted {
+    let mut buffer = match converted {
         Ok(Some(buffer)) => buffer,
         Ok(None) => return,
         Err(_) => {
@@ -511,6 +516,8 @@ fn on_frame(
     // при приведении к потолку длинной стороны.
     *last.lock().unwrap_or_else(PoisonError::into_inner) =
         Some(LastFrame::snapshot(&buffer, buffer.width(), buffer.height()));
+    // Своё превью: уменьшенная копия кадра — окну, если оно её сейчас показывает.
+    preview.publish(&mut buffer);
     source.capture_frame(&VideoFrame {
         rotation: VideoRotation::VideoRotation0,
         timestamp_us: 0,

@@ -14,7 +14,9 @@ use futures_util::StreamExt;
 use livekit::{
     prelude::*,
     webrtc::{
-        video_frame::{BoxVideoFrame, VideoFormatType, native::VideoFrameBufferExt},
+        video_frame::{
+            BoxVideoFrame, I420Buffer, VideoBuffer as _, VideoFormatType, native::VideoFrameBufferExt,
+        },
         video_stream::native::NativeVideoStream,
     },
 };
@@ -161,10 +163,9 @@ impl Drop for Viewer {
     }
 }
 
-/// Переводит кадр SDK в изображение окна: RGBA, построчно, без запаса в строках. Служебные
-/// кадры меньше `MIN_FRAME_EDGE` пропускаются — по исходному размеру, до уменьшения. Кадр
-/// больше цели уменьшается средствами SDK (`screen::scaled_size`, libyuv в пребилде,
-/// усреднением — проверено пробой шага 8); возврат — исходный размер отдельно от изображения.
+/// Переводит кадр SDK в изображение окна. Служебные кадры меньше `MIN_FRAME_EDGE`
+/// пропускаются — по исходному размеру, до уменьшения; возврат — исходный размер отдельно
+/// от изображения. Общий путь чужого экрана и своего превью.
 fn to_image(frame: &BoxVideoFrame, target: Option<(u32, u32)>) -> Option<((u32, u32), ColorImage)> {
     let buffer = frame.buffer.as_ref();
     let (width, height) = (buffer.width() as usize, buffer.height() as usize);
@@ -172,6 +173,14 @@ fn to_image(frame: &BoxVideoFrame, target: Option<(u32, u32)>) -> Option<((u32, 
         return None;
     }
     let source = (width as u32, height as u32);
+    Some((source, i420_to_image(&mut buffer.to_i420(), target)))
+}
+
+/// Переводит кадр I420 в изображение окна: RGBA, построчно, без запаса в строках. Кадр больше
+/// цели уменьшается средствами SDK (`screen::scaled_size`, libyuv в пребилде, усреднением —
+/// проверено пробой шага 8); увеличения нет. Общий путь чужого экрана и своего превью.
+fn i420_to_image(buffer: &mut I420Buffer, target: Option<(u32, u32)>) -> ColorImage {
+    let source = (buffer.width(), buffer.height());
     let scaled = screen::scaled_size(source, target);
     let (width, height) = (scaled.0 as usize, scaled.1 as usize);
     // У libwebrtc формат `ABGR` — это байты R, G, B, A в памяти: ровно их ждёт `ColorImage`.
@@ -179,11 +188,40 @@ fn to_image(frame: &BoxVideoFrame, target: Option<(u32, u32)>) -> Option<((u32, 
     if scaled == source {
         buffer.to_argb(VideoFormatType::ABGR, &mut rgba, (width * 4) as u32, width as i32, height as i32);
     } else {
-        let mut i420 = buffer.to_i420();
-        let reduced = i420.scale(scaled.0 as i32, scaled.1 as i32);
+        let reduced = buffer.scale(scaled.0 as i32, scaled.1 as i32);
         reduced.to_argb(VideoFormatType::ABGR, &mut rgba, (width * 4) as u32, width as i32, height as i32);
     }
-    Some((source, ColorImage::from_rgba_unmultiplied([width, height], &rgba)))
+    ColorImage::from_rgba_unmultiplied([width, height], &rgba)
+}
+
+/// Куда поток захвата кладёт кадры своего превью: очередь с поколением, цель уменьшения
+/// и просьба окну перерисоваться.
+#[derive(Clone)]
+pub struct PreviewSink {
+    frames: Arc<LatestFrame>,
+    /// Поколение очереди на старте показа: после очистки (`LatestFrame::clear`) кадры этого
+    /// показа в очередь не попадают.
+    generation: u64,
+    target: Arc<ScreenTarget>,
+    repaint: egui::Context,
+}
+
+impl PreviewSink {
+    pub fn new(frames: Arc<LatestFrame>, target: Arc<ScreenTarget>, repaint: egui::Context) -> Self {
+        // Поколение фиксируется при старте: очистка очереди после него отменяет плоды этого показа.
+        let generation = frames.generation();
+        Self { frames, generation, target, repaint }
+    }
+
+    /// Переводит кадр своего захвата для превью — только пока окно задало цель уменьшения
+    /// (`ScreenTarget`): без цели превью не показывается, и захват ничего не переводит зря.
+    pub fn publish(&self, buffer: &mut I420Buffer) {
+        let Some(target) = self.target.get() else { return };
+        let source = (buffer.width(), buffer.height());
+        let image = i420_to_image(buffer, Some(target));
+        self.frames.replace(self.generation, source, image);
+        self.repaint.request_repaint();
+    }
 }
 
 /// Выбор в «Смотрю»: чей экран смотрит участник. `None` — «Ничего».
@@ -232,7 +270,7 @@ pub fn showing(participants: &[ParticipantRow], identity: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+    use livekit::webrtc::video_frame::{VideoFrame, VideoRotation};
 
     use super::*;
 
@@ -434,6 +472,24 @@ mod tests {
         // разворачивать подписку, пока кадры не пошли.
         frames.clear();
         assert!(frames.idle().is_some());
+    }
+
+    #[test]
+    fn preview_follows_the_window_target_or_stays_quiet() {
+        let frames = Arc::new(LatestFrame::default());
+        let target = Arc::new(ScreenTarget::default());
+        let sink = PreviewSink::new(frames.clone(), target.clone(), egui::Context::default());
+        sink.publish(&mut I420Buffer::new_black(64, 32));
+        assert!(frames.is_empty(), "цели нет — превью не переводится");
+        target.set(Some((32, 16)));
+        sink.publish(&mut I420Buffer::new_black(64, 32));
+        let frame = frames.newer(None).expect("кадр превью");
+        assert_eq!(frame.source, (64, 32), "исходный размер несётся отдельно от изображения");
+        assert_eq!((frame.image.size[0], frame.image.size[1]), (32, 16), "кадр уменьшен до цели");
+        // Очистка очереди меняет поколение: кадры этого показа больше не попадают в очередь.
+        frames.clear();
+        sink.publish(&mut I420Buffer::new_black(64, 32));
+        assert!(frames.is_empty(), "кадр закончившегося показа не попадает в очищенную очередь");
     }
 
     #[test]

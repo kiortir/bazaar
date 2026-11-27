@@ -20,11 +20,12 @@ use crate::{
     api,
     mic_tract::MicTract,
     audio_stats::{Journal, INTERVAL},
+    devices::LevelMeter,
     recording_indicator::{self, Recorders, Signal},
     recorder::Recorder,
     screen_capture::{self, CaptureTarget, NOT_CONNECTED, ScreenShare},
     screen_cursor::{self, CursorState},
-    screen_view::{LatestFrame, ScreenTarget, Viewer, Watch},
+    screen_view::{LatestFrame, PreviewSink, ScreenTarget, Viewer, Watch},
 };
 
 /// Так часто обновляется список устройств: так подхватываются наушники, подключённые во встрече.
@@ -48,8 +49,15 @@ const CURSOR_REPAINT: Duration = Duration::from_millis(16);
 /// тикам: не чаще одного сигнала за этот интервал.
 const SUBSCRIPTION_SPACING: Duration = Duration::from_secs(1);
 
+/// Ритм опроса тапа своего микрофона: индикатор уровня живой, около 20 раз в секунду.
+const LEVEL_TICK: Duration = Duration::from_millis(50);
 const CONNECTION_LOST: &str = "Связь с комнатой потеряна";
-const MICROPHONE_UNAVAILABLE: &str = "Микрофон недоступен: вы вошли без микрофона";
+/// Отказ микрофона на входе (раздел 8): вход без микрофона.
+const MICROPHONE_UNAVAILABLE: &str = "Микрофон недоступен: вы в комнате без микрофона";
+/// Вывод не переключился: платформенного аудио нет.
+const AUDIO_UNAVAILABLE: &str = "аудиоустройства недоступны";
+/// Показ остановился сам: показываемый монитор или окно исчезли (раздел 8).
+const SOURCE_GONE_NOTICE: &str = "Показ остановлен: источник исчез";
 
 /// Состояние соединения, которое окно показывает сразу после входа.
 pub(crate) const CONNECTION_CONNECTED: &str = "Подключено";
@@ -84,6 +92,10 @@ pub struct SessionSink {
     pub screen: Arc<ScreenTarget>,
     /// Последние образцы курсора по отправителям; окно читает при отрисовке.
     pub cursor: Arc<CursorState>,
+    /// Последний кадр своего захвата для превью; поток захвата кладёт, окно забирает.
+    pub preview: Arc<LatestFrame>,
+    /// Цель уменьшения кадров своего превью; окно пишет, поток захвата читает.
+    pub preview_target: Arc<ScreenTarget>,
 }
 
 /// Команда сессии. Окно отправляет её после `UiEvent::Connected`.
@@ -118,8 +130,8 @@ pub enum SessionCommand {
 pub enum RecordingState {
     /// Записи нет.
     Idle,
-    /// Идёт запись; в значении — папка с файлами.
-    Active(PathBuf),
+    /// Идёт запись; `folder` — папка с файлами, `started_at` — момент старта (от него идёт таймер).
+    Active { folder: PathBuf, started_at: Instant },
     /// Запись закончилась; в значении — папка с готовыми файлами.
     Finished(PathBuf),
 }
@@ -219,8 +231,21 @@ pub enum UiEvent {
     Sharing(Sharing),
     /// Чей экран смотрят в «Смотрю»; `None` — «Ничего».
     Watching(Option<String>),
-    /// Сообщение во встрече, не мешающее её продолжать: микрофон недоступен, устройство не переключилось.
+    /// Сообщение во встрече, не мешающее её продолжать: микрофон недоступен, устройство
+    /// не переключилось; окно показывает тостом.
     Notice(String),
+    /// Уровень сигнала своего микрофона 0…1; шлётся, когда изменился.
+    #[allow(dead_code)] // до задачи 9: уровень рисует экран комнаты (задача 8)
+    MicLevel(f32),
+    /// Показ не начался не из-за связи; окно открывает «Что показать» снова с причиной.
+    #[allow(dead_code)] // до задачи 9: причина возвращается в «Что показать» (задача 9)
+    ShareFailed { reason: String },
+    /// Экран выбранного участника не принимается; основная область сообщает имя и причину.
+    #[allow(dead_code)] // до задачи 9: имя и причину показывает экран комнаты (задача 8)
+    ScreenFailed { name: String, reason: String },
+    /// Тост с кнопкой «Перейти»: запись остановлена, `folder` — папка с файлами.
+    #[allow(dead_code)] // до задачи 9: тост с папкой строит задача 9
+    NoticeFolder { text: String, folder: PathBuf },
     /// Фактическое состояние улучшенного шумоподавления от тракта: недоступно — галочка
     /// в окне выключается (спека A9, раздел 4).
     EnhancedNoiseSuppression(bool),
@@ -241,7 +266,7 @@ pub fn spawn(
     rt: &tokio::runtime::Handle,
 ) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
-        let SessionSink { events, repaint, frame, screen, cursor } = sink;
+        let SessionSink { events, repaint, frame, screen, cursor, preview, preview_target } = sink;
         let tx = events.clone();
         let failed = |error: JoinError| {
             let _ = tx.send(UiEvent::JoinFailed(error));
@@ -262,7 +287,7 @@ pub fn spawn(
 
         // Ключ шифрования берётся из ответа и живёт, пока живёт сессия.
         let params = JoinParams { url: fetched.url, token: fetched.token, key: fetched.key.to_vec() };
-        let sink = SessionSink { events, repaint, frame, screen, cursor };
+        let sink = SessionSink { events, repaint, frame, screen, cursor, preview, preview_target };
         if let Err(error) =
             run(params, &target, microphone_on, enhanced_noise_suppression_on, sink, commands).await
         {
@@ -280,7 +305,7 @@ async fn run(
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
 ) -> anyhow::Result<()> {
-    let SessionSink { events: tx, repaint, frame, screen, cursor } = sink;
+    let SessionSink { events: tx, repaint, frame, screen, cursor, preview, preview_target } = sink;
     let key_provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), params.key);
     let mut options = RoomOptions::default();
     // Режим одного peer connection (дефолт SDK 0.12) портит переговоры: SDK подмешивает
@@ -320,6 +345,10 @@ async fn run(
     let mut microphone: Option<String> = None;
     let mut tract: Option<MicTract> = None;
     let mut enhanced_noise_suppression = enhanced_noise_suppression_on;
+    // Уровень своего микрофона: тап обработанных кадров тракта и накопитель уровня.
+    let mut level_tap: Option<std::sync::mpsc::Receiver<Vec<i16>>> = None;
+    let mut level_meter = LevelMeter::default();
+    let mut level_sent = 0.0f32;
     // Ошибки тракта приходят из его задачи: захват не открылся, устройство исчезло на ходу.
     let (tract_failed_tx, mut tract_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     // Ошибки улучшенного шумоподавления: тракт продолжает работать на RNNoise.
@@ -327,9 +356,10 @@ async fn run(
     if microphone_on {
         if let Err(error) = set_microphone(&room, &mut tract, microphone.clone(), enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, true).await {
             log::warn!("микрофон: {error}");
-            notices.push(format!("Не удалось включить микрофон: {error}"));
+            notices.push(MICROPHONE_UNAVAILABLE.to_string());
         }
     }
+    sync_level_tap(&tract, &mut level_tap, &mut level_meter);
 
     let _ = tx.send(UiEvent::Connected { room: target.room_name.clone() });
     for notice in notices {
@@ -374,6 +404,7 @@ async fn run(
     // Журнал входящего звука: раз в INTERVAL по каждому чужому микрофону строка
     // уровня debug о потерях, джиттере и сокрытиях (спека A1).
     let mut sound_tick = tokio::time::interval(INTERVAL);
+    let mut level_tick = tokio::time::interval(LEVEL_TICK);
     let mut sound_journal = Journal::default();
     let mut devices_now = device_lists(audio.as_ref());
     let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
@@ -653,10 +684,7 @@ async fn run(
                         let screen = participant.get_track_publication(&track_sid);
                         let is_screen = screen.is_some_and(|screen| screen.source() == TrackSource::Screenshare);
                         if is_screen && watch.identity() == Some(participant.identity().as_str()) {
-                            let _ = tx.send(UiEvent::Notice(format!(
-                                "Не удалось показать экран {}: {error}",
-                                participant.name()
-                            )));
+                            let _ = tx.send(UiEvent::ScreenFailed { name: participant.name(), reason: error.to_string() });
                             detach_viewing!();
                         }
                     }
@@ -712,6 +740,7 @@ async fn run(
                             let verb = if on { "включить" } else { "выключить" };
                             let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
                         }
+                        sync_level_tap(&tract, &mut level_tap, &mut level_meter);
                         send_participants!();
                     }
                     SessionCommand::SelectMicrophone(id) => {
@@ -732,7 +761,7 @@ async fn run(
                     }
                     SessionCommand::SelectOutput(id) => {
                         let result = match &audio {
-                            None => Err(MICROPHONE_UNAVAILABLE.to_string()),
+                            None => Err(AUDIO_UNAVAILABLE.to_string()),
                             Some(audio) => audio
                                 .switch_playout_device(&PlayoutDeviceId::from_unchecked_guid(&id))
                                 .map_err(|error| error.to_string()),
@@ -752,7 +781,9 @@ async fn run(
                             match Recorder::start(&room, &remote_rows, &parent, &target.server_name, interrupted_tx.clone()) {
                                 Ok(recorder) => {
                                     announcer.announce(Signal::Started);
-                                    let state = RecordingState::Active(recorder.folder().to_path_buf());
+                                    // Момент старта — от него идёт таймер в окне (6.3).
+                                    let state =
+                                        RecordingState::Active { folder: recorder.folder().to_path_buf(), started_at: Instant::now() };
                                     let _ = tx.send(UiEvent::Recording(state));
                                     let mut recorder = recorder;
                                     // Запись начинается при включённом микрофоне: подписывается
@@ -804,8 +835,9 @@ async fn run(
                             let local = local.clone();
                             let failed = capture_failed_tx.clone();
                             let started_tx = share_started_tx.clone();
+                            let preview = PreviewSink::new(preview.clone(), preview_target.clone(), repaint.clone());
                             share_starting = Some(tokio::spawn(async move {
-                                let _ = started_tx.send(ScreenShare::start(&local, target, failed).await);
+                                let _ = started_tx.send(ScreenShare::start(&local, target, failed, preview).await);
                             }));
                             let _ = tx.send(UiEvent::Sharing(Sharing::Starting));
                         }
@@ -839,6 +871,7 @@ async fn run(
                     let _ = room.local_participant().unpublish_track(&sid).await;
                 }
                 tract = None;
+                sync_level_tap(&tract, &mut level_tap, &mut level_meter);
                 let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
                 send_participants!();
             }
@@ -857,11 +890,11 @@ async fn run(
             failed = capture_failed_rx.recv() => {
                 // Сообщение могло догнать уже остановленный или заменённый показ: номер показывает, чей поток его прислал.
                 let current = failed.filter(|failed| share.as_ref().is_some_and(|share| share.id() == failed.id));
-                if let Some(failed) = current {
-                    if let Some(started) = share.take() {
-                        stop_share(&room, started, &tx).await;
-                        let _ = tx.send(UiEvent::Notice(format!("Показ экрана остановлен: {}", failed.reason)));
-                    }
+                if current.is_some()
+                    && let Some(started) = share.take()
+                {
+                    stop_share(&room, started, &tx).await;
+                    let _ = tx.send(UiEvent::Notice(SOURCE_GONE_NOTICE.to_string()));
                 }
             }
             // Запуск показа закончился в стороне: трек опубликован или захватчик отказал.
@@ -880,7 +913,7 @@ async fn run(
                     Some(Err(text)) => {
                         log::warn!("показ экрана не начался: {text}");
                         let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
-                        let _ = tx.send(UiEvent::Notice(format!("Не удалось начать показ экрана: {text}")));
+                        let _ = tx.send(UiEvent::ShareFailed { reason: text });
                     }
                     None => {}
                 }
@@ -952,6 +985,14 @@ async fn run(
             _ = sound_tick.tick() => {
                 sound_journal.log(&room).await;
             }
+            // Уровень своего микрофона: окно показывает его в поповере устройств.
+            _ = level_tick.tick() => {
+                let level = drain_level(level_tap.as_ref(), &mut level_meter);
+                if level != level_sent {
+                    level_sent = level;
+                    let _ = tx.send(UiEvent::MicLevel(level));
+                }
+            }
         }
     };
 
@@ -962,11 +1003,16 @@ async fn run(
     };
     if let Some(recorder) = recording.take() {
         announcer.announce(Signal::Stopped);
+        let folder = recorder.folder().to_path_buf();
         if let Err(error) = recorder.stop().await {
             log::warn!("запись: {error}");
             if notice.is_empty() {
                 notice = format!("Запись остановлена с ошибкой: {error}");
             }
+        } else {
+            // Запись закрылась до выхода: тост с папкой — окно к этому моменту уже в лобби
+            // или на «Ваших серверах» (решение 23).
+            let _ = tx.send(UiEvent::NoticeFolder { text: recording_stopped_notice(&folder), folder });
         }
     }
     // Показ экрана снимается до выхода из комнаты; захват останавливается вместе с показом.
@@ -1056,7 +1102,8 @@ async fn stop_recording(recorder: Recorder, tx: &mpsc::UnboundedSender<UiEvent>)
     match recorder.stop().await {
         Ok(()) => {
             let _ = tx.send(finished);
-            let _ = tx.send(UiEvent::Notice(format!("Запись сохранена: {}", folder.display())));
+            // Тост с папкой и кнопкой «Перейти» (решение 23).
+            let _ = tx.send(UiEvent::NoticeFolder { text: recording_stopped_notice(&folder), folder });
         }
         Err(error) => {
             log::warn!("запись: {error}");
@@ -1073,6 +1120,43 @@ fn interruption_notice(reason: InterruptReason, folder: &Path) -> String {
         InterruptReason::WriteError => "ошибка записи",
     };
     format!("Запись остановлена: {reason}. Файлы: {}", folder.display())
+}
+
+/// Сливает кадры тапа тракта в накопитель уровня и возвращает уровень 0…1. Кадров не было —
+/// уровень продолжает спадать (индикатор не замирает); тапа нет — ноль.
+fn drain_level(tap: Option<&std::sync::mpsc::Receiver<Vec<i16>>>, meter: &mut LevelMeter) -> f32 {
+    let mut frames = 0;
+    if let Some(tap) = tap {
+        while let Ok(samples) = tap.try_recv() {
+            meter.push(&samples);
+            frames += 1;
+        }
+    }
+    if frames == 0 {
+        meter.push(&[]);
+    }
+    meter.level()
+}
+
+/// Тап уровня следует за трактом: у нового тракта новый тап, без тракта тапа нет и накопитель
+/// сброшен. Вызывается после каждой смены тракта.
+fn sync_level_tap(tract: &Option<MicTract>, tap: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>, meter: &mut LevelMeter) {
+    match tract {
+        Some(tract) => {
+            if tap.is_none() {
+                *tap = Some(tract.add_tap());
+            }
+        }
+        None => {
+            *tap = None;
+            *meter = LevelMeter::default();
+        }
+    }
+}
+
+/// Тост об остановленной записи: куда легли файлы (6.3, решение 23).
+fn recording_stopped_notice(folder: &Path) -> String {
+    format!("Запись остановлена. Файлы: {}", folder.display())
 }
 
 /// Собирает список участников: первым идёт сам участник, остальные — по имени.
@@ -1475,6 +1559,38 @@ mod tests {
             interruption_notice(InterruptReason::WriteError, &folder),
             "Запись остановлена: ошибка записи. Файлы: C:/Записи/встреча"
         );
+    }
+
+    #[test]
+    fn level_follows_the_tap_and_decays_without_frames() {
+        let (frames, tap) = std::sync::mpsc::channel();
+        let mut meter = LevelMeter::default();
+        assert_eq!(drain_level(Some(&tap), &mut meter), 0.0, "кадров нет — ноль");
+        let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
+        frames.send(loud).unwrap();
+        assert!(drain_level(Some(&tap), &mut meter) > 0.9, "громкий кадр поднимает уровень");
+        let level = (0..200).map(|_| drain_level(Some(&tap), &mut meter)).last().expect("200 опросов");
+        assert_eq!(level, 0.0, "без кадров уровень спадает до нуля, а не замирает");
+        assert_eq!(drain_level(None, &mut LevelMeter::default()), 0.0, "тапа нет — микрофон выключен");
+    }
+
+    #[test]
+    fn recording_and_share_notices_read_as_in_the_spec() {
+        assert_eq!(
+            recording_stopped_notice(Path::new("C:/Записи/встреча")),
+            "Запись остановлена. Файлы: C:/Записи/встреча"
+        );
+        assert_eq!(MICROPHONE_UNAVAILABLE, "Микрофон недоступен: вы в комнате без микрофона");
+        assert_eq!(SOURCE_GONE_NOTICE, "Показ остановлен: источник исчез");
+    }
+
+    #[test]
+    fn active_recording_carries_its_start() {
+        let before = Instant::now();
+        let state = RecordingState::Active { folder: PathBuf::from("C:/Записи"), started_at: Instant::now() };
+        let RecordingState::Active { folder, started_at } = state else { panic!("запись идёт") };
+        assert_eq!(folder, PathBuf::from("C:/Записи"));
+        assert!(started_at >= before, "момент старта приходит с состоянием записи");
     }
 
     #[test]

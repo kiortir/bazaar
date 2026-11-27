@@ -131,6 +131,12 @@ pub struct App {
     frames: Arc<LatestFrame>,
     /// Цель уменьшения кадров показа; её окно пишет, задача приёма читает.
     screen_target: Arc<ScreenTarget>,
+    /// Последний кадр своего захвата для превью; им сессия текущей встречи делится с окном.
+    #[allow(dead_code)] // до задачи 9: превью показывает экран комнаты (задача 8)
+    preview: Arc<LatestFrame>,
+    /// Цель уменьшения кадров своего превью; её окно пишет, поток захвата читает.
+    #[allow(dead_code)] // до задачи 9: цель пишет экран комнаты (задача 8)
+    preview_target: Arc<ScreenTarget>,
     /// Последние образцы курсора показа; сессия пишет, окно читает.
     cursor: Arc<CursorState>,
     tx: mpsc::UnboundedSender<UiEvent>,
@@ -195,6 +201,8 @@ impl App {
             ctx,
             frames: Arc::default(),
             screen_target: Arc::default(),
+            preview: Arc::default(),
+            preview_target: Arc::default(),
             cursor: Arc::default(),
             tx,
             rx,
@@ -279,7 +287,7 @@ impl App {
     fn recording_active(&self) -> bool {
         matches!(
             &self.screen,
-            Screen::Server(state) if matches!(&state.view, ServerView::Room(view) if matches!(view.recording, RecordingState::Active(_)))
+            Screen::Server(state) if matches!(&state.view, ServerView::Room(view) if matches!(view.recording, RecordingState::Active { .. }))
         )
     }
 
@@ -406,6 +414,9 @@ impl App {
             }
             UiEvent::JoinFailed(error) => self.join_failed(error),
             UiEvent::Left { notice } => self.meeting_left(notice),
+            // События уровня, отказов показа и тоста с папкой показывает экран комнаты
+            // (задача 8) вместе с новой логикой приложения (задача 9).
+            UiEvent::MicLevel(_) | UiEvent::ShareFailed { .. } | UiEvent::ScreenFailed { .. } | UiEvent::NoticeFolder { .. } => {}
         }
     }
 
@@ -681,9 +692,21 @@ impl App {
         self.frames = frames.clone();
         let screen_target = Arc::new(ScreenTarget::default());
         self.screen_target = screen_target.clone();
+        let preview = Arc::new(LatestFrame::default());
+        self.preview = preview.clone();
+        let preview_target = Arc::new(ScreenTarget::default());
+        self.preview_target = preview_target.clone();
         let cursor = Arc::new(CursorState::default());
         self.cursor = cursor.clone();
-        let sink = SessionSink { events: self.tx.clone(), repaint: self.ctx.clone(), frame: frames, screen: screen_target, cursor };
+        let sink = SessionSink {
+            events: self.tx.clone(),
+            repaint: self.ctx.clone(),
+            frame: frames,
+            screen: screen_target,
+            cursor,
+            preview: preview.clone(),
+            preview_target: preview_target.clone(),
+        };
         // Микрофон входит в сохранённом состоянии: выключенный не публикуется вовсе,
         // вместо публикации с немедленным снятием.
         session::spawn(
@@ -1181,6 +1204,8 @@ mod tests {
             ctx: egui::Context::default(),
             frames: Arc::default(),
             screen_target: Arc::default(),
+            preview: Arc::default(),
+            preview_target: Arc::default(),
             cursor: Arc::default(),
             tx,
             rx,
@@ -1592,7 +1617,10 @@ mod tests {
             }
             app
         };
-        assert!(with_recording(RecordingState::Active(PathBuf::from("C:/Записи"))).recording_active());
+        assert!(
+            with_recording(RecordingState::Active { folder: PathBuf::from("C:/Записи"), started_at: Instant::now() })
+                .recording_active()
+        );
         assert!(!with_recording(RecordingState::Finished(PathBuf::from("C:/Записи"))).recording_active());
         assert!(!with_recording(RecordingState::Idle).recording_active());
         assert!(!app_in_lobby().recording_active(), "в лобби записи нет");
