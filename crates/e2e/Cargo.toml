@@ -10,7 +10,7 @@ license = "LicenseRef-Proprietary"
 # (контейнер через docker CLI) и настоящего сервиса ссылок (in-process через
 # `serve`). Зависит от клиента и сервиса: правило §15 связывает сами крейты,
 # не тестовый крейт. Сценарии — `#[ignore]`-тесты в `tests/`; дефолтный `cargo nt`
-# их не запускает, прогон — `cargo nt e2e`.
+# их не запускает, прогон — `cargo nt-e2e`.
 
 [dependencies]
 kiotalk-client = { path = "../client" }

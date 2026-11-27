@@ -12,7 +12,7 @@ use kiotalk_e2e::room::Member;
 use kiotalk_e2e::stack::Stack;
 
 #[test]
-#[ignore = "нужен Docker с livekit-server: прогон — cargo nt e2e"]
+#[ignore = "нужен Docker с livekit-server: прогон — cargo nt-e2e"]
 fn join_server_join_room_leave_room() {
     env_logger::try_init().ok();
     let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");

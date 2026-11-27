@@ -31,7 +31,7 @@
 - `cargo nt visual_` — визуальная приёмка (правила вёрстки + снапшоты);
   `UPDATE_SNAPSHOTS=1` перед ней — перезаписать эталоны (bless, осознанно);
   `cargo nt visual_gallery` — HTML-альбом сцен (conventions.md, §5).
-- `cargo nt e2e` — интеграционная приёмка E2E (спека
+- `cargo nt-e2e` — интеграционная приёмка E2E (спека
   `docs/superpowers/specs/2026-11-27-kiotalk-e2e-scenarios-design.md`): сценарии
   «войти → комната → микрофон → показ → запись → выход» против контейнера
   livekit-server и настоящего сервиса ссылок. Нужен поднятый Docker Desktop;
@@ -60,7 +60,7 @@
 
 - rustup (stable) + MSVC Build Tools; линкер rust-lld — часть тулчейна, отдельно не ставится.
 - Инструменты: `cargo install --locked cargo-nextest cargo-audit cargo-deny cargo-machete samply`.
-- Docker Desktop (движок WSL2) — для приёмки E2E (`cargo nt e2e`): установить,
+- Docker Desktop (движок WSL2) — для приёмки E2E (`cargo nt-e2e`): установить,
   запустить один раз и дождаться зелёного статуса движка (`docker info` отвечает).
   Первый прогон приёмки сам вытянет образ livekit-server (фиксированный тег).
 - Исключения Defender (PowerShell от администратора): путь проекта, `~\.cargo`, `~\.rustup`.

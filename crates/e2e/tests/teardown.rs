@@ -19,7 +19,7 @@ use kiotalk_e2e::{room::Member, stack::Stack, wav};
 const TONE: &str = "synthetic:sine-440";
 
 #[test]
-#[ignore = "нужен Docker с livekit-server и живой рабочий стол: прогон — cargo nt e2e"]
+#[ignore = "нужен Docker с livekit-server и живой рабочий стол: прогон — cargo nt-e2e"]
 fn leave_stops_recording_and_share() {
     env_logger::try_init().ok();
     let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");

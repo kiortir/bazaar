@@ -74,7 +74,7 @@ fn stop_recording(member: &mut Member) -> std::path::PathBuf {
 }
 
 #[test]
-#[ignore = "нужен Docker с livekit-server: прогон — cargo nt e2e"]
+#[ignore = "нужен Docker с livekit-server: прогон — cargo nt-e2e"]
 fn microphone_tone_reaches_remote_recording() {
     env_logger::try_init().ok();
     let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");
@@ -113,7 +113,7 @@ fn microphone_tone_reaches_remote_recording() {
 }
 
 #[test]
-#[ignore = "нужен Docker с livekit-server: прогон — cargo nt e2e"]
+#[ignore = "нужен Docker с livekit-server: прогон — cargo nt-e2e"]
 fn mute_unmute_microphone() {
     env_logger::try_init().ok();
     let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");

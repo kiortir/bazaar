@@ -18,7 +18,7 @@ use kiotalk_e2e::{room::Member, stack::Stack};
 const SCREEN_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[test]
-#[ignore = "нужен Docker с livekit-server и живой рабочий стол: прогон — cargo nt e2e"]
+#[ignore = "нужен Docker с livekit-server и живой рабочий стол: прогон — cargo nt-e2e"]
 fn screen_share_visible_to_remote() {
     env_logger::try_init().ok();
     let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");
