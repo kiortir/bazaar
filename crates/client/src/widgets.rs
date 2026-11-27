@@ -107,7 +107,6 @@ pub fn server_badge(ui: &mut egui::Ui, name: &str, size: f32) -> egui::Response 
 
 /// Аватар с кольцом говорящего (6.1). `ring` — прозрачность кольца 0…1 (`speaking_ring`);
 /// `background` — цвет поверхности вокруг: им рисуется отступ между диском и кольцом.
-#[allow(dead_code)] // до задачи 8
 pub fn avatar_ring(ui: &mut egui::Ui, name: &str, identity: &str, size: f32, ring: f32, background: Color32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
     if ring > 0.0 {
@@ -120,7 +119,6 @@ pub fn avatar_ring(ui: &mut egui::Ui, name: &str, identity: &str, size: f32, rin
 }
 
 /// Прозрачность кольца говорящего: 180 мс на переход (7.5); при «уменьшить движение» — сразу 0 или 1.
-#[allow(dead_code)] // до задачи 8
 pub fn speaking_ring(ctx: &egui::Context, scope: &'static str, identity: &str, speaking: bool) -> f32 {
     if theme::reduced_motion() {
         return if speaking { 1.0 } else { 0.0 };
@@ -129,7 +127,6 @@ pub fn speaking_ring(ctx: &egui::Context, scope: &'static str, identity: &str, s
 }
 
 /// Значок выключенного микрофона на аватаре строки участника: диск справа снизу (5.3).
-#[allow(dead_code)] // до задачи 8
 pub fn mic_off_badge(painter: &egui::Painter, avatar: egui::Rect) {
     let center = egui::pos2(avatar.right() - 5.5, avatar.bottom() - 5.5);
     painter.circle_filled(center, 8.5, theme::SIDEBAR);
@@ -137,7 +134,6 @@ pub fn mic_off_badge(painter: &egui::Painter, avatar: egui::Rect) {
 }
 
 /// Красная точка записи на аватаре строки участника: диск слева снизу (6.3).
-#[allow(dead_code)] // до задачи 8
 pub fn record_badge(painter: &egui::Painter, avatar: egui::Rect) {
     let center = egui::pos2(avatar.left() + 5.5, avatar.bottom() - 5.5);
     painter.circle_filled(center, 8.5, theme::SIDEBAR);
@@ -174,7 +170,6 @@ pub fn check_mark(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
 }
 
 /// Таймер записи «мм:сс» от старта (6.3). Минуты не обнуляются на часе — как в прототипе.
-#[allow(dead_code)] // до задачи 8
 pub fn clock(elapsed: Duration) -> String {
     format!("{:02}:{:02}", elapsed.as_secs() / 60, elapsed.as_secs() % 60)
 }
@@ -437,7 +432,6 @@ fn outline(symbol: Icon) -> Vec<(f32, f32)> {
 }
 
 /// Рисует значок в квадрате `rect` цветом `color`.
-#[allow(dead_code)] // до задачи 8
 pub fn icon(painter: &egui::Painter, symbol: Icon, rect: egui::Rect, color: Color32) {
     if symbol == Icon::MicOff {
         mic_off_icon(painter, rect.center(), rect.width(), color);
@@ -524,7 +518,6 @@ pub const DOCK_BUTTON: f32 = 40.0;
 
 /// Кнопка панели управления со значком: цвет — состояние `tone`; `detail` — подпись после
 /// текста тем же цветом чуть прозрачнее (таймер записи).
-#[allow(dead_code)] // до задачи 8
 pub fn status_button(ui: &mut egui::Ui, symbol: Icon, text: &str, detail: Option<&str>, tone: Tone) -> egui::Response {
     let font = FontId::proportional(14.0);
     let measure = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT);
@@ -548,7 +541,6 @@ pub fn status_button(ui: &mut egui::Ui, symbol: Icon, text: &str, detail: Option
 }
 
 /// Круглая кнопка-значок 36 px (7.4): переключатель панели участников.
-#[allow(dead_code)] // до задачи 8
 pub fn icon_button(ui: &mut egui::Ui, symbol: Icon, tooltip: &str, on: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
     let lit = on || response.hovered();
@@ -561,7 +553,6 @@ pub fn icon_button(ui: &mut egui::Ui, symbol: Icon, tooltip: &str, on: bool) -> 
 }
 
 /// Кнопка «Смотреть» (6.2, 7.4): неактивная — синяя рамка, активная («Смотрю») — синяя заливка.
-#[allow(dead_code)] // до задачи 8
 pub fn watch_button(ui: &mut egui::Ui, watching: bool) -> egui::Response {
     let text = if watching { "Смотрю" } else { "Смотреть" };
     let color = if watching { theme::INK_ON_BLUE } else { theme::BLUE_TEXT };
@@ -580,7 +571,6 @@ pub fn watch_button(ui: &mut egui::Ui, watching: bool) -> egui::Response {
 
 /// Галочка поповера устройств: квадрат 18 px с рамкой, поставленная — слоновая кость с тёмной
 /// галочкой; текст 13 px. Возвращает, нажата ли строка; неактивная нажатий не даёт.
-#[allow(dead_code)] // до задачи 7
 pub fn checkbox(ui: &mut egui::Ui, checked: bool, text: &str, enabled: bool) -> bool {
     let mut clicked = false;
     ui.add_enabled_ui(enabled, |ui| {

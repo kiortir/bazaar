@@ -15,7 +15,6 @@ const SHOW: &str = "Показывать";
 const ENHANCED: &str = "Улучшенное шумоподавление";
 
 /// Данные поповера устройств (5.6); `level` — f32, поэтому без `Eq`.
-#[allow(dead_code)] // до задачи 9
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Devices<'a> {
     pub microphones: &'a [Device],
@@ -31,7 +30,6 @@ pub struct Devices<'a> {
     pub microphone_on: bool,
 }
 
-#[allow(dead_code)] // до задачи 9
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogAction {
     SelectMicrophone(String),
@@ -40,21 +38,18 @@ pub enum DialogAction {
 }
 
 /// Подпись индикатора уровня: что он показывает.
-#[allow(dead_code)] // до задачи 9
 pub fn level_caption(microphone_on: bool) -> &'static str {
     if microphone_on { "Уровень сигнала" } else { "Микрофон выключен" }
 }
 
 /// Диалог «Что показать» (6.2). Список источников и последний выбор переживают закрытие:
 /// после неудачного запуска диалог открывается снова с ними же (раздел 8).
-#[allow(dead_code)] // до задачи 9
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SourcePicker {
     pub state: Picker,
     remembered: Option<(Vec<CaptureTarget>, CaptureTarget)>,
 }
 
-#[allow(dead_code)] // до задачи 9
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum Picker {
     #[default]
@@ -71,8 +66,8 @@ pub enum Picker {
     Failed(String),
 }
 
-#[allow(dead_code)] // до задачи 9
 impl SourcePicker {
+    #[allow(dead_code)] // до задачи 9: зовёт «Что показать»
     pub fn is_closed(&self) -> bool {
         self.state == Picker::Closed
     }
@@ -98,6 +93,7 @@ impl SourcePicker {
     }
 
     /// Клик по источнику в списке.
+    #[allow(dead_code)] // до задачи 9: зовёт «Что показать»
     pub fn choose(&mut self, target: &CaptureTarget) {
         if let Picker::Listed { chosen, .. } = &mut self.state {
             *chosen = Some(target.clone());
@@ -105,6 +101,7 @@ impl SourcePicker {
     }
 
     /// «Показывать» или Enter после выбора: отдаёт источник и закрывает диалог.
+    #[allow(dead_code)] // до задачи 9: зовёт «Что показать»
     pub fn confirm(&mut self) -> Option<CaptureTarget> {
         let Picker::Listed { sources, chosen: Some(chosen), .. } = &self.state else {
             return None;
@@ -122,6 +119,7 @@ impl SourcePicker {
 
     /// Показ не начался: диалог открывается снова с причиной, прежним списком и прежним
     /// выбором — предложить выбрать другой источник (раздел 8).
+    #[allow(dead_code)] // до задачи 9: причина от `UiEvent::ShareFailed`
     pub fn failed(&mut self, reason: String) {
         let Some((sources, chosen)) = self.remembered.clone() else { return };
         self.state = Picker::Listed { sources, chosen: Some(chosen), error: Some(reason) };
@@ -187,7 +185,6 @@ fn section(ui: &mut egui::Ui, title: &str) {
 }
 
 /// Поповер устройств над «▾», пока `open`; клик мимо и Esc закрывают.
-#[allow(dead_code)] // до задачи 9
 pub fn show_devices(anchor: &egui::Response, open: &mut bool, devices: Devices<'_>) -> Vec<DialogAction> {
     let mut actions = Vec::new();
     if !*open {

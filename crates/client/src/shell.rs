@@ -21,11 +21,8 @@ pub const HEADER_HEIGHT: f32 = 48.0;
 
 /// Идентификатор и ширина панели участников (5.3) и порог ширины окна, до которого она
 /// по умолчанию скрыта (7.3).
-#[allow(dead_code)] // до задачи 8
 pub const PARTICIPANTS_ID: &str = "room-participants";
-#[allow(dead_code)] // до задачи 8
 pub const PARTICIPANTS_WIDTH: f32 = 288.0;
-#[allow(dead_code)] // до задачи 8
 pub const PEOPLE_AUTO_WIDTH: f32 = 1120.0;
 
 /// Высоты строк сайдбара: шапка сервера, строка комнаты, строка пользователя.
@@ -109,7 +106,6 @@ pub enum StatusLine {
 
 impl StatusLine {
     /// Строка пользователя в комнате по состоянию его микрофона.
-    #[allow(dead_code)] // до задачи 8
     pub fn in_room(microphone_on: bool) -> Self {
         if microphone_on { Self::InRoom } else { Self::MicrophoneOff }
     }

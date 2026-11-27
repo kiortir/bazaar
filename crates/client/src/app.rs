@@ -1,6 +1,5 @@
 use std::{
     path::PathBuf,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -16,16 +15,13 @@ use crate::connect_screen::{Connect, ConnectAction};
 use crate::devices::{DeviceChoice, LobbyAudio};
 use crate::link_check::LinkCheck;
 use crate::lobby_screen::{Lobby, LobbyAction, Poll};
-use crate::room_screen::{ExitAction, RoomAction, RoomState, ScreenTexture, SourcePicker};
-use crate::screen_cursor::{CursorState, CursorView};
-use crate::screen_view::{LatestFrame, ScreenTarget};
+use crate::room_screen::{Room, RoomAction, RoomMedia};
 use crate::servers_screen::{Servers, ServersAction, Status};
-use crate::session::{
-    self, Device, JoinError, ParticipantRow, RecordingState, SessionCommand, SessionSink, Sharing, Target, UiEvent,
-};
+use crate::session::{self, JoinError, RecordingState, SessionCommand, SessionSink, Sharing, Target, UiEvent};
 use crate::toasts::Toasts;
 
 /// Столько окно ждёт выхода из встречи после подтверждения: не отпустила — закрывается и так.
+#[allow(dead_code)] // до задачи 9: момент ставит вопрос о выходе (закрытие окна)
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 /// Ответ сервиса на проверку ссылки при запуске и «Повторить»: из фоновой задачи в окно.
@@ -61,58 +57,7 @@ struct ServerState {
 
 enum ServerView {
     Lobby(Lobby),
-    Room(RoomView),
-}
-
-/// Состояние окна встречи.
-struct RoomView {
-    room: String,
-    connection: String,
-    participants: Vec<ParticipantRow>,
-    microphones: Vec<Device>,
-    outputs: Vec<Device>,
-    /// Идентификаторы выбранных устройств; `None` — системное устройство по умолчанию.
-    microphone: Option<String>,
-    output: Option<String>,
-    /// Включено ли улучшенное шумоподавление (DeepFilterNet 3).
-    enhanced_noise_suppression: bool,
-    recording: RecordingState,
-    /// Кто из остальных участников пишет встречу.
-    recorders: Vec<String>,
-    /// Показ своего экрана.
-    sharing: Sharing,
-    /// Чей экран смотрят; `None` — «Ничего».
-    watching: Option<String>,
-    /// Выбор источника показа.
-    picker: SourcePicker,
-    /// Кадр показываемого экрана в текстуре.
-    screen: ScreenTexture,
-    /// Нарисованный курсор: сглаживание и скрытие.
-    cursor_view: CursorView,
-    notice: Option<String>,
-}
-
-impl RoomView {
-    fn new(room: String, enhanced_noise_suppression: bool) -> Self {
-        Self {
-            room,
-            connection: session::CONNECTION_CONNECTED.to_string(),
-            participants: Vec::new(),
-            microphones: Vec::new(),
-            outputs: Vec::new(),
-            microphone: None,
-            output: None,
-            enhanced_noise_suppression,
-            recording: RecordingState::Idle,
-            recorders: Vec::new(),
-            sharing: Sharing::Idle,
-            watching: None,
-            picker: SourcePicker::Closed,
-            screen: ScreenTexture::default(),
-            cursor_view: CursorView::default(),
-            notice: None,
-        }
-    }
+    Room(Room),
 }
 
 /// Желаемый вид окна по экрану (P5): заголовок, размер, минимум.
@@ -127,18 +72,8 @@ pub struct App {
     rt: tokio::runtime::Runtime,
     /// Просит окно перерисоваться, когда из сессии пришёл кадр экрана; буфер обмена.
     ctx: egui::Context,
-    /// Последний кадр показываемого экрана; им сессия текущей встречи делится с окном.
-    frames: Arc<LatestFrame>,
-    /// Цель уменьшения кадров показа; её окно пишет, задача приёма читает.
-    screen_target: Arc<ScreenTarget>,
-    /// Последний кадр своего захвата для превью; им сессия текущей встречи делится с окном.
-    #[allow(dead_code)] // до задачи 9: превью показывает экран комнаты (задача 8)
-    preview: Arc<LatestFrame>,
-    /// Цель уменьшения кадров своего превью; её окно пишет, поток захвата читает.
-    #[allow(dead_code)] // до задачи 9: цель пишет экран комнаты (задача 8)
-    preview_target: Arc<ScreenTarget>,
-    /// Последние образцы курсора показа; сессия пишет, окно читает.
-    cursor: Arc<CursorState>,
+    /// Кадры показа и курсор, общие с сессией: у каждой встречи свои.
+    media: RoomMedia,
     tx: mpsc::UnboundedSender<UiEvent>,
     rx: mpsc::UnboundedReceiver<UiEvent>,
     /// Ответы сервиса на проверку ссылки при запуске и «Повторить».
@@ -170,8 +105,6 @@ pub struct App {
     toasts: Toasts,
     /// Применённый вид окна: команды шлются только при смене экрана.
     window: Option<DesiredWindow>,
-    /// Открыт вопрос о выходе во время записи.
-    confirm_exit: bool,
     /// Выход подтверждён, но встречу ещё не отпустило: закроемся не позже этого момента.
     exit_by: Option<Instant>,
     /// Окно закрывается: записи больше нет, файлы закрыты.
@@ -199,11 +132,7 @@ impl App {
         let mut app = Self {
             rt,
             ctx,
-            frames: Arc::default(),
-            screen_target: Arc::default(),
-            preview: Arc::default(),
-            preview_target: Arc::default(),
-            cursor: Arc::default(),
+            media: RoomMedia::default(),
             tx,
             rx,
             lookup_tx,
@@ -223,7 +152,6 @@ impl App {
             choice: DeviceChoice::default(),
             toasts: Toasts::default(),
             window: None,
-            confirm_exit: false,
             exit_by: None,
             closing: false,
         };
@@ -292,7 +220,7 @@ impl App {
     }
 
     /// Комната открытой встречи, если она на экране.
-    fn room_view(&mut self) -> Option<&mut RoomView> {
+    fn room_view(&mut self) -> Option<&mut Room> {
         match &mut self.screen {
             Screen::Server(state) => match &mut state.view {
                 ServerView::Room(view) => Some(view),
@@ -374,28 +302,18 @@ impl App {
                     view.recorders = names;
                 }
             }
-            UiEvent::Notice(text) => {
-                if let Some(view) = self.room_view() {
-                    view.notice = Some(text);
-                }
-            }
             UiEvent::EnhancedNoiseSuppression(on) => {
                 // Тракт сам выключил улучшенное шумоподавление (ошибка) — окно синхронизируется.
                 self.settings.enhanced_noise_suppression_on = on;
                 self.save_settings();
                 if let Some(view) = self.room_view() {
-                    view.enhanced_noise_suppression = on;
+                    view.enhanced = on;
                 }
             }
             UiEvent::CaptureSources(sources) => {
-                // Список нужен, только пока пользователь его ждёт: после «Отмена» окно не открывается.
-                if let Some(view) = self.room_view()
-                    && view.picker == SourcePicker::Loading
-                {
-                    view.picker = match sources {
-                        Ok(sources) => SourcePicker::Listed(sources),
-                        Err(error) => SourcePicker::Failed(error),
-                    };
+                // Список нужен, только пока диалог его ждёт: после «Отмена» он окно не открывает.
+                if let Some(view) = self.room_view() {
+                    view.picker.listed(sources);
                 }
             }
             UiEvent::Sharing(sharing) => {
@@ -405,29 +323,40 @@ impl App {
             }
             UiEvent::Watching(identity) => {
                 if let Some(view) = self.room_view() {
-                    // Другой экран: кадр прежнего не должен остаться на его месте.
-                    if view.watching != identity {
-                        view.watching = identity;
-                        view.screen.clear();
-                    }
+                    // Другой экран: кадр прежнего и его отказ не должны остаться на его месте.
+                    view.watching_changed(identity);
                 }
             }
             UiEvent::JoinFailed(error) => self.join_failed(error),
             UiEvent::Left { notice } => self.meeting_left(notice),
-            // События уровня, отказов показа и тоста с папкой показывает экран комнаты
-            // (задача 8) вместе с новой логикой приложения (задача 9).
-            UiEvent::MicLevel(_) | UiEvent::ShareFailed { .. } | UiEvent::ScreenFailed { .. } | UiEvent::NoticeFolder { .. } => {}
+            // Сообщения сессии, уровень микрофона, отказы показа и тост с папкой становятся
+            // тостами и полями комнаты в задаче 9.
+            UiEvent::Notice(_)
+            | UiEvent::MicLevel(_)
+            | UiEvent::ShareFailed { .. }
+            | UiEvent::ScreenFailed { .. }
+            | UiEvent::NoticeFolder { .. } => {}
         }
     }
 
     /// Сессия подключилась: комната сменяет лобби; выбранные в приложении устройства
     /// применяются сразу, не дожидаясь списков (решение 10).
-    fn room_connected(&mut self, room: String) {
+    fn room_connected(&mut self, _room: String) {
         let joining = matches!(&self.screen, Screen::Server(state) if matches!(state.view, ServerView::Lobby(_)));
         if !joining {
             return;
         }
-        let view = RoomView::new(room, self.settings.enhanced_noise_suppression_on);
+        // Имя комнаты сессия берёт из цели входа, а цель — из лобби; комнате нужен `RoomInfo`
+        // лобби — с идентификатором.
+        let (server_name, info, user_name) = match &self.screen {
+            Screen::Server(state) => match &state.view {
+                ServerView::Lobby(lobby) => (state.info.server.name.clone(), lobby.room.clone(), lobby.user_name.clone()),
+                ServerView::Room(_) => return,
+            },
+            _ => return,
+        };
+        // Медиа остаются и у приложения: через них окно и сессия делят кадры показа.
+        let view = Room::new(self.media.clone(), info, server_name, user_name, self.settings.enhanced_noise_suppression_on);
         if let Screen::Server(state) = &mut self.screen {
             state.view = ServerView::Room(view);
         }
@@ -476,7 +405,6 @@ impl App {
     /// вход заново придёт с шагом 5), причина — тостом. «Left» в лобби — поздний конец
     /// встречи после «Покинуть встречу»: там уже всё сказано.
     fn meeting_left(&mut self, notice: String) {
-        self.confirm_exit = false;
         let exit_confirmed = self.exit_by.take().is_some();
         self.commands = None;
         if exit_confirmed {
@@ -532,7 +460,6 @@ impl App {
     /// состояния. Сервер в списке остаётся: помнить его или забыть — за пользователем.
     fn fail_server(&mut self, link: Link, error: ApiError) {
         self.commands = None;
-        self.confirm_exit = false;
         self.pending_link = None;
         self.screen = Screen::Servers(Servers { status: Status::Failed { link, error }, forget: None });
     }
@@ -687,25 +614,17 @@ impl App {
         };
         let (commands, receiver) = mpsc::unbounded_channel();
         self.commands = Some(commands);
-        // Своя очередь кадров на каждую встречу: кадры прежней не попадают в новую.
-        let frames = Arc::new(LatestFrame::default());
-        self.frames = frames.clone();
-        let screen_target = Arc::new(ScreenTarget::default());
-        self.screen_target = screen_target.clone();
-        let preview = Arc::new(LatestFrame::default());
-        self.preview = preview.clone();
-        let preview_target = Arc::new(ScreenTarget::default());
-        self.preview_target = preview_target.clone();
-        let cursor = Arc::new(CursorState::default());
-        self.cursor = cursor.clone();
+        // Медиа остаются и у приложения: через них окно и сессия делят кадры показа.
+        let media = RoomMedia::default();
+        self.media = media.clone();
         let sink = SessionSink {
             events: self.tx.clone(),
             repaint: self.ctx.clone(),
-            frame: frames,
-            screen: screen_target,
-            cursor,
-            preview: preview.clone(),
-            preview_target: preview_target.clone(),
+            frame: media.frames.clone(),
+            screen: media.screen.clone(),
+            cursor: media.cursor.clone(),
+            preview: media.preview.clone(),
+            preview_target: media.preview_target.clone(),
         };
         // Микрофон входит в сохранённом состоянии: выключенный не публикуется вовсе,
         // вместо публикации с немедленным снятием.
@@ -905,23 +824,54 @@ impl App {
     fn handle_room_action(&mut self, action: RoomAction) {
         let command = match action {
             RoomAction::CopyLink => {
+                // Пункт меню закрывает его: иначе меню остаётся раскрытым поверх комнаты.
+                if let Some(view) = self.room_view() {
+                    view.chrome.menu_open = false;
+                }
                 let Screen::Server(state) = &self.screen else { return };
                 let url = state.link.url();
                 self.ctx.copy_text(url);
                 self.toasts.push("Ссылка скопирована".to_string());
                 return;
             }
+            RoomAction::ExitServer => {
+                self.exit_server();
+                return;
+            }
+            RoomAction::SaveName(name) => {
+                let name = name.trim().to_string();
+                // Пустое имя экран не пропускает (решение 19): до сюда не доходит.
+                if name.is_empty() {
+                    return;
+                }
+                self.settings.name = name.clone();
+                self.save_settings();
+                if let Some(view) = self.room_view() {
+                    view.chrome.name_draft = None;
+                    // Строка пользователя показывает сохранённое имя; комната увидит его
+                    // при следующем входе — об этом и тост.
+                    view.user_name = name;
+                }
+                self.toasts.push("Имя изменено. Новое имя появится при следующем входе в комнату".to_string());
+                return;
+            }
+            RoomAction::CancelName => {
+                if let Some(view) = self.room_view() {
+                    view.chrome.name_draft = None;
+                }
+                return;
+            }
             RoomAction::StopRecording => SessionCommand::StopRecording,
             RoomAction::PickScreenSource => {
                 if let Some(view) = self.room_view() {
-                    view.picker = SourcePicker::Loading;
+                    view.picker.open();
                 }
                 self.send_command(SessionCommand::ListCaptureSources);
                 return;
             }
             RoomAction::StartScreenShare(target) => {
                 if let Some(view) = self.room_view() {
-                    view.picker = SourcePicker::Closed;
+                    view.picker.close();
                     view.sharing = Sharing::Starting;
                 }
                 self.send_command(SessionCommand::StartScreenShare { target });
@@ -939,13 +889,13 @@ impl App {
                 self.save_settings();
                 SessionCommand::SetMicrophone(on)
             }
-            RoomAction::ToggleEnhancedNoiseSuppression => {
+            RoomAction::ToggleEnhanced => {
                 // Состояние запоминается: следующий вход стартует тракт с тем же тумблером.
                 let on = !self.settings.enhanced_noise_suppression_on;
                 self.settings.enhanced_noise_suppression_on = on;
                 self.save_settings();
                 if let Some(view) = self.room_view() {
-                    view.enhanced_noise_suppression = on;
+                    view.enhanced = on;
                 }
                 SessionCommand::SetEnhancedNoiseSuppression(on)
             }
@@ -963,12 +913,6 @@ impl App {
                 self.leave_room();
                 return;
             }
-            RoomAction::HideNotice => {
-                if let Some(view) = self.room_view() {
-                    view.notice = None;
-                }
-                return;
-            }
             // Диалог системный и модальный: окно ждёт выбора, встреча в это время идёт,
             // поэтому действие обрабатывает `ui`, где есть кадр окна.
             RoomAction::StartRecording => return,
@@ -982,21 +926,10 @@ impl App {
         }
     }
 
-    /// Реакция на ответ в вопросе о выходе во время записи.
-    fn apply_exit(&mut self, action: ExitAction) {
-        self.confirm_exit = false;
-        if action == ExitAction::Leave {
-            self.exit_by = Some(Instant::now() + EXIT_GRACE);
-            // Сессия закроет запись до выхода из комнаты; окно дождётся события `Left`.
-            self.send_command(SessionCommand::Leave);
-        }
-    }
-
-    /// Загружает в текстуру новейший кадр показываемого экрана, если он пришёл.
+    /// Загружает в текстуры комнаты новейшие кадры — чужого экрана и своего превью.
     fn refresh_screen(&mut self, ctx: &egui::Context) {
-        if let Screen::Server(state) = &mut self.screen {
-            let ServerView::Room(view) = &mut state.view else { return };
-            view.screen.refresh(ctx, &self.frames, &self.screen_target);
+        if let Some(view) = self.room_view() {
+            view.refresh_textures(ctx);
         }
     }
 
@@ -1071,9 +1004,8 @@ impl eframe::App for App {
         if self.closing {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if ctx.input(|i| i.viewport().close_requested()) && self.recording_active() {
-            // Идёт запись: закрытие отменяется, и окно спрашивает пользователя.
+            // Идёт запись: закрытие отменяется; вопрос о выходе задаст задача 9.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_exit = true;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }
@@ -1091,29 +1023,7 @@ impl eframe::App for App {
             Screen::Server(state) => match &mut state.view {
                 ServerView::Lobby(lobby) => lobby_actions = crate::lobby_screen::show(ui, &ctx, lobby),
                 ServerView::Room(view) => {
-                    room_actions = crate::room_screen::show(
-                        ui,
-                        RoomState {
-                            room: &view.room,
-                            connection: &view.connection,
-                            participants: &view.participants,
-                            microphones: &view.microphones,
-                            outputs: &view.outputs,
-                            microphone: view.microphone.as_deref(),
-                            output: view.output.as_deref(),
-                            enhanced_noise_suppression: view.enhanced_noise_suppression,
-                            recording: &view.recording,
-                            recorders: &view.recorders,
-                            sharing: &view.sharing,
-                            watching: view.watching.as_deref(),
-                            notice: view.notice.as_deref(),
-                        },
-                        &mut view.picker,
-                        &view.screen,
-                        &self.screen_target,
-                        &self.cursor,
-                        &mut view.cursor_view,
-                    );
+                    room_actions = crate::room_screen::show(ui, &ctx, view);
                 }
             },
         }
@@ -1135,12 +1045,6 @@ impl eframe::App for App {
                 self.handle_room_action(action);
             }
         }
-        // Вопрос о выходе во время записи — поверх экрана.
-        if self.confirm_exit {
-            for action in crate::room_screen::show_exit_confirmation(&ctx) {
-                self.apply_exit(action);
-            }
-        }
         // Тосты — последними: поверх всего нарисованного.
         self.toasts.show(ui, &ctx);
     }
@@ -1155,9 +1059,11 @@ mod tests {
     };
 
     use super::*;
+    use std::sync::Arc;
     use crate::api::{ApiParticipant, RoomInfo, ServerBrief};
     use crate::connect_screen::{Connect, CreateServer};
     use crate::devices::DeviceChoice;
+    use crate::dialogs::Picker;
     use crate::link_check::LinkCheck;
     use crate::lobby_screen::{Lobby, LobbyAction};
     use crate::room_screen::RoomAction;
@@ -1202,11 +1108,7 @@ mod tests {
         App {
             rt: tokio::runtime::Builder::new_current_thread().build().unwrap(),
             ctx: egui::Context::default(),
-            frames: Arc::default(),
-            screen_target: Arc::default(),
-            preview: Arc::default(),
-            preview_target: Arc::default(),
-            cursor: Arc::default(),
+            media: RoomMedia::default(),
             tx,
             rx,
             lookup_tx,
@@ -1226,7 +1128,6 @@ mod tests {
             choice: DeviceChoice::default(),
             toasts: Toasts::default(),
             window: None,
-            confirm_exit: false,
             exit_by: None,
             closing: false,
         }
@@ -1470,11 +1371,11 @@ mod tests {
     fn second_join_does_not_start_a_second_session() {
         let mut app = app_in_lobby();
         app.join_room();
-        let frames = Arc::clone(&app.frames);
+        let frames = Arc::clone(&app.media.frames);
         // Вход уже идёт: клик по строке комнаты и второй «Присоединиться» сессию не
         // перезапускают — очередь кадров осталась та же.
         app.join_room();
-        assert!(Arc::ptr_eq(&frames, &app.frames), "вторая сессия не спавнилась");
+        assert!(Arc::ptr_eq(&frames, &app.media.frames), "вторая сессия не спавнилась");
         let Screen::Server(state) = &app.screen else { panic!("ожидается сервер") };
         let ServerView::Lobby(lobby) = &state.view else { panic!("ожидается лобби") };
         assert!(lobby.joining, "вход по-прежнему идёт");
@@ -1628,23 +1529,12 @@ mod tests {
     }
 
     #[test]
-    fn exit_question_does_not_outlive_the_meeting() {
-        let mut app = app_in_room();
-        app.confirm_exit = true;
-        let _ = app.tx.send(UiEvent::Left { notice: String::new() });
-        app.pump_events();
-        assert!(!app.confirm_exit, "вопрос о выходе остался после конца встречи");
-        assert!(matches!(app.screen, Screen::Server(ServerState { view: ServerView::Lobby(_), .. })));
-        assert!(app.commands.is_none(), "сессии больше нет");
-    }
-
-    #[test]
     fn screen_events_update_the_room_view() {
         let mut app = app_in_room();
         let target = CaptureTarget { kind: CaptureKind::Screen, id: 1, label: "Монитор 1".to_string() };
         {
             let view = app.room_view().expect("встреча открыта");
-            view.picker = SourcePicker::Loading;
+            view.picker.open();
         }
         let _ = app.tx.send(UiEvent::Sharing(Sharing::Active("Монитор 1".to_string())));
         let _ = app.tx.send(UiEvent::Watching(Some("a".to_string())));
@@ -1653,7 +1543,7 @@ mod tests {
         let view = app.room_view().expect("встреча открыта");
         assert_eq!(view.sharing, Sharing::Active("Монитор 1".to_string()));
         assert_eq!(view.watching.as_deref(), Some("a"));
-        assert_eq!(view.picker, SourcePicker::Listed(vec![target]));
+        assert_eq!(view.picker.state, Picker::Listed { sources: vec![target], chosen: None, error: None });
     }
 
     #[test]
@@ -1666,7 +1556,7 @@ mod tests {
         let _ = app.tx.send(UiEvent::Sharing(Sharing::Idle));
         app.pump_events();
         let view = app.room_view().expect("встреча открыта");
-        assert_eq!(view.picker, SourcePicker::Closed);
+        assert!(view.picker.is_closed(), "поздний список после закрытого диалога диалог не открывает");
         assert_eq!(view.sharing, Sharing::Idle);
     }
 
@@ -1677,7 +1567,7 @@ mod tests {
             let view = app.room_view().expect("встреча открыта");
             view.watching = Some("a".to_string());
         }
-        app.frames.replace(app.frames.generation(), (8, 8), egui::ColorImage::filled([8, 8], egui::Color32::WHITE));
+        app.media.frames.replace(app.media.frames.generation(), (8, 8), egui::ColorImage::filled([8, 8], egui::Color32::WHITE));
         let ctx = app.ctx.clone();
         app.refresh_screen(&ctx);
         let view = app.room_view().expect("встреча открыта");
