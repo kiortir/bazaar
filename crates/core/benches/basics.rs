@@ -3,7 +3,7 @@
 //! миграции (см. OPEN_WORK.md).
 use criterion::{criterion_group, criterion_main, Criterion};
 
-use kiotalk_core::recording::safe_file_name;
+use kiotalk_core::recording::folder::safe_file_name;
 use kiotalk_core::screen::{fitted, frame_size};
 
 fn bench_screen_math(c: &mut Criterion) {

@@ -12,7 +12,7 @@
     use super::screens::{frames_stalled, subscription_signal_allowed};
     use crate::api::ApiError;
     use crate::audio::devices::LevelMeter;
-    use kiotalk_core::recording::InterruptReason;
+    use kiotalk_core::recording::manifest::InterruptReason;
 
     fn row(identity: &str, name: &str) -> ParticipantRow {
         ParticipantRow {

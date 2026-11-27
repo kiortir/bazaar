@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::Context;
-use kiotalk_core::recording::InterruptReason;
+use kiotalk_core::recording::manifest::InterruptReason;
 use livekit::e2ee::{
     E2eeOptions, EncryptionType,
     key_provider::{KeyProvider, KeyProviderOptions},

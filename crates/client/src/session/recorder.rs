@@ -10,7 +10,8 @@ use std::{
 };
 
 use futures_util::StreamExt;
-use kiotalk_core::recording::{InterruptReason, Recording, RecordingError, SAMPLE_RATE, Status};
+use kiotalk_core::recording::manifest::{InterruptReason, Status};
+use kiotalk_core::recording::{Recording, RecordingError, SAMPLE_RATE};
 use livekit::prelude::*;
 use livekit::webrtc::{
     audio_frame::AudioFrame,

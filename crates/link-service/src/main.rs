@@ -2,7 +2,8 @@ use std::{path::Path, sync::Arc};
 
 use kiotalk_link_service::{
     config::Config,
-    http::{AppState, LiveKitGate, RoomGate, router},
+    http::{AppState, router},
+    http::gate::{LiveKitGate, RoomGate},
     sqlite::SqliteStore,
     store::Store,
 };

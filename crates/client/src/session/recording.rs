@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use kiotalk_core::recording::InterruptReason;
+use kiotalk_core::recording::manifest::InterruptReason;
 use livekit::prelude::*;
 use tokio::sync::mpsc;
 
