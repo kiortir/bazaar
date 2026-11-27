@@ -92,6 +92,7 @@ pub enum ApiError {
 }
 
 impl ApiError {
+    #[must_use]
     pub fn text(self) -> String {
         match self {
             Self::ServerUnavailable => "Сервер недоступен".to_string(),
@@ -103,6 +104,7 @@ impl ApiError {
     }
 
     /// «Повторить» показывается, только когда сервер не ответил.
+    #[must_use]
     pub fn retryable(self) -> bool {
         matches!(self, Self::ServerUnavailable)
     }
@@ -160,6 +162,11 @@ fn read_json<T: serde::de::DeserializeOwned>(response: ureq::Response) -> Result
 
 /// Спрашивает сервис, куда ведёт ссылка: имя сервера и его комнаты. Секрет ссылки уходит
 /// в заголовке; сервис читает только свою базу и ничего не создаёт.
+///
+/// # Errors
+///
+/// Возвращает `ApiError`: сеть или 5xx — `ServerUnavailable`, неизвестный ссылке секрет
+/// (403) — `InvalidLink`, нечитаемый ответ — `BadResponse`.
 pub fn fetch_server(link: &Link) -> Result<ServerInfo, ApiError> {
     let response = authorized(ureq::get(&format!("{}/api/server", link.base)), &link.secret).call();
     read_json(send(response, 403, ApiError::InvalidLink)?)
@@ -167,6 +174,11 @@ pub fn fetch_server(link: &Link) -> Result<ServerInfo, ApiError> {
 
 /// Меняет секрет ссылки на токен `LiveKit` и ключ шифрования. Ключ только приходит:
 /// в запросах клиента его нет никогда.
+///
+/// # Errors
+///
+/// Возвращает `ApiError`: сеть или 5xx — `ServerUnavailable`, неизвестная ссылка или
+/// комната (403) — `InvalidLink`, нечитаемый ответ или ключ не 32 байта — `BadResponse`.
 pub fn fetch_token(link: &Link, room: &str, name: &str) -> Result<Fetched, ApiError> {
     let response = authorized(
         ureq::post(&format!("{}/api/rooms/{room}/token", link.base)),
@@ -200,6 +212,11 @@ fn unreadable_key(cause: impl std::fmt::Display) -> ApiError {
 /// Создаёт сервер от имени организатора. В заголовке уходит секрет организатора, а не секрет
 /// ссылки: по нему сервис создаёт новую запись и один раз отдаёт ссылку-приглашение. Неверный
 /// секрет (401) — отдельная ошибка: организатору надо поправить поле, а не звать участников.
+///
+/// # Errors
+///
+/// Возвращает `ApiError`: сеть или 5xx — `ServerUnavailable`, неверный секрет организатора
+/// (401) — `BadOrganizerSecret`, нечитаемый ответ — `BadResponse`.
 pub fn create_server(base: &str, organizer_secret: &str, name: &str) -> Result<Created, ApiError> {
     let response = authorized(ureq::post(&format!("{base}/api/servers")), organizer_secret)
         .send_json(serde_json::json!({ "name": name }));
@@ -216,6 +233,11 @@ pub fn create_server(base: &str, organizer_secret: &str, name: &str) -> Result<C
 
 /// Перечисляет участников комнаты. Сервис отдаёт их в произвольном порядке (спека сервера 7),
 /// поэтому сортирует клиент: список в интерфейсе не должен прыгать от опроса к опросу.
+///
+/// # Errors
+///
+/// Возвращает `ApiError`: сеть или 5xx — `ServerUnavailable`, неизвестная ссылка или
+/// комната (403) — `InvalidLink`, нечитаемый ответ — `BadResponse`.
 pub fn fetch_participants(link: &Link, room: &str) -> Result<Vec<ApiParticipant>, ApiError> {
     let response = authorized(
         ureq::get(&format!("{}/api/rooms/{room}/participants", link.base)),
