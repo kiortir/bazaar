@@ -609,18 +609,22 @@ fn person_row(
     actions: &mut Vec<RoomAction>,
 ) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
-    // Подсветка наведения с прошлого кадра: рисуется до содержимого, чтобы не закрыть его.
-    if ui
-        .ctx()
-        .read_response(egui::Id::unique(("person-hover", &row.identity)))
-        .is_some_and(|previous| previous.hovered())
-    {
+    let hovered = ui
+        .interact(
+            rect,
+            egui::Id::unique(("person-hover", &row.identity)),
+            egui::Sense::hover(),
+        )
+        .hovered();
+    // Подсветка наведения текущего кадра: rect прошлого кадра отставал при смене
+    // расклада над строкой и рисовался не на месте строки.
+    if hovered {
         ui.painter()
             .rect_filled(rect, 8.0, egui::Color32::from_white_alpha(0x0D));
     }
     let mut line = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(8.0, 0.0)))
+            .max_rect(rect.shrink2(egui::vec2(widgets::ROW_INSET, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     // У выключенного микрофона кольца не бывает (6.1).

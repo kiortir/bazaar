@@ -84,6 +84,11 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.visuals.window_corner_radius = (14.0).into();
         style.visuals.menu_corner_radius = (14.0).into();
+        // Метки без выделения текста: с egui-дефолтом `selectable_labels = true` каждая
+        // метка чувствует клики и, будучи нарисованной поверх строки-кнопки после неё,
+        // перехватывает клик по своему тексту — «клик по имени строки не работает».
+        // Выделение текста из меток в интерфейсе не предусмотрено.
+        style.interaction.selectable_labels = false;
     });
 }
 

@@ -161,9 +161,6 @@ fn server_list(ui: &mut egui::Ui, settings: &Settings, state: &mut Servers, acti
         });
 }
 
-/// Отступ содержимого строки от краёв строки: знак и «Забыть» не прилипают к краям.
-const ROW_INSET: f32 = 12.0;
-
 /// Строка сервера: знак, имя и «Забыть» (5.1). Клик по строке мимо кнопки — войти.
 fn server_row(ui: &mut egui::Ui, server: &RememberedServer) -> (egui::Response, bool) {
     // Строка регистрируется до содержимого: хит-тест egui отдаёт клик нарисованному позже,
@@ -178,7 +175,7 @@ fn server_row(ui: &mut egui::Ui, server: &RememberedServer) -> (egui::Response, 
     let mut forget_clicked = false;
     let mut row_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(ROW_INSET, 0.0)))
+            .max_rect(rect.shrink2(egui::vec2(crate::ui::widgets::ROW_INSET, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     server_badge(&mut row_ui, &server.name, 26.0);
@@ -305,6 +302,27 @@ mod tests {
         ));
     }
 
+    /// Клик по точке над последним кадром: кадр нажатия и кадр отпускания.
+    fn click_at(ctx: &egui::Context, state: &mut Servers, settings: &Settings, pos: egui::Pos2) -> Vec<ServersAction> {
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let mut actions = Vec::new();
+        for event in [press(pos, true), press(pos, false)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))),
+                events: vec![event],
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| actions = show(ui, state, settings));
+            output.drop_without_applying_deltas();
+        }
+        actions
+    }
+
     #[test]
     fn rows_offer_to_enter_and_to_forget() {
         let ctx = egui::Context::default();
@@ -318,6 +336,27 @@ mod tests {
         assert!(
             !actions.iter().any(|a| matches!(a, ServersAction::Enter(_))),
             "кликов в пустом кадре нет"
+        );
+    }
+
+    #[test]
+    fn clicking_on_the_row_text_enters_the_server() {
+        // Клик ровно по имени строки — не по пустому месту рядом. С egui-дефолтом
+        // `selectable_labels` метки чувствуют клики и, стоя поверх строки, съедают клик
+        // по своему тексту; тема приложения выключает выделение — клик доходит до строки.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let settings = settings_with(&[("id-штаб", "Штаб")]);
+        let mut state = Servers::default();
+        let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
+        let target = texts.iter().find(|(t, _)| t == "Штаб").map_or_else(
+            || panic!("«Штаб» не нарисован"),
+            |(_, pos)| *pos + egui::vec2(12.0, 8.0),
+        );
+        let actions = click_at(&ctx, &mut state, &settings, target);
+        assert!(
+            actions.iter().any(|a| matches!(a, ServersAction::Enter(_))),
+            "клик по тексту строки входит на сервер"
         );
     }
 

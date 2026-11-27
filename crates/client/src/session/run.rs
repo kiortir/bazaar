@@ -112,6 +112,13 @@ pub(crate) async fn run(
     let (tract_failed_tx, mut tract_failed_rx) = mpsc::unbounded_channel::<String>();
     // Ошибки улучшенного шумоподавления: тракт продолжает работать на RNNoise.
     let (enhanced_failed_tx, mut enhanced_failed_rx) = mpsc::unbounded_channel::<String>();
+    // Комната открывается сразу, не дожидаясь микрофона: старт тракта и переговорки
+    // публикации занимают доли секунды, и окно, ждущее `Connected`, воспринимало бы
+    // их как «вход с задержкой». Состояние микрофона доедет с `send_participants!`
+    // после публикации.
+    let _ = tx.send(UiEvent::Connected {
+        room: target.room_name.clone(),
+    });
     if microphone_on {
         let switch = MicSwitch {
             device: microphone.clone(),
@@ -127,9 +134,6 @@ pub(crate) async fn run(
     }
     sync_level_tap(tract.as_ref(), false, &mut level_tap, &mut level_meter);
 
-    let _ = tx.send(UiEvent::Connected {
-        room: target.room_name.clone(),
-    });
     for notice in notices {
         let _ = tx.send(UiEvent::Notice(notice));
     }

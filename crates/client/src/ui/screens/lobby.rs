@@ -382,11 +382,14 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
             &mut |id| LobbyAction::SelectOutput(Some(id.to_owned())),
             actions,
         );
-        // Ширина шкалы по прототипу: узкая полоска рядом с селектами.
-        ui.scope(|ui| {
-            ui.set_max_width(140.0);
-            crate::ui::widgets::level_bar(ui, level, microphone_on);
-        });
+        // Ширина шкалы по прототипу: узкая полоска рядом с селектами. Без живого микрофона
+        // шкалы нет: пустая полоска читается как элемент вёрстки, а не индикатор.
+        if microphone_on {
+            ui.scope(|ui| {
+                ui.set_max_width(140.0);
+                crate::ui::widgets::level_bar(ui, level, microphone_on);
+            });
+        }
     });
     // Не переключившееся устройство вывода — строкой под селектами, пока не сменилось.
     if let Some(error) = output_error {

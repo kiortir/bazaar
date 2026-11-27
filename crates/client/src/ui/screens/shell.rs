@@ -29,8 +29,6 @@ pub const PEOPLE_AUTO_WIDTH: f32 = 1120.0;
 const HEADER_ROW: f32 = 40.0;
 const ROOM_ROW: f32 = 32.0;
 const USER_ROW: f32 = 44.0;
-/// Отступ содержимого строки пользователя от краёв карточки: аватар не прилипает к краю.
-const USER_ROW_INSET: f32 = 10.0;
 
 /// Тексты сайдбара (спека интерфейса 5.3, P2).
 const ROOMS: &str = "Комнаты";
@@ -200,15 +198,13 @@ fn server_header(ui: &mut egui::Ui, server_name: &str) -> egui::Response {
     let id = egui::Id::unique("lobby-server-header");
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_ROW), egui::Sense::hover());
     let response = ui.interact(rect, id, egui::Sense::click());
-    // Подсветка наведения с прошлого кадра: рисуется до содержимого, чтобы не закрыть текст.
-    if let Some(previous) = ui.ctx().read_response(id)
-        && previous.hovered()
-    {
-        ui.painter().rect_filled(previous.rect, 8.0, theme::SURFACE);
+    // Подсветка наведения текущего кадра: рисуется до содержимого, чтобы не закрыть текст.
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 8.0, theme::SURFACE);
     }
     let mut row = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect)
+            .max_rect(rect.shrink2(egui::vec2(widgets::ROW_INSET, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     server_badge(&mut row, server_name, 28.0);
@@ -243,6 +239,9 @@ fn rooms_heading(ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(ROOMS).small().color(theme::TEXT_TERTIARY));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // «+» на одной линии содержимого строк: тот же отступ от края сайдбара,
+            // иначе кнопка висит в отрыве от всего списка.
+            ui.add_space(widgets::ROW_INSET);
             // Круглая малая кнопка-значок: в первой версии комната одна.
             let plus = egui::Button::new(egui::WidgetText::from("+").small().color(theme::TEXT_TERTIARY))
                 .fill(theme::SURFACE)
@@ -258,20 +257,15 @@ fn room_row(ui: &mut egui::Ui, room: &RoomInfo, flags: RoomFlags) -> bool {
     let id = egui::Id::unique("lobby-room-row");
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROOM_ROW), egui::Sense::hover());
     let response = ui.interact(rect, id, egui::Sense::click());
-    // Активная строка — всегда с подложкой; прочая — при наведении.
-    if flags.active {
+    // Активная строка — всегда с подложкой (на всю строку); прочая — при наведении текущим кадром.
+    if flags.active || response.hovered() {
         ui.painter().rect_filled(rect, 8.0, theme::SURFACE);
-    } else if let Some(previous) = ui.ctx().read_response(id)
-        && previous.hovered()
-    {
-        ui.painter().rect_filled(previous.rect, 8.0, theme::SURFACE);
     }
     let mut row = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect)
+            .max_rect(rect.shrink2(egui::vec2(widgets::ROW_INSET, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    row.add_space(8.0);
     let (speaker, _) = row.allocate_exact_size(egui::vec2(17.0, 17.0), egui::Sense::hover());
     widgets::icon(row.painter(), widgets::Icon::Volume, speaker, theme::TEXT_SECONDARY);
     row.add_space(8.0);
@@ -310,7 +304,8 @@ fn room_flags(ui: &mut egui::Ui, flags: RoomFlags) {
 fn occupant_rows(ui: &mut egui::Ui, occupants: &[Occupant<'_>]) {
     for occupant in occupants {
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
+            // Аватары на одной линии содержимого строк сайдбара.
+            ui.add_space(widgets::ROW_INSET);
             // У выключенного микрофона кольца не бывает (6.1).
             let ring = speaking_ring(
                 ui.ctx(),
@@ -349,7 +344,7 @@ fn user_row(
     }
     let mut row = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(USER_ROW_INSET, 0.0)))
+            .max_rect(rect.shrink2(egui::vec2(widgets::ROW_INSET, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     widgets::avatar(&mut row, user_name, user_name, 32.0);
@@ -468,6 +463,44 @@ mod tests {
     /// Нарисованные тексты кадра с их положением.
     type Texts = Vec<(String, egui::Pos2)>;
 
+    /// Клик по точке над последним кадром сайдбара: кадры нажатия и отпускания.
+    fn click_at(
+        ctx: &egui::Context,
+        occupants: &[Occupant<'_>],
+        flags: RoomFlags,
+        status: StatusLine,
+        pos: egui::Pos2,
+    ) -> Vec<ShellAction> {
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let room = room();
+        let server = Server {
+            name: "Штаб",
+            room: &room,
+        };
+        let mut actions = Vec::new();
+        for event in [press(pos, true), press(pos, false)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(SIDEBAR_WIDTH, 800.0),
+                )),
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut chrome = Chrome::default();
+            let output = ctx.run_ui(input, |ui| {
+                actions = show_sidebar(ui, server, occupants, flags, status, "Дима", &mut chrome);
+            });
+            output.drop_without_applying_deltas();
+        }
+        actions
+    }
+
     /// Рисует сайдбар 232×800 и возвращает действия и тексты второго кадра.
     fn show_offscreen(
         ctx: &egui::Context,
@@ -506,6 +539,28 @@ mod tests {
             })
             .collect();
         (actions, texts)
+    }
+
+    #[test]
+    fn clicking_on_the_room_row_text_opens_the_room() {
+        // Клик ровно по имени комнаты в строке сайдбара: метки без выделения текста
+        // (тема) не перехватывают клик, и строка комнаты получает его целиком.
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let flags = RoomFlags {
+            active: true,
+            ..RoomFlags::default()
+        };
+        let (_, texts) = show_offscreen(&ctx, &[], flags, StatusLine::NotInRoom);
+        let target = texts.iter().find(|(t, _)| t == "Default").map_or_else(
+            || panic!("имя комнаты не нарисовано"),
+            |(_, pos)| *pos + egui::vec2(14.0, 8.0),
+        );
+        let actions = click_at(&ctx, &[], flags, StatusLine::NotInRoom, target);
+        assert!(
+            actions.iter().any(|a| matches!(a, ShellAction::RoomRow)),
+            "клик по тексту строки комнаты входит в комнату"
+        );
     }
 
     #[test]
