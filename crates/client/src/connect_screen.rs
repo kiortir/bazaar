@@ -128,6 +128,11 @@ impl CreateServer {
             && self.errors.url.is_none()
             && !self.busy
     }
+
+    /// Адрес сервиса из поля: без пробелов по краям и без завершающих слэшей.
+    pub fn base(&self) -> String {
+        self.url.trim().trim_end_matches('/').to_string()
+    }
 }
 
 /// Тексты экрана и диалога (таблица «Тексты» зонтика, 5.1, 5.6, 8, решения 8, 13, P6).
@@ -230,7 +235,7 @@ pub fn show(
                 let enter = (link_response.has_focus() || name_response.has_focus())
                     && ctx.input(|i| i.key_pressed(egui::Key::Enter));
                 // Кнопка доступна, когда ссылка признана и имя проходит проверку.
-                if primary_button_on(ui, ENTER, join_available(state)).clicked() || enter {
+                if crate::widgets::primary_button_on(ui, ENTER, join_available(state)).clicked() || enter {
                     try_join(state, &mut actions);
                 }
                 if button(ui, CREATE_SERVER).clicked() {
@@ -360,7 +365,7 @@ fn show_create(ui: &mut egui::Ui, state: &mut Connect, actions: &mut Vec<Connect
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // «Создать» недоступна, пока запрос идёт.
-                if primary_button_on(ui, CREATE, !create.busy).clicked() {
+                if crate::widgets::primary_button_on(ui, CREATE, !create.busy).clicked() {
                     submit_pressed = true;
                 }
                 if button(ui, CANCEL).clicked() {
@@ -374,10 +379,10 @@ fn show_create(ui: &mut egui::Ui, state: &mut Connect, actions: &mut Vec<Connect
     if submit {
         create.validate();
         if create.ready() {
-            // Имя — как у «Войти» (решение 12); base — без хвостового «/».
+            // Имя — как у «Войти» (решение 12); base — адрес без пробелов и слэшей.
             actions.push(ConnectAction::Create {
                 name: create.name.trim().to_string(),
-                base: create.url.trim_end_matches('/').to_string(),
+                base: create.base(),
                 secret: create.secret.clone(),
             });
         }
@@ -386,16 +391,6 @@ fn show_create(ui: &mut egui::Ui, state: &mut Connect, actions: &mut Vec<Connect
         state.create = None;
         actions.push(ConnectAction::CancelCreate);
     }
-}
-
-/// Главная кнопка с доступностью: вид `primary_button`, недоступная — приглушена egui.
-fn primary_button_on(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(egui::WidgetText::from(text).color(theme::IVORY_TEXT))
-            .fill(theme::IVORY)
-            .corner_radius(10.0),
-    )
 }
 
 #[cfg(test)]
@@ -630,5 +625,15 @@ mod tests {
         let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
         assert!(texts.iter().any(|(t, _)| t == "Сервер недоступен"), "недоступен — над кнопками");
         assert!(texts.iter().any(|(t, _)| t == "Повторить"));
+    }
+
+    #[test]
+    fn base_drops_edge_spaces_and_trailing_slashes() {
+        let create = CreateServer { name: "Штаб".into(), secret: "s".into(), url: "  https://x.example/  ".into(), ..Default::default() };
+        assert_eq!(create.base(), "https://x.example", "пробелы по краям и завершающий слэш не уходят в запрос");
+        let bare = CreateServer { url: "https://x.example".into(), ..create.clone() };
+        assert_eq!(bare.base(), "https://x.example");
+        let path = CreateServer { url: "https://x.example/sub/".into(), ..create.clone() };
+        assert_eq!(path.base(), "https://x.example/sub", "путь адреса сохраняется");
     }
 }

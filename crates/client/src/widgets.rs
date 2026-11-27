@@ -18,7 +18,6 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// Главная кнопка с доступностью («Присоединиться», «Создать», «Показывать»).
-#[allow(dead_code)] // до задачи 4
 pub fn primary_button_on(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     ui.add_enabled(
         enabled,

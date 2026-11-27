@@ -194,12 +194,7 @@ fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyA
 
     // «Присоединиться»: во время входа недоступна, рядом спиннер (решение 7).
     let join = ui.horizontal(|ui| {
-        let response = ui.add_enabled(
-            !state.joining,
-            egui::Button::new(egui::WidgetText::from(JOIN).color(crate::theme::IVORY_TEXT))
-                .fill(crate::theme::IVORY)
-                .corner_radius(10.0),
-        );
+        let response = crate::widgets::primary_button_on(ui, JOIN, !state.joining);
         if state.joining {
             ui.spinner();
         }

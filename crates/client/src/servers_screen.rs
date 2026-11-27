@@ -122,18 +122,25 @@ pub fn show(ui: &mut egui::Ui, state: &mut Servers, settings: &Settings) -> Vec<
     actions
 }
 
-/// Заглушка пустого списка: рамка с текстом по центру (5.1).
-fn empty_list(ui: &mut egui::Ui) {
+/// Заглушка пустого списка: рамка, подпись по центру (5.1; в прототипе — `place-items:center`).
+fn empty_list(ui: &mut egui::Ui) -> egui::Rect {
     egui::Frame::new()
         .stroke(egui::Stroke::new(1.0, theme::LINE))
         .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(16, 16))
         .show(ui, |ui| {
-            ui.set_min_size(egui::vec2(ui.available_width(), EMPTY_HEIGHT));
-            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(EMPTY_LIST).small().color(theme::TEXT_TERTIARY));
-            });
-        });
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), EMPTY_HEIGHT), egui::Sense::hover());
+            // Расклад egui по вертикали не центрует — подпись рисуется сама, по центру рамки.
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                EMPTY_LIST,
+                egui::FontId::proportional(13.0),
+                theme::TEXT_TERTIARY,
+            );
+            rect
+        })
+        .inner
 }
 
 /// Список серверов: видно пять строк, дальше прокрутка (5.1).
@@ -327,5 +334,32 @@ mod tests {
         assert!(texts.iter().any(|(t, _)| t == "Забыть сервер «Штаб»?"));
         assert!(texts.iter().any(|(t, _)| t == "Сервис не вернёт ссылку на него — её придётся попросить у участников сервера."));
         assert!(texts.iter().any(|(t, _)| t == "Отмена") && texts.iter().any(|(t, _)| t == "Забыть"));
+    }
+
+    #[test]
+    fn empty_list_caption_is_centred_in_its_frame() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(616.0, 400.0))),
+            ..Default::default()
+        };
+        let mut frame = egui::Rect::NOTHING;
+        let output = ctx.run_ui(input, |ui| frame = empty_list(ui));
+        let caption = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == EMPTY_LIST => {
+                Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            _ => None,
+        });
+        output.drop_without_applying_deltas();
+        let caption = caption.expect("подпись пустого списка нарисована");
+        assert!(
+            (caption.center().y - frame.center().y).abs() < 2.0,
+            "подпись не по вертикали в центре рамки: {caption:?} в {frame:?}"
+        );
+        assert!(
+            (caption.center().x - frame.center().x).abs() < 2.0,
+            "подпись не по горизонтали в центре рамки: {caption:?} в {frame:?}"
+        );
     }
 }

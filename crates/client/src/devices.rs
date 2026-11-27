@@ -6,6 +6,11 @@
 //! для индикатора. Выбор устройств (`DeviceChoice`) живёт, пока открыто приложение,
 //! и в `config.toml` не пишется (решение 10).
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use livekit::prelude::{PlatformAudio, PlayoutDeviceId};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -70,6 +75,8 @@ pub struct LobbyAudio {
     audio: Option<PlatformAudio>,
     /// Тракт микрофона; `None` — микрофон выключен (решение 6) или тракт остановился.
     tract: Option<MicTract>,
+    /// Тракт жив: задача отказов сбрасывает флаг, когда захват или источник отказали.
+    alive: Arc<AtomicBool>,
     /// Тап тракта — обработанные кадры для индикатора уровня.
     tap: Option<std::sync::mpsc::Receiver<Vec<i16>>>,
     /// Накопитель уровня из кадров тапа.
@@ -92,6 +99,7 @@ impl LobbyAudio {
             choice: DeviceChoice::default(),
             audio,
             tract: None,
+            alive: Arc::new(AtomicBool::new(true)),
             tap: None,
             meter: LevelMeter::default(),
         };
@@ -107,9 +115,10 @@ impl LobbyAudio {
         // Отказы тракта и улучшенного шумоподавления читает задача на текущем runtime.
         let (failures, failures_rx) = tokio::sync::mpsc::unbounded_channel();
         let (enhanced_failures, enhanced_failures_rx) = tokio::sync::mpsc::unbounded_channel();
-        log_failures(failures_rx, enhanced_failures_rx);
+        log_failures(failures_rx, enhanced_failures_rx, Arc::clone(&self.alive));
         match MicTract::start(self.choice.microphone.clone(), enhanced, failures, enhanced_failures) {
             Ok(tract) => {
+                self.alive.store(true, Ordering::Relaxed);
                 self.tap = Some(tract.add_tap());
                 self.tract = Some(tract);
             }
@@ -187,22 +196,25 @@ impl LobbyAudio {
         self.meter.level()
     }
 
-    /// Стартовал ли тракт микрофона: с трактом лобби рисует селект «Микрофон» и живой
-    /// индикатор уровня, без него — строку «Микрофон выключен» (решение 6).
+    /// Стартовал ли тракт микрофона и жив ли он: с живым трактом лобби рисует селект «Микрофон»
+    /// и живой индикатор уровня, без него — строку «Микрофон выключен» (решение 6).
     pub fn microphone_on(&self) -> bool {
-        self.tract.is_some()
+        self.tract.is_some() && self.alive.load(Ordering::Relaxed)
     }
 }
 
-/// Пишет отказы тракта в журнал; после отказа тракт считается остановленным, лобби
-/// показывает затухающий уровень. Каналы закрываются, когда тракт брошен, — задача
-/// завершается.
-fn log_failures(mut failures: UnboundedReceiver<String>, mut enhanced_failures: UnboundedReceiver<String>) {
+/// Пишет отказы тракта в журнал и сбрасывает флаг живого тракта: после отказа тракт считается
+/// остановленным, лобби показывает «Микрофон выключен». Отказ улучшенного шумоподавления тракт
+/// не останавливает. Каналы закрываются, когда тракт брошен, — задача завершается.
+fn log_failures(mut failures: UnboundedReceiver<String>, mut enhanced_failures: UnboundedReceiver<String>, alive: Arc<AtomicBool>) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 error = failures.recv() => match error {
-                    Some(error) => log::warn!("микрофон лобби остановлен: {error}"),
+                    Some(error) => {
+                        log::warn!("микрофон лобби остановлен: {error}");
+                        alive.store(false, Ordering::Relaxed);
+                    }
                     None => return, // тракт брошен: канал отказов закрылся
                 },
                 error = enhanced_failures.recv() => match error {
@@ -238,5 +250,31 @@ mod tests {
         assert_eq!(meter.push(&[0i16; 480]), 0.0);
         let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
         assert!(meter.push(&loud) > 0.9);
+    }
+
+    #[test]
+    fn tract_failure_reaches_the_microphone_flag() {
+        // Задача отказов сбрасывает флаг тракта: с этого момента лобби считает микрофон выключенным.
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let failures = tokio::sync::mpsc::unbounded_channel::<String>();
+        let enhanced = tokio::sync::mpsc::unbounded_channel::<String>();
+        rt.block_on(async {
+            log_failures(failures.1, enhanced.1, Arc::clone(&alive));
+            // Ошибка улучшенного шумоподавления тракт не останавливает.
+            enhanced.0.send("нет модели".to_string()).unwrap();
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert!(alive.load(Ordering::Relaxed), "DeepFilterNet ни при чём: тракт жив");
+            failures.0.send("устройство исчезло".to_string()).unwrap();
+            for _ in 0..50 {
+                if !alive.load(Ordering::Relaxed) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(!alive.load(Ordering::Relaxed), "отказ тракта остановил микрофон");
     }
 }
