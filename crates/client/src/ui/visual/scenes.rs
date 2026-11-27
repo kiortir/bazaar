@@ -1,6 +1,7 @@
 //! Каталог сцен «экран × состояние» и общий прогон (спека, разделы 3 и 6).
 pub(crate) mod connect;
 pub(crate) mod lobby;
+pub(crate) mod room;
 pub(crate) mod servers;
 
 use crate::ui::visual::accept::{no_overlaps, report, text_boxes, text_fits_container, within_viewport};
@@ -26,6 +27,7 @@ pub(crate) fn inventory() -> Vec<Scene> {
     scenes.extend(servers::inventory());
     scenes.extend(connect::inventory());
     scenes.extend(lobby::inventory());
+    scenes.extend(room::inventory());
     scenes
 }
 
@@ -85,6 +87,14 @@ mod tests {
     #[test]
     fn visual_lobby_scenes() {
         for scene in inventory().iter().filter(|s| s.name.starts_with("lobby_")) {
+            run_scene(scene);
+        }
+    }
+
+    /// Все сцены экрана комнаты.
+    #[test]
+    fn visual_room_scenes() {
+        for scene in inventory().iter().filter(|s| s.name.starts_with("room_")) {
             run_scene(scene);
         }
     }
