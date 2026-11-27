@@ -3,6 +3,7 @@ pub(crate) mod connect;
 pub(crate) mod lobby;
 pub(crate) mod room;
 pub(crate) mod servers;
+pub(crate) mod shell;
 
 use crate::ui::visual::accept::{no_overlaps, report, text_boxes, text_fits_container, within_viewport};
 use crate::ui::visual::harness::{VisualHarness, viewport_rect};
@@ -28,6 +29,7 @@ pub(crate) fn inventory() -> Vec<Scene> {
     scenes.extend(connect::inventory());
     scenes.extend(lobby::inventory());
     scenes.extend(room::inventory());
+    scenes.extend(shell::inventory());
     scenes
 }
 
@@ -95,6 +97,14 @@ mod tests {
     #[test]
     fn visual_room_scenes() {
         for scene in inventory().iter().filter(|s| s.name.starts_with("room_")) {
+            run_scene(scene);
+        }
+    }
+
+    /// Все сцены сайдбара: список с occupant'ами, меню сервера, popover «Имя».
+    #[test]
+    fn visual_shell_scenes() {
+        for scene in inventory().iter().filter(|s| s.name.starts_with("shell_")) {
             run_scene(scene);
         }
     }

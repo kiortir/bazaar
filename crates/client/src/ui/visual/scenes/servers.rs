@@ -61,7 +61,5 @@ pub(crate) fn inventory() -> Vec<Scene> {
             ui: servers_list_with_three_ui,
             allowed_overlaps: &[],
         },
-        // меню сервера («Пригласить по ссылке») — сцена shell (задача 8)
-        // popover пользователя — сцена shell (задача 8)
     ]
 }

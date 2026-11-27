@@ -384,14 +384,17 @@ pub fn show_user_popover(anchor: &egui::Response, chrome: &mut Chrome) -> Vec<Sh
         .align(egui::RectAlign::TOP_START) // над строкой пользователя, как в прототипе
         .show(|ui| {
             ui.set_min_width(240.0);
-            ui.label(egui::RichText::new(NAME).small().color(theme::TEXT_TERTIARY));
+            let name_label = ui.label(egui::RichText::new(NAME).small().color(theme::TEXT_TERTIARY));
             ui.add(
                 egui::TextEdit::singleline(&mut draft)
                     .id_salt("lobby-name-field")
                     .char_limit(64)
                     .text_color(theme::TEXT)
                     .desired_width(ui.available_width()),
-            );
+            )
+            // Подпись над полем — его доступное имя: без связки поле поповера
+            // не проходит проверку доступности приёмки (как в `widgets::field`).
+            .labelled_by(name_label.id);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // «Сохранить» недоступна при пустом trim (решение 19).
                 let save = ui.add_enabled(
