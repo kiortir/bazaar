@@ -29,6 +29,22 @@ pub const GREEN: Color32 = Color32::from_rgb(0x3D, 0xD6, 0x8C);
 pub const BLUE: Color32 = Color32::from_rgb(0x5B, 0xAA, 0xF2);
 pub const RED: Color32 = Color32::from_rgb(0xFF, 0x5D, 0x57);
 
+/// Текст на синей подложке и на синей кнопке — из прототипа (`#A5D0FA`, `#0B1A2A`).
+pub const BLUE_TEXT: Color32 = Color32::from_rgb(0xA5, 0xD0, 0xFA);
+pub const INK_ON_BLUE: Color32 = Color32::from_rgb(0x0B, 0x1A, 0x2A);
+/// Текст на красной подложке — из прототипа (`#FF9A96`).
+pub const RED_TEXT: Color32 = Color32::from_rgb(0xFF, 0x9A, 0x96);
+
+/// Подложка показа: синий с прозрачностью 16 % (прототип, `--live-t`).
+pub fn blue_tint() -> Color32 {
+    BLUE.gamma_multiply(0.16)
+}
+
+/// Подложка записи и выключенного микрофона: красный с прозрачностью 15 % (прототип, `--rec-t`).
+pub fn red_tint() -> Color32 {
+    RED.gamma_multiply(0.15)
+}
+
 /// Пастельные диски аватаров: цвет выбирается по identity участника (7.1).
 pub const AVATAR_COLORS: [Color32; 8] = [
     Color32::from_rgb(0xD9, 0xA5, 0xA0),
@@ -149,7 +165,16 @@ mod tests {
         assert_eq!(GREEN, Color32::from_rgb(0x3D, 0xD6, 0x8C));
         assert_eq!(BLUE, Color32::from_rgb(0x5B, 0xAA, 0xF2));
         assert_eq!(RED, Color32::from_rgb(0xFF, 0x5D, 0x57));
+        assert_eq!(BLUE_TEXT, Color32::from_rgb(0xA5, 0xD0, 0xFA));
+        assert_eq!(INK_ON_BLUE, Color32::from_rgb(0x0B, 0x1A, 0x2A));
+        assert_eq!(RED_TEXT, Color32::from_rgb(0xFF, 0x9A, 0x96));
         assert_eq!(AVATAR_COLORS.len(), 8);
+    }
+
+    #[test]
+    fn tints_are_their_colours_faded() {
+        assert_eq!(blue_tint(), BLUE.gamma_multiply(0.16));
+        assert_eq!(red_tint(), RED.gamma_multiply(0.15));
     }
 
     #[test]

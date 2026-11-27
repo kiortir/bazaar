@@ -321,7 +321,7 @@ fn device_select(
                 // Галочка у выбранного рисуется фигурами: глиф «✓» не гарантирован в гарнитуре.
                 if selected {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    check_mark(ui.painter(), rect.center());
+                    crate::widgets::check_mark(ui.painter(), rect.center(), crate::theme::IVORY);
                 }
                 if item.clicked() {
                     actions.push(action(&device.id));
@@ -329,19 +329,6 @@ fn device_select(
             });
         }
     });
-}
-
-/// Галочка: две линии «крылом».
-fn check_mark(painter: &egui::Painter, center: egui::Pos2) {
-    let stroke = egui::Stroke::new(2.0, crate::theme::GREEN);
-    painter.line(
-        vec![
-            egui::pos2(center.x - 4.0, center.y),
-            egui::pos2(center.x - 1.0, center.y + 3.0),
-            egui::pos2(center.x + 4.0, center.y - 3.0),
-        ],
-        stroke,
-    );
 }
 
 #[cfg(test)]
