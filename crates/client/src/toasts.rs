@@ -55,7 +55,7 @@ impl Toasts {
 
     /// Живые тексты на момент `now`, старейший первым. Тестовый интерфейс: окно рисует
     /// тосты само (`show_at`), читать список ему незачем.
-    #[allow(dead_code)] // тестовый интерфейс (контракт шага 2)
+    #[cfg_attr(not(test), expect(dead_code, reason = "тестовый интерфейс (контракт шага 2)"))]
     pub fn texts(&self, now: Instant) -> Vec<&str> {
         self.entries
             .iter()
@@ -65,7 +65,7 @@ impl Toasts {
     }
 
     /// Живые тосты с папкой: текст и папка. Тестовый интерфейс.
-    #[allow(dead_code)] // тестовый интерфейс (контракт шага 3)
+    #[cfg_attr(not(test), expect(dead_code, reason = "тестовый интерфейс (контракт шага 3)"))]
     pub fn folders(&self, now: Instant) -> Vec<(String, PathBuf)> {
         self.entries
             .iter()

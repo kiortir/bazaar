@@ -10,12 +10,54 @@ env_logger = "0.11"
 futures-util = "0.3"
 humantime = "2"
 log = "0.4"
+proptest = "1"
 rand = "0.8"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+
+# Линты воркспейса (conventions.md, раздел 19). Всё — предупреждения, чтобы долг
+# был виден при разработке; гейт «ноль предупреждений» включается командой
+# `cargo clippy --workspace --all-targets -- -D warnings` после выжигания текущего
+# долга (запланированная мутация кода). Нечего выжигать — deny сразу.
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Из restriction — набор полный, масочных отключений семейств нет: каждое
+# исключение — точечный #[expect] с reason (строка, функция, модуль).
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+exit = "warn"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+# Отладочные print'ы — только в examples и на старте сервиса; там — allow с reason.
+print_stdout = "warn"
+print_stderr = "warn"
+# Каждый unsafe-блок объясняет, почему он безопасен.
+undocumented_unsafe_blocks = "warn"
+rc_mutex = "warn"
+# Зависимости без звёздочек; модули — только в стиле `foo.rs` + `foo/`.
+wildcard_dependencies = "deny"
+mod_module_files = "warn"
+# Любое исключение — только #[expect(…, reason = "…")]: expect сам истекает,
+# когда линт перестаёт срабатывать на своей области, — отписки не живут вечно.
+# allow запрещён; атрибут без reason — ошибка (проверено на clippy 1.100:
+# allow_attributes_without_reason ловит и expect без reason). Pedantic включён
+# целиком (cast-семейство, doc_markdown, must_use_candidate — долг на
+# выжигание на местах, см. §19).
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 
 [profile.release]
 lto = "thin"

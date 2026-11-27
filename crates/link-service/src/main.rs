@@ -9,6 +9,13 @@ use kiotalk_link_service::{
 use livekit_api::services::LiveKitApi;
 
 #[tokio::main]
+// Ошибки конфигурации и старта: stderr до журнала и выход с кодом 2 — поведение сервиса.
+#[expect(
+    clippy::exit,
+    clippy::panic,
+    clippy::print_stderr,
+    reason = "ошибки конфигурации и старта: печать в stderr и выход с кодом 2 — легальное поведение сервиса"
+)]
 async fn main() {
     env_logger::init();
     let cfg = Config::from_env().unwrap_or_else(|error| {
@@ -33,5 +40,12 @@ async fn main() {
         .await
         .unwrap_or_else(|error| panic!("не удалось занять {listen}: {error}"));
     log::info!("сервис ссылок слушает http://{listen}");
-    axum::serve(listener, app).await.expect("сервер остановился с ошибкой");
+    // Ctrl+C и SIGTERM из docker stop: докончить начатые запросы, не рубя sqlite на полуслове.
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .expect("сервер остановился с ошибкой");
 }

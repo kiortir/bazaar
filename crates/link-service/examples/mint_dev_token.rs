@@ -1,5 +1,13 @@
 //! Печатает токен LiveKit для ручной проверки клиента: `-- <комната> <имя>`.
 
+// Отладочный инструмент: печатает в терминал и разворачивает ошибки.
+#![expect(
+    clippy::print_stdout,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "ручной инструмент разработчика: печать токена и проверка аргументов"
+)]
+
 use std::{env, time::Duration};
 
 use livekit_api::access_token::{AccessToken, VideoGrants};

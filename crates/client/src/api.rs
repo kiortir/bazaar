@@ -415,3 +415,27 @@ mod tests {
         assert!(fetch_participants(&link(&base), "default").unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use base64::Engine;
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// Ключ, закодированный как в ответе сервиса, читается в точности обратно.
+        #[test]
+        fn decode_key_roundtrips_32_bytes(key in proptest::collection::vec(any::<u8>(), 32..=32)) {
+            let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key);
+            let decoded = decode_key(&text).expect("закодированный ключ читается");
+            prop_assert_eq!(decoded.as_slice(), key.as_slice());
+        }
+
+        /// Произвольный текст не паникует: ключ или отказ (нечитаемый ключ — BadResponse).
+        #[test]
+        fn garbage_text_is_rejected_without_panicking(text in any::<String>()) {
+            let _ = decode_key(&text);
+        }
+    }
+}

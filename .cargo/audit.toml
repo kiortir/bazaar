@@ -1,0 +1,13 @@
+# cargo audit: исключения с обоснованием — аналог expect с reason (conventions.md, §19).
+# Ритуал прогонов — conventions.md, §20.
+
+[advisories]
+ignore = [
+    # tract-nnef: целочисленное переполнение в парсере NNEF при загрузке модели
+    # (RUSTSEC-2026-0217, 6.1 medium) — чтение за границей буфера на model load.
+    # Чинится только tract >= 0.23.1, а версию tract пиннит deep_filter (тег v0.5.6).
+    # Риск принят: парсер разбирает модель, вшитую в бинарь при сборке (trusted
+    # input), внешние модели kiotalk не загружает. Снять исключение, когда
+    # deep_filter выпустит тег на patched tract — задача в OPEN_WORK.md.
+    "RUSTSEC-2026-0217",
+]

@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 pub struct Capture {
     /// Держит захват живым: остановка — в `Drop` внутреннего имплемента. На Windows
     /// имплемент читается только при остановке, поэтому поле «никогда не читается».
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "поле держит захват живым, читается только в `Drop` при остановке")]
     inner: Imp,
 }
 

@@ -1,0 +1,44 @@
+# Политика зависимостей (conventions.md, §20): прогон — `cargo deny check`.
+# Уязвимости и нечитаемые лицензии — всегда ошибки (в новых версиях cargo-deny
+# это дефолт, отдельных ключей больше нет); дубликаты версий — предупреждение
+# (стек wgpu/livekit дублируется, сведение — отдельная работа, см. OPEN_WORK.md).
+
+[advisories]
+# unmaintained не гейтится: на 2026-11-27 их 11 (chrono, humantime, paste —
+# транзитивный стек deep_filter/egui); план по прямым зависимостям — OPEN_WORK.md,
+# ритуальный просмотр — ежемесячный cargo audit (он показывает их как warning).
+unmaintained = "none"
+yanked = "warn"
+ignore = [
+    # См. .cargo/audit.toml: RUSTSEC-2026-0217 — tract-nnef, модель вшита в бинарь,
+    # trusted input; чинится обновлением deep_filter — OPEN_WORK.md.
+    "RUSTSEC-2026-0217",
+]
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "LicenseRef-Proprietary",
+    "MIT",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# deep_filter берётся по git-тегу (crates.io не несёт DFN3), см. crates/client/Cargo.toml.
+allow-git = ["https://github.com/Rikorose/DeepFilterNet"]

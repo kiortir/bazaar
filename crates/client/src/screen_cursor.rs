@@ -362,3 +362,39 @@ mod tests {
         assert_eq!(view.tick(now), Some((0.1, 0.1)), "чужая позиция не переехала по экрану: перенос");
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// Проводка сохраняет сэмпл в точности, бит в бит (NaN и ±0 включительно).
+        #[test]
+        fn roundtrip_preserves_the_sample(
+            seq in any::<u32>(),
+            visible in any::<bool>(),
+            x in any::<f32>(),
+            y in any::<f32>(),
+        ) {
+            let parsed = parse(&encode(seq, visible, x, y)).expect("свой пакет читается");
+            prop_assert_eq!(parsed.seq, seq);
+            prop_assert_eq!(parsed.visible, visible);
+            prop_assert_eq!(parsed.x.to_bits(), x.to_bits());
+            prop_assert_eq!(parsed.y.to_bits(), y.to_bits());
+        }
+
+        /// Мусор любой длины не паникует: `None` или разобранный сэмпл.
+        #[test]
+        fn garbage_is_rejected_without_panicking(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
+            let _ = parse(&bytes);
+        }
+
+        /// Грань ровно одна — длина: все 13-байтовые последовательности разбираются.
+        #[test]
+        fn every_13_bytes_is_a_sample(bytes in proptest::collection::vec(any::<u8>(), 13..=13)) {
+            prop_assert!(parse(&bytes).is_some());
+        }
+    }
+}
