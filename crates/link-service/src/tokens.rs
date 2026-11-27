@@ -29,7 +29,7 @@ pub struct TokenResponse {
     pub key: String,
 }
 
-/// Подписывает токен для первого подключения к комнате LiveKit. Токен несёт случайный
+/// Подписывает токен для первого подключения к комнате `LiveKit`. Токен несёт случайный
 /// идентификатор участника, имя и права публиковать медиа и данные и подписываться.
 pub fn issue_token(cfg: &TokenConfig, room: &str, key: &[u8; 32], name: &str) -> Result<TokenResponse, TokenError> {
     let token = AccessToken::with_api_key(&cfg.livekit_key, &cfg.livekit_secret)

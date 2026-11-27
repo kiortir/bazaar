@@ -32,7 +32,7 @@ pub(crate) fn free_space(path: &Path) -> io::Result<u64> {
 
 /// Папка новой записи: `<дата время> <имя сервера>`; если такая уже есть — с номером в скобках.
 pub(crate) fn fresh_folder(parent: &Path, title: &str, started_at: SystemTime) -> Result<PathBuf, RecordingError> {
-    let base = folder_name(title, &chrono::DateTime::<chrono::Local>::from(started_at));
+    let base = folder_name(title, &DateTime::<chrono::Local>::from(started_at));
     (1..=1_000)
         .map(|attempt| {
             parent.join(if attempt == 1 {
@@ -59,6 +59,7 @@ where
 }
 
 /// Имя участника или сервера как имя файла: символы, недопустимые в пути, заменяются на `_`.
+#[must_use]
 pub fn safe_file_name(name: &str) -> String {
     const RESERVED: [&str; 22] = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",

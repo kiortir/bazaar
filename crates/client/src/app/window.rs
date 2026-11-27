@@ -114,7 +114,7 @@ impl eframe::App for App {
         match &mut self.screen {
             Screen::Servers(state) => servers_actions = crate::ui::screens::servers::show(ui, state, &self.settings),
             Screen::Connect(state) => {
-                connect_actions = crate::ui::screens::connect::show(ui, &ctx, state, &self.settings)
+                connect_actions = crate::ui::screens::connect::show(ui, &ctx, state, &self.settings);
             }
             Screen::Server(state) => match &mut state.view {
                 ServerView::Lobby(lobby) => lobby_actions = crate::ui::screens::lobby::show(ui, &ctx, lobby),

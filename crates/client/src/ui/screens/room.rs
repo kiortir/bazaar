@@ -31,7 +31,7 @@ const STARTING_HINT: &str = "Показ вот-вот начнётся";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoomAction {
     ToggleMicrophone,
-    /// Переключает улучшенное шумоподавление (DeepFilterNet 3) в тракте микрофона.
+    /// Переключает улучшенное шумоподавление (`DeepFilterNet` 3) в тракте микрофона.
     ToggleEnhanced,
     /// Аргумент — идентификатор устройства, `Device::id`.
     SelectMicrophone(String),
@@ -90,7 +90,7 @@ pub struct Room {
     /// Идентификаторы выбранных устройств; `None` — системное устройство по умолчанию.
     pub microphone: Option<String>,
     pub output: Option<String>,
-    /// Включено ли улучшенное шумоподавление (DeepFilterNet 3).
+    /// Включено ли улучшенное шумоподавление (`DeepFilterNet` 3).
     pub enhanced: bool,
     /// Уровень сигнала своего микрофона 0…1.
     pub mic_level: f32,

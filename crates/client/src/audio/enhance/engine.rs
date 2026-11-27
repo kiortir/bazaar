@@ -1,4 +1,4 @@
-//! Обёртка модели DeepFilterNet 3: создание (модель вшита в бинарь) и обработка кадра.
+//! Обёртка модели `DeepFilterNet` 3: создание (модель вшита в бинарь) и обработка кадра.
 
 use df::tract::{DfParams, DfTract};
 use ndarray::Array2;
@@ -11,7 +11,7 @@ pub(crate) struct DfEngine {
 }
 
 impl DfEngine {
-    /// Создаёт модель DeepFilterNet3_onnx (вшита в бинарь, ~8 МБ) с уставкой A9.
+    /// Создаёт модель `DeepFilterNet3_onnx` (вшита в бинарь, ~8 МБ) с уставкой A9.
     /// Занимает 0,11–0,19 с в release — потому живёт в собственной нити, не на пути звука.
     pub(crate) fn new() -> Result<Self, String> {
         let tract = DfTract::new(DfParams::default(), &a9_runtime_params())

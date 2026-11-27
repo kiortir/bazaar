@@ -90,7 +90,7 @@ pub enum ApiError {
     BadRequest,
     InvalidLink,
     UnknownRoom,
-    /// LiveKit или база не ответили; в значении — причина.
+    /// `LiveKit` или база не ответили; в значении — причина.
     RoomUnavailable(String),
 }
 

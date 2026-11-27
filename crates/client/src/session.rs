@@ -61,7 +61,7 @@ const SOURCE_GONE_NOTICE: &str = "Показ остановлен: источн�
 pub(crate) const CONNECTION_CONNECTED: &str = "Подключено";
 
 /// Сервер и комната kiotalk, в которые входит участник. Всё, что окно знает о комнате,
-/// приходит из сведений о сервере, а не из LiveKit.
+/// приходит из сведений о сервере, а не из `LiveKit`.
 #[derive(Clone, Debug)]
 pub struct Target {
     /// Ссылка на сервер: по её секрету сервис ссылок узнаёт участника.
@@ -105,7 +105,7 @@ pub enum SessionCommand {
     SelectMicrophone(String),
     /// Переключает устройство вывода.
     SelectOutput(String),
-    /// Включает или выключает улучшенное шумоподавление (DeepFilterNet 3) в тракте.
+    /// Включает или выключает улучшенное шумоподавление (`DeepFilterNet` 3) в тракте.
     SetEnhancedNoiseSuppression(bool),
     /// Начинает запись встречи в новую папку внутри `parent`.
     StartRecording { parent: PathBuf },
@@ -172,7 +172,7 @@ pub enum JoinError {
     InvalidLink,
     /// Сеть, таймаут или 5xx: сервис не ответил.
     Unavailable,
-    /// Рукопожатие с сервером LiveKit не прошло; в значении — причина.
+    /// Рукопожатие с сервером `LiveKit` не прошло; в значении — причина.
     Handshake(String),
     /// Код ответа сервиса, который клиент не разбирает.
     Status(u16),

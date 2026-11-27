@@ -21,6 +21,7 @@ pub struct FitRect {
 
 /// Область из поинтов в пиксели устройства: начало округляется до целого пикселя, размер —
 /// вниз: рисование по дробному хвосту пикселя всё равно не целочисленно.
+#[must_use]
 pub fn area_in_pixels(origin: (f32, f32), size: (f32, f32), pixels_per_point: f32) -> ((i32, i32), (u32, u32)) {
     (
         (
@@ -37,6 +38,7 @@ pub fn area_in_pixels(origin: (f32, f32), size: (f32, f32), pixels_per_point: f3
 /// Размер кадра, в который масштабируется кадр `width`×`height`: длинная сторона не больше
 /// `MAX_EDGE`, обе стороны чётные и не меньше двух — кодировщику нужны положительные чётные
 /// размеры. Кадр меньше потолка не увеличивается.
+#[must_use]
 pub fn frame_size(width: u32, height: u32) -> (u32, u32) {
     let (width, height) = (u64::from(width.max(2)), u64::from(height.max(2)));
     let long = width.max(height);
@@ -59,6 +61,7 @@ pub fn frame_size(width: u32, height: u32) -> (u32, u32) {
 /// стороны округляются вниз до чётных и не бывают меньше двух — как у `frame_size`, этой
 /// чётности ждёт масштабировщик зрителя. Область без размера даёт пустой прямоугольник в её
 /// середине.
+#[must_use]
 pub fn fitted(frame: (u32, u32), area: (u32, u32)) -> FitRect {
     let (area_width, area_height) = (u64::from(area.0), u64::from(area.1));
     if area_width == 0 || area_height == 0 {
@@ -94,6 +97,7 @@ pub fn fitted(frame: (u32, u32), area: (u32, u32)) -> FitRect {
 /// Размер изображения показа у зрителя: кадр, помещающийся в цель, идёт как есть, больший —
 /// уменьшается до цели; цели нет — как есть. Увеличение запрещено: цель — это уже
 /// прямоугольник показа, посчитанный от исходного размера кадра.
+#[must_use]
 pub fn scaled_size(source: (u32, u32), target: Option<(u32, u32)>) -> (u32, u32) {
     match target {
         Some(target) if source.0 > target.0 || source.1 > target.1 => target,

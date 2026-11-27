@@ -261,7 +261,7 @@ mod imp {
     /// Прямоугольник монитора в виртуальном экране; адрес не HMONITOR — `None`.
     fn monitor_rect(handle: isize) -> Option<RECT> {
         let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            cbSize: size_of::<MONITORINFO>() as u32,
             rcMonitor: RECT {
                 left: 0,
                 top: 0,
@@ -276,7 +276,7 @@ mod imp {
             },
             dwFlags: 0,
         };
-        (unsafe { GetMonitorInfoW(handle as HMONITOR, &mut info) } != 0).then_some(info.rcMonitor)
+        (unsafe { GetMonitorInfoW(handle as HMONITOR, &raw mut info) } != 0).then_some(info.rcMonitor)
     }
 
     fn window_matches(hwnd: isize, label: &str, frame: (u32, u32)) -> bool {
@@ -291,7 +291,7 @@ mod imp {
             right: 0,
             bottom: 0,
         };
-        if unsafe { GetWindowRect(hwnd as HWND, &mut rect) } == 0 {
+        if unsafe { GetWindowRect(hwnd as HWND, &raw mut rect) } == 0 {
             return false;
         }
         rect_size(rect) == frame
@@ -314,7 +314,7 @@ mod imp {
             }
             1
         }
-        unsafe { EnumWindows(Some(procedure), &mut probe as *mut Probe as LPARAM) };
+        unsafe { EnumWindows(Some(procedure), &raw mut probe as LPARAM) };
         probe.found
     }
 
@@ -334,7 +334,7 @@ mod imp {
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 Some(procedure),
-                &mut probe as *mut Probe as LPARAM,
+                &raw mut probe as LPARAM,
             )
         };
         probe.found
@@ -344,10 +344,10 @@ mod imp {
     /// курсор системы недоступен.
     pub(crate) fn read_cursor(source: &SourceRef) -> Option<((f32, f32), bool)> {
         let mut info = CURSORINFO {
-            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            cbSize: size_of::<CURSORINFO>() as u32,
             ..Default::default()
         };
-        if unsafe { GetCursorInfo(&mut info) } == 0 {
+        if unsafe { GetCursorInfo(&raw mut info) } == 0 {
             return None;
         }
         let point = (info.ptScreenPos.x, info.ptScreenPos.y);
@@ -368,7 +368,7 @@ mod imp {
                     right: 0,
                     bottom: 0,
                 };
-                if unsafe { GetWindowRect(*handle as HWND, &mut rect) } == 0 {
+                if unsafe { GetWindowRect(*handle as HWND, &raw mut rect) } == 0 {
                     return None;
                 }
                 let bounds = (rect.left, rect.top, rect.right, rect.bottom);

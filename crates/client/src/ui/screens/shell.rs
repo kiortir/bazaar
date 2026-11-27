@@ -403,7 +403,7 @@ pub fn show_user_popover(anchor: &egui::Response, chrome: &mut Chrome) -> Vec<Sh
                 if save.clicked() {
                     actions.push(ShellAction::SaveName(draft.trim().to_owned()));
                 }
-                if crate::ui::widgets::small_button(ui, CANCEL).clicked() {
+                if widgets::small_button(ui, CANCEL).clicked() {
                     actions.push(ShellAction::CancelName);
                 }
             });

@@ -36,7 +36,7 @@ pub struct Settings {
     pub microphone_on: bool,
     /// Запомненные серверы. Первый — последний открытый; уникальны по `id`.
     pub servers: Vec<RememberedServer>,
-    /// Улучшенное шумоподавление микрофона (DeepFilterNet 3, шаг 12). Запоминается при
+    /// Улучшенное шумоподавление микрофона (`DeepFilterNet` 3, шаг 12). Запоминается при
     /// переключении во время встречи.
     pub enhanced_noise_suppression_on: bool,
 }

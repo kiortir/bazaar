@@ -1,4 +1,4 @@
-//! Тесты HTTP: маршруты, проверки секретов, ошибки хранилища; LiveKit подменяется
+//! Тесты HTTP: маршруты, проверки секретов, ошибки хранилища; `LiveKit` подменяется
 //! заглушкой `RoomGate`.
 
 use livekit_api::services::{ServerError, ServerErrorCode, ServiceError};
@@ -23,13 +23,13 @@ use serde_json::{Value, json};
 
 const ORGANIZER: &str = "org-secret";
 
-/// Комнаты LiveKit подменой: помнит запросы, отдаёт заготовленных участников.
+/// Комнаты `LiveKit` подменой: помнит запросы, отдаёт заготовленных участников.
 #[derive(Default)]
 struct FakeGate {
     ensured: AtomicUsize,
     ensure_fails: AtomicBool,
     participants_fail: AtomicBool,
-    /// Имена комнат LiveKit, о которых спрашивали, в порядке запросов.
+    /// Имена комнат `LiveKit`, о которых спрашивали, в порядке запросов.
     asked: Mutex<Vec<String>>,
     participants: Mutex<Vec<proto::ParticipantInfo>>,
 }
@@ -50,15 +50,12 @@ impl RoomGate for FakeGate {
 
     fn participants(&self, room: String) -> BoxFut<'static, Result<Vec<proto::ParticipantInfo>, RoomError>> {
         self.asked.lock().unwrap().push(room);
-        let answer = match self.participants_fail.load(Ordering::SeqCst) {
-            true => Err(RoomError("livekit не ответил".to_string())),
-            false => Ok(self.participants.lock().unwrap().clone()),
-        };
+        let answer = if self.participants_fail.load(Ordering::SeqCst) { Err(RoomError("livekit не ответил".to_string())) } else { Ok(self.participants.lock().unwrap().clone()) };
         Box::pin(async move { answer })
     }
 }
 
-/// Приложение с базой в памяти и подменой LiveKit.
+/// Приложение с базой в памяти и подменой `LiveKit`.
 fn test_app() -> (Router, Arc<FakeGate>, Arc<SqliteStore>) {
     let gate = Arc::new(FakeGate::default());
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());

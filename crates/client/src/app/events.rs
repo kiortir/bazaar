@@ -388,27 +388,24 @@ impl App {
     fn apply_created(&mut self, result: Result<Created, ApiError>) {
         let success = match (&mut self.screen, result) {
             (Screen::Connect(connect), Ok(created)) => match connect.create.as_mut() {
-                Some(create) => match Link::parse(&created.url) {
-                    Ok(link) => {
-                        // Сервис не возвращает секрет и имя пользователя: секрет — из формы
-                        // диалога, имя — с экрана (решение 12).
-                        let success = Some((
-                            create.secret.clone(),
-                            connect.name.trim().to_string(),
-                            link,
-                            ServerInfo {
-                                server: created.server,
-                                rooms: created.rooms,
-                            },
-                        ));
-                        connect.create = None;
-                        success
-                    }
-                    Err(_) => {
-                        create.busy = false;
-                        create.failed = Some(ApiError::BadResponse);
-                        None
-                    }
+                Some(create) => if let Ok(link) = Link::parse(&created.url) {
+                    // Сервис не возвращает секрет и имя пользователя: секрет — из формы
+                    // диалога, имя — с экрана (решение 12).
+                    let success = Some((
+                        create.secret.clone(),
+                        connect.name.trim().to_string(),
+                        link,
+                        ServerInfo {
+                            server: created.server,
+                            rooms: created.rooms,
+                        },
+                    ));
+                    connect.create = None;
+                    success
+                } else {
+                    create.busy = false;
+                    create.failed = Some(ApiError::BadResponse);
+                    None
                 },
                 None => None, // диалог закрыли, пока запрос шёл
             },

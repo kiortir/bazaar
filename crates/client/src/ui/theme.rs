@@ -145,7 +145,7 @@ pub fn reduced_motion() -> bool {
             windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
                 windows_sys::Win32::UI::WindowsAndMessaging::SPI_GETCLIENTAREAANIMATION,
                 0,
-                (&mut animation as *mut _) as *mut core::ffi::c_void,
+                (&raw mut animation).cast::<core::ffi::c_void>(),
                 0,
             )
         };

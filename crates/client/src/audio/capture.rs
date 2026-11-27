@@ -233,7 +233,7 @@ mod imp {
     const WAIT_MS: u32 = 200;
     /// COM уже запущен на нити в другом режиме: для захвата это не помеха.
     const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
-    /// WAVE_FORMAT_EXTENSIBLE и IEEE_FLOAT в windows-sys нет: значения из заголовков Windows.
+    /// `WAVE_FORMAT_EXTENSIBLE` и `IEEE_FLOAT` в windows-sys нет: значения из заголовков Windows.
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
     const WAVE_FORMAT_PCM: u16 = 1;
@@ -470,36 +470,32 @@ mod imp {
         // Издание 2024 требует явных unsafe-блоков и внутри unsafe-функций.
         unsafe {
             let mut enumerator: *mut IMMDeviceEnumerator = ptr::null_mut();
-            if let Err(error) = try_hr(
+            try_hr(
                 CoCreateInstance(
                     &CLSID_MM_DEVICE_ENUMERATOR,
                     ptr::null_mut(),
                     CLSCTX_INPROC_SERVER,
                     &IID_MM_DEVICE_ENUMERATOR,
-                    (&mut enumerator as *mut _) as *mut *mut c_void,
+                    (&raw mut enumerator).cast::<*mut c_void>(),
                 ),
                 "перечислитель устройств",
-            ) {
-                return Err(error);
-            }
+            )?;
 
             let mut endpoint: *mut IMMDevice = ptr::null_mut();
             let opened = match device {
                 Some(id) => {
                     let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
-                    ((*enumerator).vtable.read().get_device)(enumerator, wide.as_ptr(), &mut endpoint)
+                    ((*enumerator).vtable.read().get_device)(enumerator, wide.as_ptr(), &raw mut endpoint)
                 }
                 None => ((*enumerator).vtable.read().get_default_audio_endpoint)(
                     enumerator,
                     DEVICE_FLOW,
                     DEVICE_ROLE,
-                    &mut endpoint,
+                    &raw mut endpoint,
                 ),
             };
             let _ = ((*enumerator).vtable.read().release)(enumerator);
-            if let Err(error) = try_hr(opened, "устройство ввода") {
-                return Err(error);
-            }
+            try_hr(opened, "устройство ввода")?;
 
             let mut client: *mut IAudioClient = ptr::null_mut();
             let activated = ((*endpoint).vtable.read().activate)(
@@ -507,29 +503,24 @@ mod imp {
                 &IID_IAUDIO_CLIENT,
                 CLSCTX_INPROC_SERVER,
                 ptr::null_mut(),
-                (&mut client as *mut _) as *mut *mut c_void,
+                (&raw mut client).cast::<*mut c_void>(),
             );
             let _ = ((*endpoint).vtable.read().release)(endpoint);
-            if let Err(error) = try_hr(activated, "активация аудиоклиента") {
-                return Err(error);
-            }
+            try_hr(activated, "активация аудиоклиента")?;
 
             // Формат микширования — то, с чем разделяемый режим принимает кадры.
             let mut format: *mut WAVEFORMATEX = ptr::null_mut();
             if let Err(error) = try_hr(
-                ((*client).vtable.read().get_mix_format)(client, &mut format),
+                ((*client).vtable.read().get_mix_format)(client, &raw mut format),
                 "формат микширования",
             ) {
                 let _ = ((*client).vtable.read().release)(client);
                 return Err(error);
             }
-            let mix = match mix_format(&*format) {
-                Some(mix) => mix,
-                None => {
-                    CoTaskMemFree(format.cast());
-                    let _ = ((*client).vtable.read().release)(client);
-                    return Err("формат микширования не распознан (не PCM и не float)".to_string());
-                }
+            let mix = if let Some(mix) = mix_format(&*format) { mix } else {
+                CoTaskMemFree(format.cast());
+                let _ = ((*client).vtable.read().release)(client);
+                return Err("формат микширования не распознан (не PCM и не float)".to_string());
             };
             CoTaskMemFree(format.cast());
 
@@ -541,7 +532,7 @@ mod imp {
                 STREAM_FLAGS,
                 BUFFER_100NS,
                 0,
-                &request,
+                &raw const request,
                 ptr::null(),
             );
             if let Err(error) = try_hr(initialized, "инициализация захвата") {
@@ -569,7 +560,7 @@ mod imp {
                     ((*client).vtable.read().get_service)(
                         client,
                         &IID_IAUDIO_CAPTURE_CLIENT,
-                        (&mut capture as *mut _) as *mut *mut c_void,
+                        (&raw mut capture).cast::<*mut c_void>(),
                     ),
                     "клиент захвата",
                 ) {
@@ -609,7 +600,7 @@ mod imp {
         }
     }
 
-    /// GUID в windows-sys без PartialEq: сравнение по полям.
+    /// GUID в windows-sys без `PartialEq`: сравнение по полям.
     fn guid_eq(a: &GUID, b: &GUID) -> bool {
         a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
     }
@@ -634,7 +625,7 @@ mod imp {
             WAVE_FORMAT_EXTENSIBLE => {
                 // Расширение лежит сразу после базового формата; сам он packed(1), поэтому
                 // SubFormat копируется по байтам: ссылка на поле была бы не выровнена.
-                let ext = format as *const WAVEFORMATEX as *const WAVEFORMATEXTENSIBLE;
+                let ext = ptr::from_ref::<WAVEFORMATEX>(format).cast::<WAVEFORMATEXTENSIBLE>();
                 let sub: GUID = unsafe { ptr::addr_of!((*ext).SubFormat).read_unaligned() };
                 if guid_eq(&sub, &SUBTYPE_IEEE_FLOAT) {
                     Some(MixFormat {
@@ -697,12 +688,10 @@ mod imp {
                 }
                 loop {
                     let mut packet = 0u32;
-                    if let Err(error) = try_hr(
-                        ((*capture).vtable.read().get_next_packet_size)(capture, &mut packet),
+                    try_hr(
+                        ((*capture).vtable.read().get_next_packet_size)(capture, &raw mut packet),
                         "размер пакета",
-                    ) {
-                        return Err(error);
-                    }
+                    )?;
                     if packet == 0 {
                         break;
                     }
@@ -711,31 +700,27 @@ mod imp {
                     let mut flags = 0u32;
                     let mut position = 0u64;
                     let mut qpc = 0u64;
-                    if let Err(error) = try_hr(
+                    try_hr(
                         ((*capture).vtable.read().get_buffer)(
                             capture,
-                            &mut data,
-                            &mut count,
-                            &mut flags,
-                            &mut position,
-                            &mut qpc,
+                            &raw mut data,
+                            &raw mut count,
+                            &raw mut flags,
+                            &raw mut position,
+                            &raw mut qpc,
                         ),
                         "чтение пакета",
-                    ) {
-                        return Err(error);
-                    }
+                    )?;
                     let frame_bytes = count as usize * mix.channels as usize * if mix.float { 4 } else { 2 };
                     let bytes = if (flags & AUDCLNT_BUFFERFLAGS_SILENT as u32) != 0 || data.is_null() {
                         vec![0u8; frame_bytes]
                     } else {
                         std::slice::from_raw_parts(data, frame_bytes).to_vec()
                     };
-                    if let Err(error) = try_hr(
+                    try_hr(
                         ((*capture).vtable.read().release_buffer)(capture, count),
                         "освобождение пакета",
-                    ) {
-                        return Err(error);
-                    }
+                    )?;
                     let samples = packet_samples(&bytes, mix.channels, mix.float);
                     let mut output = Vec::new();
                     resampler.push(&samples, mix.rate, &mut output);

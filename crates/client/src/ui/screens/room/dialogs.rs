@@ -20,7 +20,7 @@ pub struct Devices<'a> {
     /// Идентификаторы выбранных; `None` — системное устройство по умолчанию.
     pub microphone: Option<&'a str>,
     pub output: Option<&'a str>,
-    /// Включено ли улучшенное шумоподавление (DeepFilterNet 3).
+    /// Включено ли улучшенное шумоподавление (`DeepFilterNet` 3).
     pub enhanced: bool,
     /// Уровень сигнала своего микрофона 0…1.
     pub level: f32,

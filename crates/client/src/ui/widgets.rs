@@ -263,7 +263,7 @@ pub fn avatar_color(identity: &str) -> Color32 {
     theme::AVATAR_COLORS[index]
 }
 
-/// Уровень кадра: RMS в дБFS, −60…0 → 0…1, кламп сверху; тишина — ноль.
+/// Уровень кадра: RMS в `дБFS`, −60…0 → 0…1, кламп сверху; тишина — ноль.
 pub fn frame_level(samples: &[i16]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -672,7 +672,7 @@ pub fn status_button(ui: &mut egui::Ui, symbol: Icon, text: &str, detail: Option
     let text_width = measure(text).size().x;
     let detail_width = detail.map_or(0.0, |detail| 8.0 + measure(detail).size().x);
     let width = 14.0 + 18.0 + 8.0 + text_width + detail_width + 14.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, DOCK_BUTTON), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, DOCK_BUTTON), Sense::click());
     let (fill, color) = tone.colors(response.hovered());
     let painter = ui.painter();
     painter.rect_filled(rect, 10.0, fill);
@@ -699,7 +699,7 @@ pub fn status_button(ui: &mut egui::Ui, symbol: Icon, text: &str, detail: Option
 
 /// Круглая кнопка-значок 36 px (7.4): переключатель панели участников.
 pub fn icon_button(ui: &mut egui::Ui, symbol: Icon, tooltip: &str, on: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), Sense::click());
     let lit = on || response.hovered();
     if lit {
         ui.painter().rect_filled(rect, 18.0, Color32::from_white_alpha(0x17));
@@ -722,7 +722,7 @@ pub fn watch_button(ui: &mut egui::Ui, watching: bool) -> egui::Response {
         .painter()
         .layout_no_wrap(text.to_owned(), FontId::proportional(13.0), color);
     let width = 10.0 + 15.0 + 6.0 + galley.size().x + 10.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
     let painter = ui.painter();
     if watching {
         painter.rect_filled(rect, 8.0, theme::BLUE);
@@ -752,7 +752,7 @@ pub fn watch_button(ui: &mut egui::Ui, watching: bool) -> egui::Response {
 pub fn checkbox(ui: &mut egui::Ui, checked: bool, text: &str, enabled: bool) -> bool {
     let mut clicked = false;
     ui.add_enabled_ui(enabled, |ui| {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());
         let painter = ui.painter();
         if response.hovered() {
             painter.rect_filled(rect, 8.0, Color32::from_white_alpha(0x0F));

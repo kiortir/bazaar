@@ -53,7 +53,7 @@ struct TokenResponseDto {
     key: String,
 }
 
-/// Участник комнаты, как его отдаёт сервис: идентификатор LiveKit, имя и состояние треков.
+/// Участник комнаты, как его отдаёт сервис: идентификатор `LiveKit`, имя и состояние треков.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ApiParticipant {
     pub identity: String,
@@ -162,7 +162,7 @@ pub fn fetch_server(link: &Link) -> Result<ServerInfo, ApiError> {
     read_json(send(response, 403, ApiError::InvalidLink)?)
 }
 
-/// Меняет секрет ссылки на токен LiveKit и ключ шифрования. Ключ только приходит:
+/// Меняет секрет ссылки на токен `LiveKit` и ключ шифрования. Ключ только приходит:
 /// в запросах клиента его нет никогда.
 pub fn fetch_token(link: &Link, room: &str, name: &str) -> Result<Fetched, ApiError> {
     let response = authorized(
@@ -198,7 +198,7 @@ fn unreadable_key(cause: impl std::fmt::Display) -> ApiError {
 /// ссылки: по нему сервис создаёт новую запись и один раз отдаёт ссылку-приглашение. Неверный
 /// секрет (401) — отдельная ошибка: организатору надо поправить поле, а не звать участников.
 pub fn create_server(base: &str, organizer_secret: &str, name: &str) -> Result<Created, ApiError> {
-    let response = authorized(ureq::post(&format!("{}/api/servers", base)), organizer_secret)
+    let response = authorized(ureq::post(&format!("{base}/api/servers")), organizer_secret)
         .send_json(serde_json::json!({ "name": name }));
     let dto: CreatedResponseDto = read_json(send(response, 401, ApiError::BadOrganizerSecret)?)?;
     Ok(Created {

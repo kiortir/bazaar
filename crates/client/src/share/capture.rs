@@ -242,7 +242,7 @@ fn publish_options(codec: VideoCodec) -> TrackPublishOptions {
         simulcast: false,
         video_encoding: Some(VideoEncoding {
             max_bitrate: MAX_BITRATE,
-            max_framerate: FRAMES_PER_SEC as f64,
+            max_framerate: f64::from(FRAMES_PER_SEC),
         }),
         ..Default::default()
     }
@@ -586,7 +586,7 @@ fn to_i420(data: &[u8], stride: u32, width: u32, height: u32) -> Option<I420Buff
     let mut full = I420Buffer::new(width, height);
     {
         let (y, u, v) = full.data_mut();
-        let chroma = (width + 1) / 2;
+        let chroma = width.div_ceil(2);
         yuv_helper::argb_to_i420(
             data,
             stride,

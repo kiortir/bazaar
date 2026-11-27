@@ -96,7 +96,7 @@ fn room_of<'a>(server: &'a StoredServer, id: &str) -> Result<&'a StoredRoom, Api
         .ok_or(ApiError::UnknownRoom)
 }
 
-/// Имя комнаты LiveKit: `<id сервера>-<id комнаты>`. Техническое: пользователь его не видит.
+/// Имя комнаты `LiveKit`: `<id сервера>-<id комнаты>`. Техническое: пользователь его не видит.
 fn livekit_room_name(server_id: &str, room_id: &str) -> String {
     format!("{server_id}-{room_id}")
 }
@@ -175,7 +175,7 @@ async fn participants(
     }))
 }
 
-/// Порядок проверок: ссылка, комната, имя, затем комната LiveKit и токен.
+/// Порядок проверок: ссылка, комната, имя, затем комната `LiveKit` и токен.
 async fn token(
     State(state): State<AppState>,
     Path(room): Path<String>,

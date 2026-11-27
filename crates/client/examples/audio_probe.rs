@@ -8,8 +8,8 @@
 //! 3. Одинакова ли пара процессов, читающих один микрофон (по RMS/пикам их захватов).
 //!
 //! Запуск: по одному процессу на участника, в одной комнате.
-//!   KIOTALK_SERVER_LINK=<ссылка на сервер> \
-//!   cargo run -p kiotalk-client --example audio_probe -- <имя> <секунды> [выкл_на_секунде] [метка] [guid_устройства] [переключить_на_секунде]
+//!   `KIOTALK_SERVER_LINK`=<ссылка на сервер> \
+//!   cargo run -p kiotalk-client --example `audio_probe` -- <имя> <секунды> [`выкл_на_секунде`] [метка] [`guid_устройства`] [`переключить_на_секунде`]
 //! Комната у сервера одна, поэтому `[метка]` только называет папку результатов.
 //! Пример: `audio_probe ЗондА 40 0 probe-24` и `audio_probe ЗондБ 40 15 probe-24`
 //! С переключением: `audio_probe ЗондА 30 x probe-24 {0.0.1.00000000}.{...} 10`
@@ -264,8 +264,8 @@ async fn join(
                 }
                 _ => {}
             },
-            _ = tokio::time::sleep_until(deadline) => break,
-            _ = async {
+            () = tokio::time::sleep_until(deadline) => break,
+            () = async {
                 match off_instant {
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending::<()>().await,
@@ -279,7 +279,7 @@ async fn join(
                     }
                 }
             }
-            _ = async {
+            () = async {
                 match switch_instant {
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending::<()>().await,
@@ -294,7 +294,7 @@ async fn join(
                     Err(error) => println!("[{name}] переключение микрофона: ОШИБКА: {error}"),
                 }
             }
-            _ = tokio::time::sleep_until(stat_next) => {
+            () = tokio::time::sleep_until(stat_next) => {
                 stat_next += Duration::from_secs(5);
                 let mut metrics = shared.lock().unwrap();
                 for (label, metric) in metrics.iter_mut() {

@@ -277,7 +277,7 @@ impl App {
 /// `%APPDATA%\kiotalk\config.toml`; на других системах — каталог настроек пользователя.
 fn settings_path() -> PathBuf {
     if cfg!(windows) {
-        let base = std::env::var_os("APPDATA").map_or_else(|| std::env::temp_dir(), PathBuf::from);
+        let base = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
         return base.join(APP_NAME).join("config.toml");
     }
     let base = match std::env::var_os("XDG_CONFIG_HOME") {

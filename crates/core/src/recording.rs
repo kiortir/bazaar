@@ -60,7 +60,7 @@ pub struct Recording {
 impl Recording {
     /// Создаёт в `parent` новую папку `<дата время> <title>` и пишет манифест
     /// со статусом `recording`. `title` — имя сервера: оно даёт папке понятное название.
-    /// `room` — техническое имя комнаты LiveKit, оно попадает только в манифест.
+    /// `room` — техническое имя комнаты `LiveKit`, оно попадает только в манифест.
     /// Время на шкале записи отсчитывается от `started_at`.
     pub fn start(parent: &Path, title: &str, room: &str, started_at: SystemTime) -> Result<Self, RecordingError> {
         let free = free_space(parent).map_err(|error| RecordingError::Folder(parent.to_path_buf(), error))?;
@@ -92,10 +92,12 @@ impl Recording {
         Ok(recording)
     }
 
+    #[must_use]
     pub fn folder(&self) -> &Path {
         &self.folder
     }
 
+    #[must_use]
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
@@ -185,7 +187,7 @@ impl Recording {
     /// Закрывает запись после ошибки. Тишина в конец не дописывается, а манифест
     /// перезаписывается на месте: на переполненном диске для временного файла может не найтись места.
     pub fn interrupt(mut self, now: Duration, reason: InterruptReason) -> Result<(), RecordingError> {
-        let tracks = self.close_tracks(|track| track.close_short());
+        let tracks = self.close_tracks(Track::close_short);
         self.manifest.status = Status::Interrupted;
         self.manifest.interrupted_reason = Some(reason);
         self.manifest.ended_at = Some(rfc3339(self.started_at + now));

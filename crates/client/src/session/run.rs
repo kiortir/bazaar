@@ -101,9 +101,9 @@ pub(crate) async fn run(
     let mut level_meter = LevelMeter::default();
     let mut level_sent = 0.0f32;
     // Ошибки тракта приходят из его задачи: захват не открылся, устройство исчезло на ходу.
-    let (tract_failed_tx, mut tract_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (tract_failed_tx, mut tract_failed_rx) = mpsc::unbounded_channel::<String>();
     // Ошибки улучшенного шумоподавления: тракт продолжает работать на RNNoise.
-    let (enhanced_failed_tx, mut enhanced_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (enhanced_failed_tx, mut enhanced_failed_rx) = mpsc::unbounded_channel::<String>();
     if microphone_on {
         if let Err(error) = set_microphone(
             &room,
@@ -705,15 +705,12 @@ pub(crate) async fn run(
                     continue;
                 }
                 let active = recording.take();
-                let (reason, folder) = match interrupted {
-                    Some(interrupted) => (interrupted.reason, interrupted.folder),
-                    None => {
-                        log::error!("писатель записи остановился без сообщения");
-                        (
-                            InterruptReason::WriteError,
-                            active.map_or_else(PathBuf::new, |recorder| recorder.folder().to_path_buf()),
-                        )
-                    }
+                let (reason, folder) = if let Some(interrupted) = interrupted { (interrupted.reason, interrupted.folder) } else {
+                    log::error!("писатель записи остановился без сообщения");
+                    (
+                        InterruptReason::WriteError,
+                        active.map_or_else(PathBuf::new, |recorder| recorder.folder().to_path_buf()),
+                    )
                 };
                 announcer.announce(Signal::Stopped);
                 let _ = tx.send(UiEvent::Recording(RecordingState::Finished(folder.clone())));
@@ -740,7 +737,7 @@ pub(crate) async fn run(
                 }
             }
             // Показывающий не вернулся за отведённое время после переподключения.
-            _ = tokio::time::sleep_until(choice_check_at.unwrap_or_else(tokio::time::Instant::now)), if choice_check_at.is_some() => {
+            () = tokio::time::sleep_until(choice_check_at.unwrap_or_else(tokio::time::Instant::now)), if choice_check_at.is_some() => {
                 choice_check_at = None;
                 if watch.reconnected(&remote_rows) {
                     stop_viewing!();

@@ -61,12 +61,14 @@ impl Link {
     }
 
     /// Собирает ссылку: её сервис показывает один раз — в ответе на создание сервера.
+    #[must_use]
     pub fn url(&self) -> String {
         format!("{}/j#s={}", self.base.trim_end_matches('/'), self.secret)
     }
 }
 
 /// Адрес сервиса ссылок: схема `http` или `https` и хвост до первого `/`, `#` или `?`.
+#[must_use]
 pub fn service_base(url: &str) -> Option<String> {
     let (scheme, rest) = url.trim().split_once("://")?;
     if scheme != "http" && scheme != "https" {

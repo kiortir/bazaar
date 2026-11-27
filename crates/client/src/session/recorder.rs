@@ -94,7 +94,7 @@ impl Recorder {
         let stranded = folder.clone();
         let writer = thread::Builder::new().name("recording".to_string()).spawn(move || {
             let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                write_loop(recording, rx, started, interrupted.clone())
+                write_loop(recording, rx, started, interrupted.clone());
             }));
             // Писатель упал: сессия должна узнать, что записи больше нет.
             if written.is_err() {
@@ -184,7 +184,7 @@ impl Recorder {
     /// Подключает запись СВОЕГО микрофона: готовые обработанные кадры тракта (`tract.rs`).
     /// Запись ведёт то, что услышали участники; фильтр выключен — те же кадры без обработки.
     /// Повторный вызов заменяет подписку: так звучит включение микрофона при идущей записи.
-    pub fn attach_local(&mut self, incoming: std::sync::mpsc::Receiver<Vec<i16>>) -> Result<(), String> {
+    pub fn attach_local(&mut self, incoming: mpsc::Receiver<Vec<i16>>) -> Result<(), String> {
         self.detach_local();
         let identity = self.local_identity.clone();
         let tx = self.tx.clone();

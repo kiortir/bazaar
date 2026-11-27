@@ -69,22 +69,19 @@ impl LinkCheck {
     /// заново. Пауза снаружи читается как `Empty` — сам текст поля хранится на экране.
     fn enter(&mut self, text: &str, now: Instant, pause: Duration) {
         self.issued = false;
-        match Link::parse(text) {
-            Ok(link) => {
-                self.link = Some(link);
-                self.deadline = Some(now + pause);
-                self.state = LinkState::Empty;
-            }
-            Err(_) => {
-                // Пробелы, как и пустое поле, — не ошибка: читать нечего и проверять нечего.
-                self.link = None;
-                self.deadline = None;
-                self.state = if text.trim().is_empty() {
-                    LinkState::Empty
-                } else {
-                    LinkState::Unreadable
-                };
-            }
+        if let Ok(link) = Link::parse(text) {
+            self.link = Some(link);
+            self.deadline = Some(now + pause);
+            self.state = LinkState::Empty;
+        } else {
+            // Пробелы, как и пустое поле, — не ошибка: читать нечего и проверять нечего.
+            self.link = None;
+            self.deadline = None;
+            self.state = if text.trim().is_empty() {
+                LinkState::Empty
+            } else {
+                LinkState::Unreadable
+            };
         }
     }
 

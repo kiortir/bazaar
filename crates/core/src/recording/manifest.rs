@@ -25,6 +25,7 @@ pub enum InterruptReason {
 
 impl InterruptReason {
     /// Причина ошибки записи: закончилось место на диске или что-то ещё.
+    #[must_use]
     pub fn of(error: &io::Error) -> Self {
         // Windows: ERROR_HANDLE_DISK_FULL и ERROR_DISK_FULL; Unix: ENOSPC.
         #[cfg(windows)]

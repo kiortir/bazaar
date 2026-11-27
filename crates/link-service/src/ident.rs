@@ -3,12 +3,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use rand::RngCore;
 
 /// 12 символов base64url: 9 случайных байт. Так рождаются идентификаторы серверов.
+#[must_use]
 pub fn random_id() -> String {
     let mut bytes = [0u8; 9];
     rand::thread_rng().fill_bytes(&mut bytes);
     B64.encode(bytes)
 }
 
+#[must_use]
 pub fn random_key() -> [u8; 32] {
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
@@ -16,13 +18,15 @@ pub fn random_key() -> [u8; 32] {
 }
 
 /// Секрет ссылки: 16 случайных байтов в base64url без заполнения — 22 символа.
+#[must_use]
 pub fn random_link_secret() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
     B64.encode(bytes)
 }
 
-/// Идентификатор участника в LiveKit: уникальный, без пробелов.
+/// Идентификатор участника в `LiveKit`: уникальный, без пробелов.
+#[must_use]
 pub fn random_identity() -> String {
     let mut bytes = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut bytes);

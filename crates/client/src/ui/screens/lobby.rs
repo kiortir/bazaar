@@ -329,12 +329,12 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
     let (microphones, outputs) = state
         .audio
         .as_mut()
-        .map_or_else(|| (Vec::new(), Vec::new()), |audio| audio.devices());
-    let level = state.audio.as_mut().map_or(0.0, |audio| audio.poll_level());
+        .map_or_else(|| (Vec::new(), Vec::new()), LobbyAudio::devices);
+    let level = state.audio.as_mut().map_or(0.0, LobbyAudio::poll_level);
     let microphone_on = state
         .audio
         .as_ref()
-        .is_some_and(crate::audio::devices::LobbyAudio::microphone_on);
+        .is_some_and(LobbyAudio::microphone_on);
     let choice = state
         .audio
         .as_ref()
@@ -375,7 +375,7 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
     });
 }
 
-/// Селект устройства — поповер со списком и галочкой у выбранного (спека 10: не ComboBox).
+/// Селект устройства — поповер со списком и галочкой у выбранного (спека 10: не `ComboBox`).
 fn device_select(
     ui: &mut egui::Ui,
     caption: &str,

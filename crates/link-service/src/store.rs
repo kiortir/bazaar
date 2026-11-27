@@ -37,15 +37,16 @@ pub trait Store: Send + Sync {
 
 /// В базе лежит не секрет ссылки, а его хеш: вернуть потерянную ссылку сервис не может,
 /// её берут у любого участника через «Пригласить по ссылке».
+#[must_use]
 pub fn link_hash(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
 }
 
+#[must_use]
 pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|passed| passed.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |passed| passed.as_secs())
 }
 
 #[cfg(test)]
