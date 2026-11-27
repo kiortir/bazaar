@@ -1,0 +1,168 @@
+//! Сцены лобби сервера (спека, раздел 6).
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crate::api::{ApiParticipant, RoomInfo};
+use crate::audio::devices::LobbyAudio;
+use crate::ui::screens::lobby::{self, Lobby, Poll};
+use crate::ui::screens::shell;
+use crate::ui::toasts::{MARGIN, Toasts};
+use crate::ui::visual::scenes::Scene;
+
+/// Тосты живут 3,6 с от момента появления, а `Instant` подделать нельзя. Ставим
+/// тосты на час вперёд от реального «сейчас»: сколько бы кадров ни гонял харнесс
+/// и сколько бы ни длился прогон на медленной машине, тосты не истекут между
+/// кадрами. Нарисованный кадр от запаса не зависит: тост, уже переживший своё
+/// появление, рисуется полностью непрозрачным (альфа успевает дойти до единицы
+/// за 160 мс анимации, а харнесс гонит кадры до остановки анимаций).
+const TOAST_HEADSTART: Duration = Duration::from_secs(3600);
+
+/// Участник комнаты — копия фикстур `mod tests` экрана («почему»: тестовые
+/// хелперы экрана наружу не видны, дублирование фикстур принято
+/// префлайт-решением).
+fn participant(identity: &str, name: &str, screen_on: bool) -> ApiParticipant {
+    ApiParticipant {
+        identity: identity.into(),
+        name: name.into(),
+        microphone_on: true,
+        screen_on,
+    }
+}
+
+/// Комната по умолчанию — как в тестах экрана.
+fn default_room() -> RoomInfo {
+    RoomInfo {
+        id: "default".into(),
+        name: "Default".into(),
+    }
+}
+
+/// Лобби для сцен без тракта — копия хелпера `lobby` из `mod tests` экрана:
+/// устройства пусты, «Микрофон выключен», уровень нулевой.
+fn lobby_state(participants: Vec<ApiParticipant>) -> Lobby {
+    Lobby {
+        server_name: "Штаб".into(),
+        room: default_room(),
+        user_name: "Дима".into(),
+        participants,
+        poll: Poll::start(Instant::now()),
+        joining: false,
+        join_error: None,
+        audio: None,
+        chrome: shell::Chrome::default(),
+        exit_notice: None,
+    }
+}
+
+/// Один кадр экрана: тот же вызов `show`, что у машины состояний окна.
+///
+/// «почему»: столбец лобби центрируется по вертикали по высоте прошлого кадра —
+/// первый кадр рисует оценку (`COLUMN_HEIGHT_GUESS`), следующий — точную. egui
+/// сам перерисовки за смену расклада не просит, и без запроса харнесс мог бы
+/// остановиться на оценочном кадре; сцена просит перерисовку, пока ключ высоты
+/// экрана меняется, поэтому эталонным становится устоявшийся кадр. Ключ тот же,
+/// что у экрана: `Id::unique` в egui 0.37 — детерминированный хеш источника.
+fn draw_screen(ui: &mut egui::Ui, state: &mut Lobby) {
+    let ctx = ui.ctx().clone();
+    let height_id = egui::Id::unique("lobby-column-height");
+    let before = ctx.data(|d| d.get_temp::<f32>(height_id));
+    let _ = lobby::show(ui, &ctx, state);
+    if before != ctx.data(|d| d.get_temp::<f32>(height_id)) {
+        ctx.request_repaint();
+    }
+}
+
+/// Пустая комната: «В комнате пока никого нет» (P1), ряд устройств без тракта.
+// «почему»: состояние вынесено из замыкания — ключ высоты экрана живёт между
+// кадрами харнесса, пересоздание состояния каждый кадр вернуло бы оценочный
+// расклад навсегда.
+fn lobby_empty_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
+    let mut state = lobby_state(Vec::new());
+    Box::new(move |ui| draw_screen(ui, &mut state))
+}
+
+/// Двое в комнате: аватары, счёт во множественном числе, гость в сайдбаре.
+// «почему»: состояние вынесено из замыкания — как у `lobby_empty`.
+fn lobby_with_two_participants_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
+    let mut state = lobby_state(vec![participant("a", "Анна", true), participant("b", "Борис", false)]);
+    Box::new(move |ui| draw_screen(ui, &mut state))
+}
+
+/// Проверка микрофона перед входом (5.2): тракт аудио лобби есть, селекты
+/// устройств привязаны к настоящим спискам, у участника включён показ экрана.
+// «почему»: состояние вынесено из замыкания — как у `lobby_empty`. Тракт
+// строится `LobbyAudio::start(false, …)` из тестов приложения (`app/tests.rs`,
+// `app_in_lobby`): §5 запрещает настоящий захват микрофона, поэтому микрофон
+// выключен и шкала уровня — в покое; при выключенном микрофоне `start` ничего
+// не спавнит, и tokio-контекст не нужен (платформенное аудио — синхронный FFI).
+fn lobby_mic_check_with_level_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
+    let mut state = Lobby::new(
+        "Штаб".into(),
+        default_room(),
+        LobbyAudio::start(false, false),
+        "Дима".into(),
+    );
+    state.participants.push(participant("a", "Анна", true));
+    Box::new(move |ui| draw_screen(ui, &mut state))
+}
+
+/// Тосты поверх лобби: «Ссылка скопирована», конец чужого показа и тост о записи
+/// с кнопкой «Перейти» (решение 23).
+// «почему»: состояние вынесено из замыкания — как у `lobby_empty`; тосты
+// ставятся один раз, `show_at` каждый кадр читает их по живому `Instant`.
+fn lobby_with_toasts_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
+    let mut state = lobby_state(vec![participant("a", "Анна", true), participant("b", "Борис", false)]);
+    let mut toasts = Toasts::default();
+    let now = Instant::now() + TOAST_HEADSTART;
+    toasts.push_at("Ссылка скопирована".to_string(), now);
+    toasts.push_at("Анна закончил(а) показ".to_string(), now);
+    // Путь в тосте — строка для отрисовки: файлы сцена не открывает (§5),
+    // кнопку «Перейти» в сцене никто не нажимает.
+    toasts.push_folder_at(
+        "Запись остановлена. Файлы: C:\\Записи\\встреча".to_string(),
+        Some(PathBuf::from("C:\\Записи\\встреча")),
+        now,
+    );
+    Box::new(move |ui| {
+        draw_screen(ui, &mut state);
+        // Тосты рисует окно последними, поверх экрана (`app/window.rs`); лобби не
+        // в комнате, поэтому отступ стопки — `MARGIN`, а не `ABOVE_DOCK`.
+        let ctx = ui.ctx().clone();
+        let _ = toasts.show_at(ui, &ctx, MARGIN);
+    })
+}
+
+pub(crate) fn inventory() -> Vec<Scene> {
+    vec![
+        Scene {
+            name: "lobby_empty",
+            ui: lobby_empty_ui,
+            allowed_overlaps: &[],
+        },
+        Scene {
+            name: "lobby_with_two_participants",
+            ui: lobby_with_two_participants_ui,
+            allowed_overlaps: &[],
+        },
+        Scene {
+            name: "lobby_mic_check_with_level",
+            ui: lobby_mic_check_with_level_ui,
+            allowed_overlaps: &[],
+        },
+        // Тосты поверх контента — намеренный слой: рисуются в отдельной области
+        // egui (Order::Foreground) с clip на весь экран, тексты панелей под ними
+        // несут clip своих панелей — правило наложений разные clip не сравнивает,
+        // allowlist не нужен (проверено прогоном).
+        //
+        // «Перейти» и текст тоста — пара из-за артефакта расклада egui: в
+        // горизонтальной обёртке галлея включает ведущее пространство от начала
+        // строки, поэтому прямоугольник галлеи кнопки накрывает строку целиком.
+        // Глифы не пересекаются (проверено прогоном: текст тоста кончается на
+        // 363.7px, глифы кнопки начинаются на 371.7px).
+        Scene {
+            name: "lobby_with_toasts",
+            ui: lobby_with_toasts_ui,
+            allowed_overlaps: &[("Запись остановлена. Файлы: C:\\Записи\\встреча", "Перейти")],
+        },
+    ]
+}
