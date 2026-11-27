@@ -5,7 +5,11 @@ use super::*;
 
 #[test]
 fn exit_questions_share_the_ask_and_name_their_confirming_button() {
-    for question in [ExitQuestion::LeaveRoom, ExitQuestion::LeaveServer, ExitQuestion::CloseWindow] {
+    for question in [
+        ExitQuestion::LeaveRoom,
+        ExitQuestion::LeaveServer,
+        ExitQuestion::CloseWindow,
+    ] {
         assert_eq!(question.ask(), "Остановить запись и выйти из комнаты?");
     }
     assert_eq!(ExitQuestion::LeaveRoom.confirm(), "Выйти");
@@ -43,9 +47,10 @@ fn draw_frame<R>(
     let drawn = shapes
         .iter()
         .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) => {
-                Some(Drawn { text: text.galley.text().to_string(), rect: egui::Rect::from_min_size(text.pos, text.galley.size()) })
-            }
+            egui::Shape::Text(text) => Some(Drawn {
+                text: text.galley.text().to_string(),
+                rect: egui::Rect::from_min_size(text.pos, text.galley.size()),
+            }),
             _ => None,
         })
         .collect();
@@ -67,7 +72,11 @@ fn text(drawn: &[Drawn], s: &str) -> bool {
 
 /// Положение текста по верхнему краю; нет текста — паника с именем.
 fn top(drawn: &[Drawn], s: &str) -> f32 {
-    drawn.iter().find(|d| d.text == s).map(|d| d.rect.top()).unwrap_or_else(|| panic!("«{s}» не нарисован"))
+    drawn
+        .iter()
+        .find(|d| d.text == s)
+        .map(|d| d.rect.top())
+        .unwrap_or_else(|| panic!("«{s}» не нарисован"))
 }
 
 fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
@@ -80,7 +89,13 @@ fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
 }
 
 fn key(key: egui::Key) -> egui::Event {
-    egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::default() }
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::default(),
+    }
 }
 #[test]
 fn exit_question_is_drawn_with_its_buttons() {
@@ -93,20 +108,31 @@ fn exit_question_is_drawn_with_its_buttons() {
         let drawn = texts_of(&ctx, |ui| {
             let _ = show_exit_question(ui.ctx(), question);
         });
-        assert!(text(&drawn, "Остановить запись и выйти из комнаты?"), "{question:?}: текст вопроса");
+        assert!(
+            text(&drawn, "Остановить запись и выйти из комнаты?"),
+            "{question:?}: текст вопроса"
+        );
         assert!(text(&drawn, confirm) && text(&drawn, "Отмена"), "{question:?}: кнопки");
     }
     // Без клика решения нет.
-    let (answer, _, _) = draw_frame(&ctx, Vec::new(), |ui| show_exit_question(ui.ctx(), ExitQuestion::LeaveRoom));
+    let (answer, _, _) = draw_frame(&ctx, Vec::new(), |ui| {
+        show_exit_question(ui.ctx(), ExitQuestion::LeaveRoom)
+    });
     assert_eq!(answer, None);
 }
 
 fn microphones() -> Vec<Device> {
-    vec![Device { id: "m1".to_string(), name: "Микрофон (Logitech USB)".to_string() }]
+    vec![Device {
+        id: "m1".to_string(),
+        name: "Микрофон (Logitech USB)".to_string(),
+    }]
 }
 
 fn outputs() -> Vec<Device> {
-    vec![Device { id: "s1".to_string(), name: "Динамики (Realtek)".to_string() }]
+    vec![Device {
+        id: "s1".to_string(),
+        name: "Динамики (Realtek)".to_string(),
+    }]
 }
 
 fn devices<'a>(microphone_on: bool, microphones: &'a [Device], outputs: &'a [Device]) -> Devices<'a> {
@@ -151,7 +177,11 @@ fn devices_texts(ctx: &egui::Context, state: Devices<'_>) -> (Vec<DialogAction>,
 fn click_devices(ctx: &egui::Context, state: Devices<'_>, label: &str) -> Vec<DialogAction> {
     let mut open = true;
     let (_, drawn) = devices_texts(ctx, state);
-    let target = drawn.iter().find(|d| d.text == label).map(|d| d.rect.center()).unwrap_or_else(|| panic!("«{label}» не нарисован"));
+    let target = drawn
+        .iter()
+        .find(|d| d.text == label)
+        .map(|d| d.rect.center())
+        .unwrap_or_else(|| panic!("«{label}» не нарисован"));
     let _ = draw_devices(ctx, state, vec![press(target, true)], &mut open);
     draw_devices(ctx, state, vec![press(target, false)], &mut open).0
 }
@@ -163,13 +193,28 @@ fn devices_popover_lists_devices_and_one_checkbox() {
     let outputs = outputs();
     let state = devices(true, &microphones, &outputs);
     let (_, drawn) = devices_texts(&ctx, state);
-    assert!(top(&drawn, "Микрофон") < top(&drawn, "Микрофон (Logitech USB)"), "список под своим заголовком");
-    assert!(top(&drawn, "Микрофон (Logitech USB)") < top(&drawn, "Уровень сигнала"), "уровень между списками");
-    assert!(top(&drawn, "Уровень сигнала") < top(&drawn, "Выход") && top(&drawn, "Выход") < top(&drawn, "Динамики (Realtek)"));
-    assert!(top(&drawn, "Динамики (Realtek)") < top(&drawn, "Улучшенное шумоподавление"), "галочка — в конце");
+    assert!(
+        top(&drawn, "Микрофон") < top(&drawn, "Микрофон (Logitech USB)"),
+        "список под своим заголовком"
+    );
+    assert!(
+        top(&drawn, "Микрофон (Logitech USB)") < top(&drawn, "Уровень сигнала"),
+        "уровень между списками"
+    );
+    assert!(
+        top(&drawn, "Уровень сигнала") < top(&drawn, "Выход")
+            && top(&drawn, "Выход") < top(&drawn, "Динамики (Realtek)")
+    );
+    assert!(
+        top(&drawn, "Динамики (Realtek)") < top(&drawn, "Улучшенное шумоподавление"),
+        "галочка — в конце"
+    );
     // Одна галочка (решение 20): отдельной «Шумоподавление» и запасных строк нет.
     assert!(!text(&drawn, "Шумоподавление"), "отдельной галочки RNNoise нет");
-    assert!(!drawn.iter().any(|d| d.text.contains("встроенное")), "запасной строки нет");
+    assert!(
+        !drawn.iter().any(|d| d.text.contains("встроенное")),
+        "запасной строки нет"
+    );
 }
 
 #[test]
@@ -184,7 +229,13 @@ fn off_microphone_disables_the_checkbox_and_names_itself() {
     // Клик по неактивной галочке ничего не переключает; у включённого микрофона — переключает.
     assert!(click_devices(&ctx, off, "Улучшенное шумоподавление").is_empty());
     let on = devices(true, &microphones, &outputs);
-    assert_eq!(click_devices(&ctx, on, "Улучшенное шумоподавление"), vec![DialogAction::ToggleEnhanced]);
+    assert_eq!(
+        click_devices(&ctx, on, "Улучшенное шумоподавление"),
+        vec![DialogAction::ToggleEnhanced]
+    );
     // Пункт списка выбирает устройство.
-    assert_eq!(click_devices(&ctx, on, "Динамики (Realtek)"), vec![DialogAction::SelectOutput("s1".to_string())]);
+    assert_eq!(
+        click_devices(&ctx, on, "Динамики (Realtek)"),
+        vec![DialogAction::SelectOutput("s1".to_string())]
+    );
 }

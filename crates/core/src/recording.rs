@@ -6,15 +6,14 @@ pub mod manifest;
 pub mod wav;
 
 use std::{
-    fs,
-    io::self,
+    fs, io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
 use crate::files::{overwrite_in_place, replace_file};
 use crate::recording::folder::{check_free_space, free_space, fresh_folder, safe_file_name};
-use crate::recording::manifest::{manifest_text, rfc3339, AudioFormat, InterruptReason, Manifest, Participant, Status};
+use crate::recording::manifest::{AudioFormat, InterruptReason, Manifest, Participant, Status, manifest_text, rfc3339};
 use crate::recording::wav::{Track, WavFile};
 
 #[cfg(test)]
@@ -78,7 +77,12 @@ impl Recording {
                 interrupted_reason: None,
                 started_at: rfc3339(started_at),
                 ended_at: None,
-                audio: AudioFormat { format: "wav", sample_rate: SAMPLE_RATE, channels: 1, bits: 16 },
+                audio: AudioFormat {
+                    format: "wav",
+                    sample_rate: SAMPLE_RATE,
+                    channels: 1,
+                    bits: 16,
+                },
                 participants: Vec::new(),
             },
             tracks: Vec::new(),
@@ -98,12 +102,7 @@ impl Recording {
 
     /// Заводит файл участника. Для того, кто уже есть в записи, ничего не меняет;
     /// вернувшийся после выхода получает новый файл и новую запись в манифесте.
-    pub fn participant_joined(
-        &mut self,
-        identity: &str,
-        name: &str,
-        now: Duration,
-    ) -> Result<(), RecordingError> {
+    pub fn participant_joined(&mut self, identity: &str, name: &str, now: Duration) -> Result<(), RecordingError> {
         if self.live_index(identity).is_some() {
             return Ok(());
         }
@@ -147,7 +146,11 @@ impl Recording {
         };
         self.tracks[index].catch_up(now)?;
         let track = &mut self.tracks[index];
-        let result = track.wav.as_mut().expect("живая дорожка держит открытый файл").append(samples);
+        let result = track
+            .wav
+            .as_mut()
+            .expect("живая дорожка держит открытый файл")
+            .append(samples);
         result.map_err(|error| track.fail(error))
     }
 
@@ -188,7 +191,9 @@ impl Recording {
         self.manifest.ended_at = Some(rfc3339(self.started_at + now));
         let path = self.manifest_path();
         let text = manifest_text(&self.manifest).map_err(|error| RecordingError::File(path.clone(), error))?;
-        overwrite_in_place(&path, &text).map_err(|error| RecordingError::File(path, error)).and(tracks)
+        overwrite_in_place(&path, &text)
+            .map_err(|error| RecordingError::File(path, error))
+            .and(tracks)
     }
 
     /// Выталкивает буферы файлов на диск: тестам нужно читать файлы до обновления заголовков.
@@ -203,7 +208,9 @@ impl Recording {
 
     /// Номер живой дорожки участника: он в комнате и файл открыт.
     fn live_index(&self, identity: &str) -> Option<usize> {
-        self.tracks.iter().position(|track| track.identity == identity && track.wav.is_some())
+        self.tracks
+            .iter()
+            .position(|track| track.identity == identity && track.wav.is_some())
     }
 
     /// Закрывает все живые дорожки; возвращается первая ошибка, остальные не мешают закрыть файлы.

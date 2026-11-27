@@ -36,8 +36,7 @@ use anyhow::Context;
 use futures_util::StreamExt;
 use kiotalk_core::link::Link;
 use livekit::e2ee::{
-    E2eeOptions,
-    EncryptionType,
+    E2eeOptions, EncryptionType,
     key_provider::{KeyProvider, KeyProviderOptions},
 };
 use livekit::prelude::*;
@@ -155,8 +154,9 @@ fn spawn_reader(label: String, stream: NativeAudioStream, wav: Wav, shared: Shar
             } else {
                 (0..frame.samples_per_channel as usize)
                     .map(|index| {
-                        let sum: i32 =
-                            (0..channels).map(|ch| i32::from(frame.data[index * channels + ch])).sum();
+                        let sum: i32 = (0..channels)
+                            .map(|ch| i32::from(frame.data[index * channels + ch]))
+                            .sum();
                         (sum / channels as i32) as i16
                     })
                     .collect()
@@ -181,7 +181,10 @@ async fn join(
     let (url, token, key) = fetch_token(name)?;
     let key_provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), key.to_vec());
     let mut options = RoomOptions::default();
-    options.encryption = Some(E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider });
+    options.encryption = Some(E2eeOptions {
+        encryption_type: EncryptionType::Gcm,
+        key_provider,
+    });
     // То же, что в session.rs с b1fb914: single-PC режим подмешивает stereo=1 в fmtp opus
     // и создаёт коллизии кодеков в BUNDLE на каждой ре-неготиации.
     options.single_peer_connection = false;
@@ -208,7 +211,10 @@ async fn join(
         .local_participant()
         .publish_track(
             LocalTrack::Audio(track.clone()),
-            TrackPublishOptions { source: TrackSource::Microphone, ..Default::default() },
+            TrackPublishOptions {
+                source: TrackSource::Microphone,
+                ..Default::default()
+            },
         )
         .await
         .context("публикация микрофона")?;
@@ -337,7 +343,10 @@ fn main() -> anyhow::Result<()> {
 
     let out_dir = PathBuf::from("target").join("audio-probe").join(&room);
     std::fs::create_dir_all(&out_dir)?;
-    println!("[{name}] комната={room} секунд={seconds} выкл_на={off_at:?} файлы={}", out_dir.display());
+    println!(
+        "[{name}] комната={room} секунд={seconds} выкл_на={off_at:?} файлы={}",
+        out_dir.display()
+    );
     println!("[{name}] говорите у микрофона и щёлкайте мышью, пока идёт прогон");
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;

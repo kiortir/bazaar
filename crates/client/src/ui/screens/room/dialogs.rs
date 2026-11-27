@@ -4,7 +4,6 @@
 //! Каждый диалог — чистая машина состояния плюс рисование: состояние хранит экран
 //! (`room_screen::Room`), машину двигают события сессии и действия пользователя.
 
-
 use crate::session::Device;
 use crate::ui::theme;
 use crate::ui::widgets::{self, check_mark, checkbox, level_bar, primary_button_on};
@@ -38,7 +37,11 @@ pub enum DialogAction {
 
 /// Подпись индикатора уровня: что он показывает.
 pub fn level_caption(microphone_on: bool) -> &'static str {
-    if microphone_on { "Уровень сигнала" } else { "Микрофон выключен" }
+    if microphone_on {
+        "Уровень сигнала"
+    } else {
+        "Микрофон выключен"
+    }
 }
 
 /// Вопрос о выходе во время записи: что именно пользователь собирается сделать (6.5).
@@ -72,7 +75,8 @@ pub(crate) fn item(ui: &mut egui::Ui, id: egui::Id, text: &str, chosen: bool) ->
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
     // Подсветка наведения с прошлого кадра: рисуется до содержимого, чтобы не закрыть текст.
     if ui.ctx().read_response(id).is_some_and(|previous| previous.hovered()) {
-        ui.painter().rect_filled(rect, 8.0, egui::Color32::from_white_alpha(0x0F));
+        ui.painter()
+            .rect_filled(rect, 8.0, egui::Color32::from_white_alpha(0x0F));
     }
     let mut row = ui.new_child(
         egui::UiBuilder::new()
@@ -93,7 +97,11 @@ pub(crate) fn item(ui: &mut egui::Ui, id: egui::Id, text: &str, chosen: bool) ->
 /// Заголовок раздела поповера: 13 px 600, вторым цветом.
 pub(crate) fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(8.0);
-    ui.label(egui::RichText::new(title).font(egui::FontId::new(13.0, theme::heavy_family())).color(theme::TEXT_SECONDARY));
+    ui.label(
+        egui::RichText::new(title)
+            .font(egui::FontId::new(13.0, theme::heavy_family()))
+            .color(theme::TEXT_SECONDARY),
+    );
     ui.add_space(2.0);
 }
 
@@ -108,7 +116,12 @@ pub fn show_devices(anchor: &egui::Response, open: &mut bool, devices: Devices<'
         .stroke(egui::Stroke::new(1.0, theme::LINE_STRONG))
         .corner_radius(14.0)
         .inner_margin(egui::Margin::same(8))
-        .shadow(egui::epaint::Shadow { offset: [0, 22], blur: 36, spread: 0, color: egui::Color32::from_black_alpha(0x8C) });
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 22],
+            blur: 36,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(0x8C),
+        });
     egui::Popup::from_response(anchor)
         .open_bool(open)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -121,20 +134,34 @@ pub fn show_devices(anchor: &egui::Response, open: &mut bool, devices: Devices<'
             section(ui, "Микрофон");
             for device in devices.microphones {
                 let chosen = devices.microphone == Some(device.id.as_str());
-                if item(ui, egui::Id::unique(("device", "microphone", &device.id)), &device.name, chosen) {
+                if item(
+                    ui,
+                    egui::Id::unique(("device", "microphone", &device.id)),
+                    &device.name,
+                    chosen,
+                ) {
                     actions.push(DialogAction::SelectMicrophone(device.id.clone()));
                 }
             }
             // Уровень сигнала своего микрофона; выключенный микрофон — пустая шкала.
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(level_caption(devices.microphone_on)).size(12.0).color(theme::TEXT_TERTIARY_RAISED));
+            ui.label(
+                egui::RichText::new(level_caption(devices.microphone_on))
+                    .size(12.0)
+                    .color(theme::TEXT_TERTIARY_RAISED),
+            );
             ui.add_space(6.0);
             level_bar(ui, devices.level, devices.microphone_on);
             ui.add_space(4.0);
             section(ui, "Выход");
             for device in devices.outputs {
                 let chosen = devices.output == Some(device.id.as_str());
-                if item(ui, egui::Id::unique(("device", "output", &device.id)), &device.name, chosen) {
+                if item(
+                    ui,
+                    egui::Id::unique(("device", "output", &device.id)),
+                    &device.name,
+                    chosen,
+                ) {
                     actions.push(DialogAction::SelectOutput(device.id.clone()));
                 }
             }
@@ -149,7 +176,6 @@ pub fn show_devices(anchor: &egui::Response, open: &mut bool, devices: Devices<'
         });
     actions
 }
-
 
 /// Рисует вопрос о выходе. `Some(true)` — подтверждено, `Some(false)` — «Отмена», фон или Esc,
 /// `None` — решения в этом кадре нет.

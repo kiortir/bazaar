@@ -1,11 +1,7 @@
 //! Цикл встречи: подключение к комнате и select-петля событий, команд и таймеров.
 //! Монолит по замыслу (conventions.md, раздел 4): все ветви петли делят состояние.
 
-use std::{
-    collections::HashSet,
-    path::PathBuf,
-    time::Instant,
-};
+use std::{collections::HashSet, path::PathBuf, time::Instant};
 
 use anyhow::Context;
 use kiotalk_core::recording::manifest::InterruptReason;
@@ -26,19 +22,18 @@ use crate::session::participants::{
 };
 use crate::session::recorder::Recorder;
 use crate::session::recording::{
-    interruption_is_current, interruption_notice, recording_stopped_notice, stop_recording, Announcer,
+    Announcer, interruption_is_current, interruption_notice, recording_stopped_notice, stop_recording,
 };
 use crate::session::screens::{frames_stalled, local_shares_screen, stop_share, sync_subscriptions};
-use crate::session::stats::{Journal, INTERVAL};
+use crate::session::stats::{INTERVAL, Journal};
 use crate::share::capture::{self, NOT_CONNECTED, ScreenShare};
 use crate::share::cursor;
 use crate::share::view::{PreviewSink, Viewer, Watch};
 
 use super::{
-    ANNOUNCE, ANNOUNCE_FLUSH, AUDIO_UNAVAILABLE, CHOICE_GRACE, CONNECTION_CONNECTED, CONNECTION_LOST,
-    CURSOR_REPAINT, DEVICES_REFRESH, JoinParams, LEVEL_TICK, MICROPHONE_UNAVAILABLE, ParticipantRow,
-    WATCH_STALL,
-    RecordingState, SessionCommand, SessionSink, Sharing, SOURCE_GONE_NOTICE, Target, UiEvent,
+    ANNOUNCE, ANNOUNCE_FLUSH, AUDIO_UNAVAILABLE, CHOICE_GRACE, CONNECTION_CONNECTED, CONNECTION_LOST, CURSOR_REPAINT,
+    DEVICES_REFRESH, JoinParams, LEVEL_TICK, MICROPHONE_UNAVAILABLE, ParticipantRow, RecordingState,
+    SOURCE_GONE_NOTICE, SessionCommand, SessionSink, Sharing, Target, UiEvent, WATCH_STALL,
 };
 
 /// Подключается к комнате и обслуживает встречу, пока не случится `End`.
@@ -50,7 +45,15 @@ pub(crate) async fn run(
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
 ) -> anyhow::Result<()> {
-    let SessionSink { events: tx, repaint, frame, screen, cursor, preview, preview_target } = sink;
+    let SessionSink {
+        events: tx,
+        repaint,
+        frame,
+        screen,
+        cursor,
+        preview,
+        preview_target,
+    } = sink;
     let key_provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), params.key);
     let mut options = RoomOptions::default();
     // Режим одного peer connection (дефолт SDK 0.12) портит переговоры: SDK подмешивает
@@ -63,7 +66,10 @@ pub(crate) async fn run(
     // а при включении проверки связь рвалась бы. Старый путь с двумя peer connections
     // (дефолт браузерных клиентов LiveKit) этих коллизий не создаёт.
     options.single_peer_connection = false;
-    options.encryption = Some(E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider });
+    options.encryption = Some(E2eeOptions {
+        encryption_type: EncryptionType::Gcm,
+        key_provider,
+    });
     let (room, mut events) = Room::connect(&params.url, &params.token, options)
         .await
         .context("не удалось подключиться к серверу")?;
@@ -99,14 +105,27 @@ pub(crate) async fn run(
     // Ошибки улучшенного шумоподавления: тракт продолжает работать на RNNoise.
     let (enhanced_failed_tx, mut enhanced_failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     if microphone_on {
-        if let Err(error) = set_microphone(&room, &mut tract, microphone.clone(), enhanced_noise_suppression, &tract_failed_tx, &enhanced_failed_tx, &mut published, true).await {
+        if let Err(error) = set_microphone(
+            &room,
+            &mut tract,
+            microphone.clone(),
+            enhanced_noise_suppression,
+            &tract_failed_tx,
+            &enhanced_failed_tx,
+            &mut published,
+            true,
+        )
+        .await
+        {
             log::warn!("микрофон: {error}");
             notices.push(MICROPHONE_UNAVAILABLE.to_string());
         }
     }
     sync_level_tap(&tract, false, &mut level_tap, &mut level_meter);
 
-    let _ = tx.send(UiEvent::Connected { room: target.room_name.clone() });
+    let _ = tx.send(UiEvent::Connected {
+        room: target.room_name.clone(),
+    });
     for notice in notices {
         let _ = tx.send(UiEvent::Notice(notice));
     }
@@ -143,8 +162,7 @@ pub(crate) async fn run(
     let (interrupted_tx, mut interrupted_rx) = mpsc::unbounded_channel();
     let announcer = Announcer::start(&room);
 
-    let mut devices_tick =
-        tokio::time::interval_at(tokio::time::Instant::now() + DEVICES_REFRESH, DEVICES_REFRESH);
+    let mut devices_tick = tokio::time::interval_at(tokio::time::Instant::now() + DEVICES_REFRESH, DEVICES_REFRESH);
     let mut announce_tick = tokio::time::interval(ANNOUNCE);
     // Журнал входящего звука: раз в INTERVAL по каждому чужому микрофону строка
     // уровня debug о потерях, джиттере и сокрытиях (спека A1).
@@ -176,7 +194,12 @@ pub(crate) async fn run(
         () => {
             if let Some(track) = sync_subscriptions(&room, &watch, &mut last_sub_signal) {
                 if viewer.is_none() {
-                    viewer = Some(Viewer::start(track, frame.clone(), screen.clone(), repaint.clone()));
+                    viewer = Some(Viewer::start(
+                        track,
+                        frame.clone(),
+                        screen.clone(),
+                        repaint.clone(),
+                    ));
                 }
             }
         };
@@ -761,7 +784,10 @@ pub(crate) async fn run(
         } else {
             // Запись закрылась до выхода: тост уходит раньше `Left`, когда окно ещё в комнате,
             // но рисуется уже в лобби — отступ тостов выбирается при отрисовке по `in_room()` (решение 23).
-            let _ = tx.send(UiEvent::NoticeFolder { text: recording_stopped_notice(&folder), folder });
+            let _ = tx.send(UiEvent::NoticeFolder {
+                text: recording_stopped_notice(&folder),
+                folder,
+            });
         }
     }
     // Показ экрана снимается до выхода из комнаты; захват останавливается вместе с показом.
@@ -811,4 +837,3 @@ fn connection_state_text(state: ConnectionState) -> &'static str {
         ConnectionState::Disconnected => "Отключено",
     }
 }
-

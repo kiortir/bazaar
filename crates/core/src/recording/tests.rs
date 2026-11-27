@@ -3,9 +3,9 @@
 
 use std::io::{Seek, SeekFrom, Write};
 
-use super::*;
 use super::folder::folder_name;
-use super::wav::{wav_header, Sink, WAV_HEADER_BYTES};
+use super::wav::{Sink, WAV_HEADER_BYTES, wav_header};
+use super::*;
 
 use std::{
     fs,
@@ -19,7 +19,11 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// Своё имя на тест: тесты идут параллельно.
 fn temp_path() -> PathBuf {
-    let unique = format!("kiotalk-recording-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let unique = format!(
+        "kiotalk-recording-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
     std::env::temp_dir().join(unique)
 }
 
@@ -105,7 +109,10 @@ struct SmallDisk {
 
 impl SmallDisk {
     fn new(capacity: usize) -> Self {
-        Self { bytes: std::io::Cursor::new(Vec::new()), capacity }
+        Self {
+            bytes: std::io::Cursor::new(Vec::new()),
+            capacity,
+        }
     }
 
     fn contents(&self) -> Vec<u8> {
@@ -115,7 +122,9 @@ impl SmallDisk {
 
 impl Write for SmallDisk {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let accepted = buf.len().min(self.capacity.saturating_sub(self.bytes.position() as usize));
+        let accepted = buf
+            .len()
+            .min(self.capacity.saturating_sub(self.bytes.position() as usize));
         if accepted == 0 {
             // Windows: ERROR_DISK_FULL; Unix: ENOSPC.
             #[cfg(windows)]
@@ -155,11 +164,19 @@ fn full_disk_leaves_header_matching_what_reached_the_disk() {
         let _ = wav.append(&[7; 480]);
     }
     let error = wav.update_header().unwrap_err();
-    assert_eq!(InterruptReason::of(&error), InterruptReason::DiskFull, "ошибка записи не проглочена");
+    assert_eq!(
+        InterruptReason::of(&error),
+        InterruptReason::DiskFull,
+        "ошибка записи не проглочена"
+    );
     assert_eq!(wav.samples, 500);
     let bytes = wav.file.get_ref().contents();
     assert_eq!(bytes.len(), WAV_HEADER_BYTES as usize + 1_000);
-    assert_eq!(&bytes[40..44], &1_000u32.to_le_bytes(), "в заголовке то, что есть на диске");
+    assert_eq!(
+        &bytes[40..44],
+        &1_000u32.to_le_bytes(),
+        "в заголовке то, что есть на диске"
+    );
 }
 
 #[test]
@@ -248,7 +265,10 @@ fn recording_needs_two_hundred_megabytes_free() {
     assert_eq!(MIN_FREE_BYTES, 200 * 1024 * 1024);
     let short = check_free_space(MIN_FREE_BYTES - 1);
     assert!(matches!(short, Err(RecordingError::NotEnoughSpace(free)) if free == MIN_FREE_BYTES - 1));
-    assert_eq!(check_free_space(MIN_FREE_BYTES).map_err(|error| error.to_string()), Ok(()));
+    assert_eq!(
+        check_free_space(MIN_FREE_BYTES).map_err(|error| error.to_string()),
+        Ok(())
+    );
     let text = RecordingError::NotEnoughSpace(MIN_FREE_BYTES - 1).to_string();
     assert_eq!(text, "на диске свободно 199 МБ, нужно не меньше 200 МБ");
 }
@@ -335,7 +355,10 @@ fn frames_of_unknown_or_left_participant_are_skipped() {
     let written = flushed_data(&mut recording, 0);
     assert_eq!(written.len(), 2 * 480_000, "файл — десять секунд тишины до выхода");
     assert!(is_silence(&written));
-    assert_eq!(recording.manifest().participants[0].left_at.as_deref(), Some("2026-11-23T12:00:10Z"));
+    assert_eq!(
+        recording.manifest().participants[0].left_at.as_deref(),
+        Some("2026-11-23T12:00:10Z")
+    );
 }
 
 #[test]
@@ -345,7 +368,11 @@ fn track_lagging_more_than_hundred_milliseconds_is_padded_with_silence() {
     recording.participant_joined("a", "Анна", millis(0)).unwrap();
     recording.write("a", &[7; 480], millis(10)).unwrap();
     recording.tick(millis(110)).unwrap();
-    assert_eq!(flushed_data(&mut recording, 0).len(), 960, "отставание ровно 100 мс — в допуске");
+    assert_eq!(
+        flushed_data(&mut recording, 0).len(),
+        960,
+        "отставание ровно 100 мс — в допуске"
+    );
     recording.tick(millis(150)).unwrap();
     let written = flushed_data(&mut recording, 0);
     assert_eq!(written.len(), 2 * 7200, "дорожка дополена до 150 мс");
@@ -367,7 +394,10 @@ fn left_participant_file_ends_at_leave_moment() {
     recording.participant_left("a", millis(10_000)).unwrap();
     assert_eq!(data_size(&path), 2 * 480_000, "файл дописан тишиной до момента выхода");
     assert_eq!(data(&path).len(), 2 * 480_000);
-    assert_eq!(manifest_of(&recording)["participants"][0]["left_at"], "2026-11-23T12:00:10Z");
+    assert_eq!(
+        manifest_of(&recording)["participants"][0]["left_at"],
+        "2026-11-23T12:00:10Z"
+    );
 }
 
 #[test]
@@ -406,7 +436,11 @@ fn finish_pads_live_tracks_and_completes_manifest() {
     let manifest_path = recording.folder().join(MANIFEST_FILE);
     recording.finish(millis(60_000), Status::Complete, None).unwrap();
     assert_eq!(data(&anna).len(), 2 * 2_880_000, "первая дорожка — до конца записи");
-    assert_eq!(data(&boris).len(), 2 * 2_640_000, "вошедший на 5-й секунде — с этого момента");
+    assert_eq!(
+        data(&boris).len(),
+        2 * 2_640_000,
+        "вошедший на 5-й секунде — с этого момента"
+    );
     assert_eq!((data_size(&anna), data_size(&boris)), (2 * 2_880_000, 2 * 2_640_000));
     let manifest: serde_json::Value = serde_json::from_slice(&read(&manifest_path)).unwrap();
     assert_eq!(manifest["status"], "complete");
@@ -455,7 +489,10 @@ fn disk_full_is_told_from_other_write_errors() {
     #[cfg(not(windows))]
     let full = io::Error::from_raw_os_error(28);
     assert_eq!(InterruptReason::of(&full), InterruptReason::DiskFull);
-    assert_eq!(InterruptReason::of(&io::Error::other("отказано в доступе")), InterruptReason::WriteError);
+    assert_eq!(
+        InterruptReason::of(&io::Error::other("отказано в доступе")),
+        InterruptReason::WriteError
+    );
 }
 
 #[test]
@@ -486,7 +523,10 @@ fn windows_reserved_names_get_a_prefix() {
 fn folder_name_has_local_time_and_clean_server_name() {
     let zone = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
     let utc = chrono::DateTime::parse_from_rfc3339("2026-11-23T09:05:00Z").unwrap();
-    assert_eq!(folder_name("Штаб/команда", &utc.with_timezone(&zone)), "2026-11-23 12.05 Штаб_команда");
+    assert_eq!(
+        folder_name("Штаб/команда", &utc.with_timezone(&zone)),
+        "2026-11-23 12.05 Штаб_команда"
+    );
 }
 
 #[test]
@@ -495,8 +535,15 @@ fn folder_is_named_after_the_server_and_manifest_after_the_livekit_room() {
     let recording = Recording::start(dir.path(), "Штаб", "Ab3xYzQwEr12-default", started()).unwrap();
     let name = recording.folder().file_name().unwrap().to_string_lossy().into_owned();
     assert!(name.ends_with(" Штаб"), "папка — по имени сервера: {name}");
-    assert!(!name.contains("default"), "технического имени комнаты в папке нет: {name}");
-    assert_eq!(recording.manifest().room, "Ab3xYzQwEr12-default", "в манифесте — техническое имя");
+    assert!(
+        !name.contains("default"),
+        "технического имени комнаты в папке нет: {name}"
+    );
+    assert_eq!(
+        recording.manifest().room,
+        "Ab3xYzQwEr12-default",
+        "в манифесте — техническое имя"
+    );
 }
 
 #[test]

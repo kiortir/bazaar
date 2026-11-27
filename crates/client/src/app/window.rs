@@ -7,9 +7,9 @@ use std::time::Instant;
 use kiotalk_core::APP_NAME;
 
 use crate::session::SessionCommand;
+use crate::ui::screens::room::RoomAction;
 use crate::ui::screens::room::dialogs::{self, ExitQuestion};
 use crate::ui::screens::room::pickers;
-use crate::ui::screens::room::RoomAction;
 use crate::ui::toasts;
 
 use super::{App, DesiredWindow, Screen, ServerView};
@@ -45,7 +45,11 @@ impl App {
                 size: (1280.0, 800.0),
                 min: (960.0, 600.0),
             },
-            _ => DesiredWindow { title: APP_NAME.to_string(), size: (760.0, 600.0), min: (760.0, 600.0) },
+            _ => DesiredWindow {
+                title: APP_NAME.to_string(),
+                size: (760.0, 600.0),
+                min: (760.0, 600.0),
+            },
         }
     }
 
@@ -109,7 +113,9 @@ impl eframe::App for App {
         let mut room_actions = Vec::new();
         match &mut self.screen {
             Screen::Servers(state) => servers_actions = crate::ui::screens::servers::show(ui, state, &self.settings),
-            Screen::Connect(state) => connect_actions = crate::ui::screens::connect::show(ui, &ctx, state, &self.settings),
+            Screen::Connect(state) => {
+                connect_actions = crate::ui::screens::connect::show(ui, &ctx, state, &self.settings)
+            }
             Screen::Server(state) => match &mut state.view {
                 ServerView::Lobby(lobby) => lobby_actions = crate::ui::screens::lobby::show(ui, &ctx, lobby),
                 ServerView::Room(view) => {
@@ -146,7 +152,11 @@ impl eframe::App for App {
             self.answer_exit(confirmed);
         }
         // Тосты — последними: поверх всего нарисованного; в комнате — над панелью управления (6.4).
-        let bottom = if self.in_room() { toasts::ABOVE_DOCK } else { toasts::MARGIN };
+        let bottom = if self.in_room() {
+            toasts::ABOVE_DOCK
+        } else {
+            toasts::MARGIN
+        };
         for folder in self.toasts.show_at(ui, &ctx, bottom) {
             open_folder(&folder);
         }

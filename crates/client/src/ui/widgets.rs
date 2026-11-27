@@ -29,7 +29,11 @@ pub fn primary_button_on(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::
 
 /// Обычная кнопка: фон поверхности, радиус 10.
 pub fn button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(WidgetText::from(text)).fill(theme::SURFACE).corner_radius(10.0))
+    ui.add(
+        egui::Button::new(WidgetText::from(text))
+            .fill(theme::SURFACE)
+            .corner_radius(10.0),
+    )
 }
 
 /// Компактная кнопка с мелким текстом 12 px.
@@ -47,13 +51,7 @@ pub fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// Поле ввода с подписью 13 px над ним; фон поля — `FIELD`, радиус 6.
-pub fn field(
-    ui: &mut egui::Ui,
-    label: &str,
-    hint: Option<&str>,
-    id_salt: &str,
-    value: &mut String,
-) -> egui::Response {
+pub fn field(ui: &mut egui::Ui, label: &str, hint: Option<&str>, id_salt: &str, value: &mut String) -> egui::Response {
     ui.label(RichText::new(label).small().color(theme::TEXT_TERTIARY));
     let response = ui.add(
         egui::TextEdit::singleline(value)
@@ -107,11 +105,22 @@ pub fn server_badge(ui: &mut egui::Ui, name: &str, size: f32) -> egui::Response 
 
 /// Аватар с кольцом говорящего (6.1). `ring` — прозрачность кольца 0…1 (`speaking_ring`);
 /// `background` — цвет поверхности вокруг: им рисуется отступ между диском и кольцом.
-pub fn avatar_ring(ui: &mut egui::Ui, name: &str, identity: &str, size: f32, ring: f32, background: Color32) -> egui::Response {
+pub fn avatar_ring(
+    ui: &mut egui::Ui,
+    name: &str,
+    identity: &str,
+    size: f32,
+    ring: f32,
+    background: Color32,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
     if ring > 0.0 {
         let painter = ui.painter();
-        painter.circle_stroke(rect.center(), size * 0.5 + 3.5, Stroke::new(3.0, theme::GREEN.gamma_multiply(ring)));
+        painter.circle_stroke(
+            rect.center(),
+            size * 0.5 + 3.5,
+            Stroke::new(3.0, theme::GREEN.gamma_multiply(ring)),
+        );
         painter.circle_stroke(rect.center(), size * 0.5 + 1.0, Stroke::new(2.0, background));
     }
     disk_at(ui.painter(), rect, name, avatar_color(identity), theme::IVORY_TEXT);
@@ -201,7 +210,10 @@ pub fn mic_off_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, colo
     painter.line(arc, stroke);
     // Ножка: от низа дуги вниз.
     painter.line_segment(
-        [egui::pos2(center.x, holder_center.y + holder_radius), egui::pos2(center.x, center.y + size * 0.4)],
+        [
+            egui::pos2(center.x, holder_center.y + holder_radius),
+            egui::pos2(center.x, center.y + size * 0.4),
+        ],
         stroke,
     );
     // Диагональная черта «выключено»: из левого верхнего угла в правый нижний.
@@ -243,8 +255,11 @@ pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a st
 
 /// Цвет аватара по identity: сумма байтов, остаток от 8; пустой identity — первый цвет.
 pub fn avatar_color(identity: &str) -> Color32 {
-    let index =
-        if identity.is_empty() { 0 } else { identity.bytes().map(usize::from).sum::<usize>() % theme::AVATAR_COLORS.len() };
+    let index = if identity.is_empty() {
+        0
+    } else {
+        identity.bytes().map(usize::from).sum::<usize>() % theme::AVATAR_COLORS.len()
+    };
     theme::AVATAR_COLORS[index]
 }
 
@@ -253,8 +268,13 @@ pub fn frame_level(samples: &[i16]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    let sum: f64 =
-        samples.iter().map(|s| { let v = f64::from(*s) / 32_768.0; v * v }).sum();
+    let sum: f64 = samples
+        .iter()
+        .map(|s| {
+            let v = f64::from(*s) / 32_768.0;
+            v * v
+        })
+        .sum();
     let rms = (sum / samples.len() as f64).sqrt();
     if rms <= 0.0 {
         return 0.0;
@@ -294,23 +314,58 @@ enum Part {
     /// Ломаная линия.
     Line(&'static [(f32, f32)]),
     /// Дуга окружности: углы в радианах от оси x, по часовой на экране (ось y вниз).
-    Arc { center: (f32, f32), radius: f32, from: f32, to: f32 },
+    Arc {
+        center: (f32, f32),
+        radius: f32,
+        from: f32,
+        to: f32,
+    },
     /// Круг: контур или залитый.
-    Circle { center: (f32, f32), radius: f32, filled: bool },
+    Circle {
+        center: (f32, f32),
+        radius: f32,
+        filled: bool,
+    },
     /// Скруглённый прямоугольник: контур или залитый.
-    Rounded { left: f32, top: f32, width: f32, height: f32, corner: f32, filled: bool },
+    Rounded {
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+        corner: f32,
+        filled: bool,
+    },
 }
 
 /// Микрофон: капсула, дуга-держатель, ножка.
 const MIC: &[Part] = &[
-    Part::Rounded { left: 9.0, top: 2.0, width: 6.0, height: 12.0, corner: 3.0, filled: false },
-    Part::Arc { center: (12.0, 12.0), radius: 7.0, from: 0.0, to: PI },
+    Part::Rounded {
+        left: 9.0,
+        top: 2.0,
+        width: 6.0,
+        height: 12.0,
+        corner: 3.0,
+        filled: false,
+    },
+    Part::Arc {
+        center: (12.0, 12.0),
+        radius: 7.0,
+        from: 0.0,
+        to: PI,
+    },
     Part::Line(&[(12.0, 19.0), (12.0, 22.0)]),
 ];
 
 /// «Показать экран»: монитор со стрелкой вверх.
 const MONITOR_UP: &[Part] = &[
-    Part::Rounded { left: 2.0, top: 3.0, width: 20.0, height: 14.0, corner: 2.0, filled: false },
+    Part::Rounded {
+        left: 2.0,
+        top: 3.0,
+        width: 20.0,
+        height: 14.0,
+        corner: 2.0,
+        filled: false,
+    },
     Part::Line(&[(9.0, 10.0), (12.0, 7.0), (15.0, 10.0)]),
     Part::Line(&[(12.0, 13.0), (12.0, 7.0)]),
     Part::Line(&[(12.0, 17.0), (12.0, 21.0)]),
@@ -319,7 +374,14 @@ const MONITOR_UP: &[Part] = &[
 
 /// «Закончить показ»: монитор с крестом.
 const MONITOR_X: &[Part] = &[
-    Part::Rounded { left: 2.0, top: 3.0, width: 20.0, height: 14.0, corner: 2.0, filled: false },
+    Part::Rounded {
+        left: 2.0,
+        top: 3.0,
+        width: 20.0,
+        height: 14.0,
+        corner: 2.0,
+        filled: false,
+    },
     Part::Line(&[(14.5, 12.5), (9.5, 7.5)]),
     Part::Line(&[(9.5, 12.5), (14.5, 7.5)]),
     Part::Line(&[(12.0, 17.0), (12.0, 21.0)]),
@@ -328,21 +390,46 @@ const MONITOR_X: &[Part] = &[
 
 /// «Смотреть»: монитор с треугольником воспроизведения.
 const MONITOR_PLAY: &[Part] = &[
-    Part::Rounded { left: 2.0, top: 3.0, width: 20.0, height: 14.0, corner: 2.0, filled: false },
+    Part::Rounded {
+        left: 2.0,
+        top: 3.0,
+        width: 20.0,
+        height: 14.0,
+        corner: 2.0,
+        filled: false,
+    },
     Part::Line(&[(10.0, 7.75), (14.8, 10.75), (10.0, 13.75), (10.0, 7.75)]),
     Part::Line(&[(12.0, 17.0), (12.0, 21.0)]),
     Part::Line(&[(8.0, 21.0), (16.0, 21.0)]),
 ];
 
 /// «Запись»: залитый круг.
-const RECORD: &[Part] = &[Part::Circle { center: (12.0, 12.0), radius: 9.0, filled: true }];
+const RECORD: &[Part] = &[Part::Circle {
+    center: (12.0, 12.0),
+    radius: 9.0,
+    filled: true,
+}];
 
 /// «Остановить запись»: залитый квадрат.
-const STOP: &[Part] = &[Part::Rounded { left: 4.0, top: 4.0, width: 16.0, height: 16.0, corner: 2.0, filled: true }];
+const STOP: &[Part] = &[Part::Rounded {
+    left: 4.0,
+    top: 4.0,
+    width: 16.0,
+    height: 16.0,
+    corner: 2.0,
+    filled: true,
+}];
 
 /// «Выйти»: дверь и стрелка.
 const LOG_OUT: &[Part] = &[
-    Part::Line(&[(9.0, 21.0), (5.0, 21.0), (3.0, 19.0), (3.0, 5.0), (5.0, 3.0), (9.0, 3.0)]),
+    Part::Line(&[
+        (9.0, 21.0),
+        (5.0, 21.0),
+        (3.0, 19.0),
+        (3.0, 5.0),
+        (5.0, 3.0),
+        (9.0, 3.0),
+    ]),
     Part::Line(&[(16.0, 17.0), (21.0, 12.0), (16.0, 7.0)]),
     Part::Line(&[(21.0, 12.0), (9.0, 12.0)]),
 ];
@@ -350,24 +437,66 @@ const LOG_OUT: &[Part] = &[
 /// «Участники»: два силуэта.
 const USERS: &[Part] = &[
     Part::Line(&[(16.0, 21.0), (16.0, 19.0)]),
-    Part::Arc { center: (12.0, 19.0), radius: 4.0, from: 0.0, to: -HALF_PI },
+    Part::Arc {
+        center: (12.0, 19.0),
+        radius: 4.0,
+        from: 0.0,
+        to: -HALF_PI,
+    },
     Part::Line(&[(12.0, 15.0), (6.0, 15.0)]),
-    Part::Arc { center: (6.0, 19.0), radius: 4.0, from: -HALF_PI, to: -PI },
+    Part::Arc {
+        center: (6.0, 19.0),
+        radius: 4.0,
+        from: -HALF_PI,
+        to: -PI,
+    },
     Part::Line(&[(2.0, 19.0), (2.0, 21.0)]),
-    Part::Circle { center: (9.0, 7.0), radius: 4.0, filled: false },
+    Part::Circle {
+        center: (9.0, 7.0),
+        radius: 4.0,
+        filled: false,
+    },
     Part::Line(&[(22.0, 21.0), (22.0, 19.0)]),
-    Part::Arc { center: (18.0, 19.0), radius: 4.0, from: 0.0, to: -HALF_PI },
+    Part::Arc {
+        center: (18.0, 19.0),
+        radius: 4.0,
+        from: 0.0,
+        to: -HALF_PI,
+    },
     Part::Line(&[(18.0, 15.0), (17.0, 15.0)]),
-    Part::Arc { center: (16.0, 7.0), radius: 4.0, from: -5.0 * PI / 12.0, to: 5.0 * PI / 12.0 },
+    Part::Arc {
+        center: (16.0, 7.0),
+        radius: 4.0,
+        from: -5.0 * PI / 12.0,
+        to: 5.0 * PI / 12.0,
+    },
 ];
 
 /// Динамик строки комнаты.
 const VOLUME: &[Part] = &[
     Part::Line(&[
-        (11.0, 19.3), (7.4, 15.8), (5.4, 15.0), (3.0, 15.0), (3.0, 9.0), (5.4, 9.0), (7.4, 8.2), (11.0, 4.7), (11.0, 19.3),
+        (11.0, 19.3),
+        (7.4, 15.8),
+        (5.4, 15.0),
+        (3.0, 15.0),
+        (3.0, 9.0),
+        (5.4, 9.0),
+        (7.4, 8.2),
+        (11.0, 4.7),
+        (11.0, 19.3),
     ]),
-    Part::Arc { center: (16.0, 12.0), radius: 3.0, from: -HALF_PI, to: HALF_PI },
-    Part::Arc { center: (13.0, 12.0), radius: 9.0, from: -PI / 4.0, to: PI / 4.0 },
+    Part::Arc {
+        center: (16.0, 12.0),
+        radius: 3.0,
+        from: -HALF_PI,
+        to: HALF_PI,
+    },
+    Part::Arc {
+        center: (13.0, 12.0),
+        radius: 9.0,
+        from: -PI / 4.0,
+        to: PI / 4.0,
+    },
 ];
 
 /// Шеврон «▾» у кнопки «Микрофон».
@@ -404,9 +533,25 @@ fn part_points(part: &Part) -> Vec<(f32, f32)> {
     };
     match part {
         Part::Line(points) => points.to_vec(),
-        Part::Arc { center, radius, from, to } => arc(*center, *radius, *from, *to),
-        Part::Circle { center, radius, filled: _ } => arc(*center, *radius, 0.0, 2.0 * PI),
-        Part::Rounded { left, top, width, height, corner, filled: _ } => {
+        Part::Arc {
+            center,
+            radius,
+            from,
+            to,
+        } => arc(*center, *radius, *from, *to),
+        Part::Circle {
+            center,
+            radius,
+            filled: _,
+        } => arc(*center, *radius, 0.0, 2.0 * PI),
+        Part::Rounded {
+            left,
+            top,
+            width,
+            height,
+            corner,
+            filled: _,
+        } => {
             let (left, top, right, bottom, corner) = (*left, *top, *left + *width, *top + *height, *corner);
             let mut points = Vec::new();
             points.extend(arc((right - corner, top + corner), corner, -HALF_PI, 0.0));
@@ -439,7 +584,12 @@ pub fn icon(painter: &egui::Painter, symbol: Icon, rect: egui::Rect, color: Colo
             Part::Line(points) => {
                 painter.line(points.iter().map(|&point| at(point)).collect::<Vec<_>>(), stroke);
             }
-            Part::Arc { center, radius, from, to } => {
+            Part::Arc {
+                center,
+                radius,
+                from,
+                to,
+            } => {
                 // Четверть дуги — восемь отрезков: контур читается как гладкий.
                 let steps = (((to - from).abs() / HALF_PI).ceil() as usize * 8).max(2);
                 let points = (0..=steps)
@@ -457,7 +607,14 @@ pub fn icon(painter: &egui::Painter, symbol: Icon, rect: egui::Rect, color: Colo
                     painter.circle_stroke(at(center), radius * scale, stroke);
                 }
             }
-            Part::Rounded { left, top, width, height, corner, filled } => {
+            Part::Rounded {
+                left,
+                top,
+                width,
+                height,
+                corner,
+                filled,
+            } => {
                 let frame = egui::Rect::from_min_size(at((left, top)), egui::vec2(width, height) * scale);
                 if filled {
                     painter.rect_filled(frame, corner * scale, color);
@@ -519,14 +676,23 @@ pub fn status_button(ui: &mut egui::Ui, symbol: Icon, text: &str, detail: Option
     let (fill, color) = tone.colors(response.hovered());
     let painter = ui.painter();
     painter.rect_filled(rect, 10.0, fill);
-    icon(painter, symbol, egui::Rect::from_min_size(rect.min + egui::vec2(14.0, 11.0), egui::vec2(18.0, 18.0)), color);
+    icon(
+        painter,
+        symbol,
+        egui::Rect::from_min_size(rect.min + egui::vec2(14.0, 11.0), egui::vec2(18.0, 18.0)),
+        color,
+    );
     let left = rect.left() + 14.0 + 18.0 + 8.0;
     let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
     painter.galley(egui::pos2(left, rect.center().y - galley.size().y * 0.5), galley, color);
     if let Some(detail) = detail {
         let faded = color.gamma_multiply(0.9);
         let galley = painter.layout_no_wrap(detail.to_owned(), font, faded);
-        painter.galley(egui::pos2(left + text_width + 8.0, rect.center().y - galley.size().y * 0.5), galley, faded);
+        painter.galley(
+            egui::pos2(left + text_width + 8.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            faded,
+        );
     }
     response
 }
@@ -539,7 +705,12 @@ pub fn icon_button(ui: &mut egui::Ui, symbol: Icon, tooltip: &str, on: bool) -> 
         ui.painter().rect_filled(rect, 18.0, Color32::from_white_alpha(0x17));
     }
     let color = if lit { theme::TEXT } else { theme::TEXT_SECONDARY };
-    icon(ui.painter(), symbol, egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)), color);
+    icon(
+        ui.painter(),
+        symbol,
+        egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)),
+        color,
+    );
     response.on_hover_text(tooltip)
 }
 
@@ -547,16 +718,32 @@ pub fn icon_button(ui: &mut egui::Ui, symbol: Icon, tooltip: &str, on: bool) -> 
 pub fn watch_button(ui: &mut egui::Ui, watching: bool) -> egui::Response {
     let text = if watching { "Смотрю" } else { "Смотреть" };
     let color = if watching { theme::INK_ON_BLUE } else { theme::BLUE_TEXT };
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(13.0), color);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(13.0), color);
     let width = 10.0 + 15.0 + 6.0 + galley.size().x + 10.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
     let painter = ui.painter();
     if watching {
         painter.rect_filled(rect, 8.0, theme::BLUE);
     }
-    painter.rect_stroke(rect, 8.0, Stroke::new(1.0, theme::BLUE.gamma_multiply(0.5)), StrokeKind::Inside);
-    icon(painter, Icon::MonitorPlay, egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 6.5), egui::vec2(15.0, 15.0)), color);
-    painter.galley(egui::pos2(rect.left() + 10.0 + 15.0 + 6.0, rect.center().y - galley.size().y * 0.5), galley, color);
+    painter.rect_stroke(
+        rect,
+        8.0,
+        Stroke::new(1.0, theme::BLUE.gamma_multiply(0.5)),
+        StrokeKind::Inside,
+    );
+    icon(
+        painter,
+        Icon::MonitorPlay,
+        egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 6.5), egui::vec2(15.0, 15.0)),
+        color,
+    );
+    painter.galley(
+        egui::pos2(rect.left() + 10.0 + 15.0 + 6.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
     response
 }
 
@@ -608,7 +795,11 @@ mod tests {
         let a = avatar_color("identity-a");
         assert_eq!(a, avatar_color("identity-a"));
         assert!(theme::AVATAR_COLORS.contains(&a), "{a:?} не из восьми пастельных");
-        assert_eq!(avatar_color(""), theme::AVATAR_COLORS[0], "пустой identity — первый цвет");
+        assert_eq!(
+            avatar_color(""),
+            theme::AVATAR_COLORS[0],
+            "пустой identity — первый цвет"
+        );
     }
 
     #[test]
@@ -630,7 +821,11 @@ mod tests {
         assert_eq!(clock(Duration::from_secs(65)), "01:05");
         assert_eq!(clock(Duration::from_secs(754)), "12:34");
         assert_eq!(clock(Duration::from_secs(3599)), "59:59");
-        assert_eq!(clock(Duration::from_secs(4520)), "75:20", "минуты идут дальше часа, как в прототипе");
+        assert_eq!(
+            clock(Duration::from_secs(4520)),
+            "75:20",
+            "минуты идут дальше часа, как в прототипе"
+        );
     }
 
     #[test]
@@ -638,23 +833,45 @@ mod tests {
         assert_eq!(Tone::Plain.colors(false), (Color32::TRANSPARENT, theme::TEXT));
         assert_eq!(Tone::Live.colors(false).1, theme::BLUE_TEXT, "показ — синий");
         assert_eq!(Tone::Record.colors(false).1, theme::RED_TEXT, "запись — красный");
-        assert_eq!(Tone::Leave.colors(false).1, theme::TEXT_SECONDARY, "выход нейтрален, пока курсор не на нём");
-        assert_eq!(Tone::Leave.colors(true).1, theme::RED_TEXT, "выход краснеет при наведении");
-        assert_eq!(Tone::Ghost.colors(true), (Color32::TRANSPARENT, theme::TEXT), "внутри группы подложку даёт группа");
+        assert_eq!(
+            Tone::Leave.colors(false).1,
+            theme::TEXT_SECONDARY,
+            "выход нейтрален, пока курсор не на нём"
+        );
+        assert_eq!(
+            Tone::Leave.colors(true).1,
+            theme::RED_TEXT,
+            "выход краснеет при наведении"
+        );
+        assert_eq!(
+            Tone::Ghost.colors(true),
+            (Color32::TRANSPARENT, theme::TEXT),
+            "внутри группы подложку даёт группа"
+        );
         assert_eq!(Tone::GhostOff.colors(false).1, theme::RED_TEXT);
     }
 
     #[test]
     fn icons_stay_inside_their_box() {
         let icons = [
-            Icon::Mic, Icon::MonitorUp, Icon::MonitorX, Icon::MonitorPlay, Icon::Record, Icon::Stop, Icon::LogOut, Icon::Users,
-            Icon::Volume, Icon::ChevronDown,
+            Icon::Mic,
+            Icon::MonitorUp,
+            Icon::MonitorX,
+            Icon::MonitorPlay,
+            Icon::Record,
+            Icon::Stop,
+            Icon::LogOut,
+            Icon::Users,
+            Icon::Volume,
+            Icon::ChevronDown,
         ];
         for icon in icons {
             let points = outline(icon);
             assert!(!points.is_empty(), "{icon:?}: контур пуст");
             assert!(
-                points.iter().all(|&(x, y)| (0.0..=ICON_BOX).contains(&x) && (0.0..=ICON_BOX).contains(&y)),
+                points
+                    .iter()
+                    .all(|&(x, y)| (0.0..=ICON_BOX).contains(&x) && (0.0..=ICON_BOX).contains(&y)),
                 "{icon:?}: точки вне поля 24×24: {points:?}"
             );
         }
@@ -676,9 +893,14 @@ mod tests {
             };
             // Прогревочный кадр: по нему узнаём, где кнопка.
             let mut target = egui::Pos2::ZERO;
-            ctx.run_ui(input.clone(), |ui| target = primary_button_on(ui, "Показывать", enabled).rect.center())
-                .drop_without_applying_deltas();
-            let frame = |events| egui::RawInput { events, ..input.clone() };
+            ctx.run_ui(input.clone(), |ui| {
+                target = primary_button_on(ui, "Показывать", enabled).rect.center()
+            })
+            .drop_without_applying_deltas();
+            let frame = |events| egui::RawInput {
+                events,
+                ..input.clone()
+            };
             ctx.run_ui(frame(vec![press(target, true)]), |ui| {
                 let _ = primary_button_on(ui, "Показывать", enabled);
             })

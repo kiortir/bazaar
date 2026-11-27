@@ -1,13 +1,14 @@
 //! Папка записи: свободное место, свежая папка и имена файлов.
 
 use std::{
-    io, path::{Path, PathBuf},
+    io,
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
 use chrono::DateTime;
 
-use super::{RecordingError, MIN_FREE_BYTES};
+use super::{MIN_FREE_BYTES, RecordingError};
 
 /// Проверяет, что на диске хватит места для начала записи.
 pub fn check_free_space(free: u64) -> Result<(), RecordingError> {
@@ -33,7 +34,13 @@ pub(crate) fn free_space(path: &Path) -> io::Result<u64> {
 pub(crate) fn fresh_folder(parent: &Path, title: &str, started_at: SystemTime) -> Result<PathBuf, RecordingError> {
     let base = folder_name(title, &chrono::DateTime::<chrono::Local>::from(started_at));
     (1..=1_000)
-        .map(|attempt| parent.join(if attempt == 1 { base.clone() } else { format!("{base} ({attempt})") }))
+        .map(|attempt| {
+            parent.join(if attempt == 1 {
+                base.clone()
+            } else {
+                format!("{base} ({attempt})")
+            })
+        })
         .find(|candidate| !candidate.exists())
         .ok_or_else(|| {
             RecordingError::Folder(
@@ -54,8 +61,8 @@ where
 /// Имя участника или сервера как имя файла: символы, недопустимые в пути, заменяются на `_`.
 pub fn safe_file_name(name: &str) -> String {
     const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
+        "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     let cleaned: String = name
         .chars()

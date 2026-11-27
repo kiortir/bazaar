@@ -58,8 +58,7 @@ const ADD_SERVER: &str = "Добавить сервер";
 const ENCRYPTION: &str = "Разговоры и экран шифруются на устройствах участников. Сервер их не видит.";
 const CHECKING: &str = "Проверяем ссылку…";
 const FORGET: &str = "Забыть";
-const FORGET_EXPLANATION: &str =
-    "Сервис не вернёт ссылку на него — её придётся попросить у участников сервера.";
+const FORGET_EXPLANATION: &str = "Сервис не вернёт ссылку на него — её придётся попросить у участников сервера.";
 const CANCEL: &str = "Отмена";
 const RETRY: &str = "Повторить";
 
@@ -129,7 +128,8 @@ fn empty_list(ui: &mut egui::Ui) -> egui::Rect {
         .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(16, 16))
         .show(ui, |ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), EMPTY_HEIGHT), egui::Sense::hover());
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), EMPTY_HEIGHT), egui::Sense::hover());
             // Расклад egui по вертикали не центрует — подпись рисуется сама, по центру рамки.
             ui.painter().text(
                 rect.center(),
@@ -144,12 +144,7 @@ fn empty_list(ui: &mut egui::Ui) -> egui::Rect {
 }
 
 /// Список серверов: видно пять строк, дальше прокрутка (5.1).
-fn server_list(
-    ui: &mut egui::Ui,
-    settings: &Settings,
-    state: &mut Servers,
-    actions: &mut Vec<ServersAction>,
-) {
+fn server_list(ui: &mut egui::Ui, settings: &Settings, state: &mut Servers, actions: &mut Vec<ServersAction>) {
     egui::ScrollArea::vertical()
         .max_height(ROW_HEIGHT * VISIBLE_ROWS as f32)
         .id_salt("servers-list")
@@ -181,7 +176,9 @@ fn server_row(ui: &mut egui::Ui, server: &RememberedServer) -> (egui::Response, 
     }
     let mut forget_clicked = false;
     let mut row_ui = ui.new_child(
-        egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     server_badge(&mut row_ui, &server.name, 26.0);
     row_ui.label(&server.name);
@@ -217,7 +214,11 @@ fn ask_forget(ui: &mut egui::Ui, server: &RememberedServer, actions: &mut Vec<Se
             egui::RichText::new(format!("Забыть сервер «{}»?", server.name))
                 .font(egui::FontId::new(18.0, theme::heavy_family())),
         );
-        ui.label(egui::RichText::new(FORGET_EXPLANATION).size(15.0).color(theme::TEXT_SECONDARY));
+        ui.label(
+            egui::RichText::new(FORGET_EXPLANATION)
+                .size(15.0)
+                .color(theme::TEXT_SECONDARY),
+        );
         ui.add_space(14.0);
         let mut forget_pressed = false;
         let mut cancel_pressed = false;
@@ -256,15 +257,21 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))),
             ..Default::default()
         };
-        ctx.run_ui(input.clone(), |ui| { let _ = show(ui, state, settings); }).drop_without_applying_deltas();
+        ctx.run_ui(input.clone(), |ui| {
+            let _ = show(ui, state, settings);
+        })
+        .drop_without_applying_deltas();
         let mut actions = Vec::new();
         let mut output = ctx.run_ui(input, |ui| actions = show(ui, state, settings));
         let shapes: Vec<_> = output.shapes.drain(..).collect();
         output.drop_without_applying_deltas();
-        let texts = shapes.iter().filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) => Some((text.galley.text().to_string(), text.pos)),
-            _ => None,
-        }).collect();
+        let texts = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_string(), text.pos)),
+                _ => None,
+            })
+            .collect();
         (actions, texts)
     }
 
@@ -292,7 +299,9 @@ mod tests {
         assert!(text("Ваши серверы"));
         assert!(text("Здесь появятся серверы, на которые вы входили."));
         assert!(text("Добавить сервер"));
-        assert!(text("Разговоры и экран шифруются на устройствах участников. Сервер их не видит."));
+        assert!(text(
+            "Разговоры и экран шифруются на устройствах участников. Сервер их не видит."
+        ));
     }
 
     #[test]
@@ -305,7 +314,10 @@ mod tests {
             assert!(texts.iter().any(|(t, _)| t == name), "{name} не нарисован");
             assert!(texts.iter().any(|(t, _)| t == "Забыть"));
         }
-        assert!(!actions.iter().any(|a| matches!(a, ServersAction::Enter(_))), "кликов в пустом кадре нет");
+        assert!(
+            !actions.iter().any(|a| matches!(a, ServersAction::Enter(_))),
+            "кликов в пустом кадре нет"
+        );
     }
 
     #[test]
@@ -315,8 +327,20 @@ mod tests {
         let link = Link::parse(URL).unwrap();
         for (status, expected) in [
             (Status::Checking, "Проверяем ссылку…"),
-            (Status::Failed { link: link.clone(), error: ApiError::InvalidLink }, "Ссылка неверна. Попросите её у участников сервера."),
-            (Status::Failed { link: link.clone(), error: ApiError::ServerUnavailable }, "Сервер недоступен"),
+            (
+                Status::Failed {
+                    link: link.clone(),
+                    error: ApiError::InvalidLink,
+                },
+                "Ссылка неверна. Попросите её у участников сервера.",
+            ),
+            (
+                Status::Failed {
+                    link: link.clone(),
+                    error: ApiError::ServerUnavailable,
+                },
+                "Сервер недоступен",
+            ),
         ] {
             let mut state = Servers { status, forget: None };
             let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
@@ -332,7 +356,11 @@ mod tests {
         state.forget = Some(settings.servers[0].clone());
         let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
         assert!(texts.iter().any(|(t, _)| t == "Забыть сервер «Штаб»?"));
-        assert!(texts.iter().any(|(t, _)| t == "Сервис не вернёт ссылку на него — её придётся попросить у участников сервера."));
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _)| t == "Сервис не вернёт ссылку на него — её придётся попросить у участников сервера.")
+        );
         assert!(texts.iter().any(|(t, _)| t == "Отмена") && texts.iter().any(|(t, _)| t == "Забыть"));
     }
 

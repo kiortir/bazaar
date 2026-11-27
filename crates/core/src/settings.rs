@@ -72,8 +72,7 @@ pub enum SettingsError {
 
 impl Settings {
     pub fn parse(text: &str) -> Result<Self, SettingsError> {
-        toml::from_str(text)
-            .map_err(|error| SettingsError::Parse(format!("файл настроек испорчен: {error}")))
+        toml::from_str(text).map_err(|error| SettingsError::Parse(format!("файл настроек испорчен: {error}")))
     }
 
     pub fn to_toml(&self) -> Result<String, SettingsError> {
@@ -92,7 +91,10 @@ impl Settings {
     /// Создаёт недостающие каталоги и перезаписывает файл целиком.
     pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
         let text = self.to_toml()?;
-        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let dir = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         fs::create_dir_all(dir).map_err(|error| SettingsError::Write(dir.to_path_buf(), error))?;
         files::replace_file(path, text.as_bytes()).map_err(|error| SettingsError::Write(path.to_path_buf(), error))
     }
@@ -101,7 +103,11 @@ impl Settings {
     /// имя в списке — то, что ответил сервис. Возвращает `true`, если список изменился.
     pub fn touch_server(&mut self, id: &str, name: &str, url: &str) -> bool {
         let known = self.servers.iter().position(|server| server.id == id);
-        let fresh = RememberedServer { id: id.to_string(), name: name.to_string(), url: url.to_string() };
+        let fresh = RememberedServer {
+            id: id.to_string(),
+            name: name.to_string(),
+            url: url.to_string(),
+        };
         if let Some(index) = known {
             if index == 0 && self.servers[0] == fresh {
                 return false;
@@ -134,7 +140,11 @@ mod tests {
 
     /// Свой каталог на тест: тесты идут параллельно.
     fn temp_path() -> PathBuf {
-        let unique = format!("kiotalk-settings-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let unique = format!(
+            "kiotalk-settings-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         std::env::temp_dir().join(unique).join("kiotalk").join("config.toml")
     }
 
@@ -144,7 +154,11 @@ mod tests {
     const URL_B: &str = "https://<service-domain>/j#s=Kl9mNopQrSt8Uv7Wx6Yz5Q";
 
     fn server(id: &str, name: &str, secret: &str) -> RememberedServer {
-        RememberedServer { id: id.to_string(), name: name.to_string(), url: format!("https://<service-domain>/j#s={secret}") }
+        RememberedServer {
+            id: id.to_string(),
+            name: name.to_string(),
+            url: format!("https://<service-domain>/j#s={secret}"),
+        }
     }
 
     fn ids(settings: &Settings) -> Vec<&str> {
@@ -167,7 +181,13 @@ mod tests {
     #[test]
     fn missing_keys_are_empty() {
         let parsed = Settings::parse("name = \"Борис\"\n").unwrap();
-        assert_eq!(parsed, Settings { name: "Борис".into(), ..Default::default() });
+        assert_eq!(
+            parsed,
+            Settings {
+                name: "Борис".into(),
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -177,14 +197,23 @@ mod tests {
 
     #[test]
     fn quotes_and_backslashes_survive_round_trip() {
-        let settings = Settings { name: "C:\\Users\\\"Анна\"".into(), ..Default::default() };
+        let settings = Settings {
+            name: "C:\\Users\\\"Анна\"".into(),
+            ..Default::default()
+        };
         assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
     }
 
     #[test]
     fn microphone_is_on_by_default_and_survives_round_trip() {
-        assert!(Settings::default().microphone_on, "по умолчанию микрофон при входе включён");
-        let settings = Settings { microphone_on: false, ..Default::default() };
+        assert!(
+            Settings::default().microphone_on,
+            "по умолчанию микрофон при входе включён"
+        );
+        let settings = Settings {
+            microphone_on: false,
+            ..Default::default()
+        };
         assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
     }
 
@@ -197,24 +226,44 @@ mod tests {
     fn old_file_with_the_noise_suppression_key_is_read_without_it() {
         // Выключателя RNNoise больше нет: ключ прежних файлов читается, но ни на что не влияет.
         let parsed = Settings::parse("name = \"Борис\"\nnoise_suppression_on = false\n").unwrap();
-        assert_eq!(parsed, Settings { name: "Борис".into(), ..Default::default() });
+        assert_eq!(
+            parsed,
+            Settings {
+                name: "Борис".into(),
+                ..Default::default()
+            }
+        );
         // По строкам файла: соседний ключ `enhanced_noise_suppression_on` содержит ту же подстроку.
         assert!(
-            !parsed.to_toml().unwrap().lines().any(|line| line.starts_with("noise_suppression_on")),
+            !parsed
+                .to_toml()
+                .unwrap()
+                .lines()
+                .any(|line| line.starts_with("noise_suppression_on")),
             "ключ больше не пишется в файл"
         );
     }
 
     #[test]
     fn enhanced_noise_suppression_is_off_by_default_and_survives_round_trip() {
-        assert!(!Settings::default().enhanced_noise_suppression_on, "по умолчанию улучшенное выключено");
-        let settings = Settings { enhanced_noise_suppression_on: true, ..Default::default() };
+        assert!(
+            !Settings::default().enhanced_noise_suppression_on,
+            "по умолчанию улучшенное выключено"
+        );
+        let settings = Settings {
+            enhanced_noise_suppression_on: true,
+            ..Default::default()
+        };
         assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
     }
 
     #[test]
     fn enhanced_noise_suppression_in_old_file_without_the_key_is_off() {
-        assert!(!Settings::parse("name = \"Борис\"\n").unwrap().enhanced_noise_suppression_on);
+        assert!(
+            !Settings::parse("name = \"Борис\"\n")
+                .unwrap()
+                .enhanced_noise_suppression_on
+        );
     }
 
     #[test]
@@ -243,7 +292,10 @@ mod tests {
         assert_eq!(ids(&settings), ["b", "a"], "последний открытый — первый");
         assert!(settings.touch_server("a", "Штаб", URL_A));
         assert_eq!(ids(&settings), ["a", "b"], "вошедший сервер встал первым");
-        assert!(!settings.touch_server("a", "Штаб", URL_A), "тот же сервер первым — список не изменился");
+        assert!(
+            !settings.touch_server("a", "Штаб", URL_A),
+            "тот же сервер первым — список не изменился"
+        );
         assert_eq!(settings.servers.len(), 2, "тот же сервер не дублируется");
     }
 

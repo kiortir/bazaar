@@ -14,9 +14,7 @@ use futures_util::StreamExt;
 use livekit::{
     prelude::*,
     webrtc::{
-        video_frame::{
-            BoxVideoFrame, I420Buffer, VideoBuffer as _, VideoFormatType, native::VideoFrameBufferExt,
-        },
+        video_frame::{BoxVideoFrame, I420Buffer, VideoBuffer as _, VideoFormatType, native::VideoFrameBufferExt},
         video_stream::native::NativeVideoStream,
     },
 };
@@ -94,7 +92,11 @@ impl LatestFrame {
             return;
         }
         let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
-        state.frame = Some(ScreenFrame { serial, source, image: Arc::new(image) });
+        state.frame = Some(ScreenFrame {
+            serial,
+            source,
+            image: Arc::new(image),
+        });
         state.last_at = Some(Instant::now());
     }
 
@@ -105,7 +107,11 @@ impl LatestFrame {
 
     /// Новейший кадр, если он не `shown` — тот, что уже в текстуре окна.
     pub fn newer(&self, shown: Option<u64>) -> Option<ScreenFrame> {
-        self.lock().frame.as_ref().filter(|frame| Some(frame.serial) != shown).cloned()
+        self.lock()
+            .frame
+            .as_ref()
+            .filter(|frame| Some(frame.serial) != shown)
+            .cloned()
     }
 
     /// Очередь пуста: показанного экрана в окне быть не должно.
@@ -116,7 +122,11 @@ impl LatestFrame {
     /// Кадров больше нет, а приёмы, запущенные до этой очистки, больше не могут их класть.
     pub fn clear(&self) {
         let mut state = self.lock();
-        *state = FrameState { generation: state.generation.wrapping_add(1), frame: None, last_at: state.last_at };
+        *state = FrameState {
+            generation: state.generation.wrapping_add(1),
+            frame: None,
+            last_at: state.last_at,
+        };
     }
 
     fn lock(&self) -> MutexGuard<'_, FrameState> {
@@ -131,7 +141,12 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn start(track: RemoteVideoTrack, frames: Arc<LatestFrame>, target: Arc<ScreenTarget>, repaint: egui::Context) -> Self {
+    pub fn start(
+        track: RemoteVideoTrack,
+        frames: Arc<LatestFrame>,
+        target: Arc<ScreenTarget>,
+        repaint: egui::Context,
+    ) -> Self {
         // Поколение фиксируется при старте: очистка очереди после него отменяет плоды этой задачи.
         let generation = frames.generation();
         // Цель прежнего показа не должна уменьшать первый кадр нового.
@@ -186,10 +201,22 @@ fn i420_to_image(buffer: &mut I420Buffer, target: Option<(u32, u32)>) -> ColorIm
     // У libwebrtc формат `ABGR` — это байты R, G, B, A в памяти: ровно их ждёт `ColorImage`.
     let mut rgba = vec![0; width * height * 4];
     if scaled == source {
-        buffer.to_argb(VideoFormatType::ABGR, &mut rgba, (width * 4) as u32, width as i32, height as i32);
+        buffer.to_argb(
+            VideoFormatType::ABGR,
+            &mut rgba,
+            (width * 4) as u32,
+            width as i32,
+            height as i32,
+        );
     } else {
         let reduced = buffer.scale(scaled.0 as i32, scaled.1 as i32);
-        reduced.to_argb(VideoFormatType::ABGR, &mut rgba, (width * 4) as u32, width as i32, height as i32);
+        reduced.to_argb(
+            VideoFormatType::ABGR,
+            &mut rgba,
+            (width * 4) as u32,
+            width as i32,
+            height as i32,
+        );
     }
     ColorImage::from_rgba_unmultiplied([width, height], &rgba)
 }
@@ -210,7 +237,12 @@ impl PreviewSink {
     pub fn new(frames: Arc<LatestFrame>, target: Arc<ScreenTarget>, repaint: egui::Context) -> Self {
         // Поколение фиксируется при старте: очистка очереди после него отменяет плоды этого показа.
         let generation = frames.generation();
-        Self { frames, generation, target, repaint }
+        Self {
+            frames,
+            generation,
+            target,
+            repaint,
+        }
     }
 
     /// Переводит кадр своего захвата для превью — только пока окно задало цель уменьшения
@@ -355,7 +387,11 @@ mod tests {
             [64, 32],
             "увеличение запрещено"
         );
-        assert_eq!(to_image(&frame(64, 32), None).expect("цели нет").1.size, [64, 32], "цели нет — как есть");
+        assert_eq!(
+            to_image(&frame(64, 32), None).expect("цели нет").1.size,
+            [64, 32],
+            "цели нет — как есть"
+        );
     }
 
     #[test]
@@ -400,7 +436,14 @@ mod tests {
         assert_eq!(image.size, [64, 32]);
         // Чёрный кадр остаётся чёрным и непрозрачным: байты кадра идут как R, G, B, A.
         assert_eq!(image.pixels.len(), 64 * 32);
-        assert!(image.pixels.iter().all(|pixel| *pixel == egui::Color32::from_rgb(0, 0, 0)), "{:?}", &image.pixels[..4]);
+        assert!(
+            image
+                .pixels
+                .iter()
+                .all(|pixel| *pixel == egui::Color32::from_rgb(0, 0, 0)),
+            "{:?}",
+            &image.pixels[..4]
+        );
     }
 
     #[test]
@@ -416,7 +459,11 @@ mod tests {
         let (_, image) = to_image(&plain_frame(64, 32, 126, 128, 128), None).expect("кадр переведён");
         for pixel in &image.pixels {
             let [r, g, b, a] = pixel.to_array();
-            assert_eq!([r, g, b, a], [128, 128, 128, 255], "серый остаётся серым и непрозрачным");
+            assert_eq!(
+                [r, g, b, a],
+                [128, 128, 128, 255],
+                "серый остаётся серым и непрозрачным"
+            );
         }
     }
 
@@ -427,7 +474,10 @@ mod tests {
         let (_, image) = to_image(&plain_frame(64, 32, 82, 90, 240), None).expect("кадр переведён");
         for pixel in &image.pixels {
             let [r, g, b, a] = pixel.to_array();
-            assert!(r > 200 && g < 60 && b < 60 && a == 255, "красный остаётся красным: [{r}, {g}, {b}, {a}]");
+            assert!(
+                r > 200 && g < 60 && b < 60 && a == 255,
+                "красный остаётся красным: [{r}, {g}, {b}, {a}]"
+            );
         }
     }
 
@@ -454,7 +504,10 @@ mod tests {
         assert!(frames.is_empty());
         // Отменённая задача заканчивает перевод кадра уже после очистки.
         frames.replace(cancelled, (2, 2), ColorImage::filled([2, 1], egui::Color32::BLACK));
-        assert!(frames.is_empty(), "кадр отменённого приёма не попадает в очищенную очередь");
+        assert!(
+            frames.is_empty(),
+            "кадр отменённого приёма не попадает в очищенную очередь"
+        );
         let current = frames.generation();
         assert_ne!(current, cancelled);
         frames.replace(current, (2, 2), ColorImage::filled([2, 1], egui::Color32::BLACK));
@@ -465,7 +518,11 @@ mod tests {
     fn idle_counts_from_the_last_real_frame_and_survives_clear() {
         let frames = LatestFrame::default();
         assert_eq!(frames.idle(), None, "кадров ещё не было вовсе");
-        frames.replace(frames.generation(), (4, 4), ColorImage::from_rgba_unmultiplied([4, 4], &vec![128u8; 4 * 4 * 4]));
+        frames.replace(
+            frames.generation(),
+            (4, 4),
+            ColorImage::from_rgba_unmultiplied([4, 4], &vec![128u8; 4 * 4 * 4]),
+        );
         let idle = frames.idle().expect("кадр был");
         assert!(idle < Duration::from_secs(1), "отметка свежего кадра: {idle:?}");
         // Очистка не сбрасывает отметку: сторож застоя должен видеть паузу приёма и
@@ -484,12 +541,23 @@ mod tests {
         target.set(Some((32, 16)));
         sink.publish(&mut I420Buffer::new_black(64, 32));
         let frame = frames.newer(None).expect("кадр превью");
-        assert_eq!(frame.source, (64, 32), "исходный размер несётся отдельно от изображения");
-        assert_eq!((frame.image.size[0], frame.image.size[1]), (32, 16), "кадр уменьшен до цели");
+        assert_eq!(
+            frame.source,
+            (64, 32),
+            "исходный размер несётся отдельно от изображения"
+        );
+        assert_eq!(
+            (frame.image.size[0], frame.image.size[1]),
+            (32, 16),
+            "кадр уменьшен до цели"
+        );
         // Очистка очереди меняет поколение: кадры этого показа больше не попадают в очередь.
         frames.clear();
         sink.publish(&mut I420Buffer::new_black(64, 32));
-        assert!(frames.is_empty(), "кадр закончившегося показа не попадает в очищенную очередь");
+        assert!(
+            frames.is_empty(),
+            "кадр закончившегося показа не попадает в очищенную очередь"
+        );
     }
 
     #[test]
@@ -497,10 +565,16 @@ mod tests {
         let participants = [row("a", true), row("b", false)];
         let mut watch = Watch::default();
         assert!(!watch.choose(None, &participants), "«Ничего» уже выбрано");
-        assert!(!watch.choose(Some("b".to_string()), &participants), "не показывает: остаётся «Ничего»");
+        assert!(
+            !watch.choose(Some("b".to_string()), &participants),
+            "не показывает: остаётся «Ничего»"
+        );
         assert_eq!(watch.identity(), None);
         assert!(watch.choose(Some("a".to_string()), &participants));
-        assert!(watch.choose(Some("b".to_string()), &participants), "выбранный перестал показывать: сброс на «Ничего»");
+        assert!(
+            watch.choose(Some("b".to_string()), &participants),
+            "выбранный перестал показывать: сброс на «Ничего»"
+        );
         assert_eq!(watch.identity(), None);
         assert!(watch.choose(Some("a".to_string()), &participants));
         assert_eq!(watch.identity(), Some("a"));
@@ -533,7 +607,10 @@ mod tests {
         watch.choose(Some("a".to_string()), &participants);
         assert!(!watch.reconnected(&participants), "показывающий вернулся с экраном");
         assert_eq!(watch.identity(), Some("a"));
-        assert!(watch.reconnected(&[row("a", false), row("b", true)]), "экран не вернулся: сброс");
+        assert!(
+            watch.reconnected(&[row("a", false), row("b", true)]),
+            "экран не вернулся: сброс"
+        );
         assert_eq!(watch.identity(), None);
         assert!(!watch.reconnected(&[]), "выбора уже нет");
     }

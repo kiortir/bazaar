@@ -1,5 +1,5 @@
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use rand::RngCore;
 
 /// 12 символов base64url: 9 случайных байт. Так рождаются идентификаторы серверов.
@@ -35,7 +35,8 @@ mod tests {
     use kiotalk_core::link::{Link, SECRET_LEN};
 
     fn is_base64url(text: &str) -> bool {
-        text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        text.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     }
 
     #[test]

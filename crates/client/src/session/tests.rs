@@ -1,246 +1,327 @@
 //! Тесты сессии: проводка событий, участники, устройства, подписки, запись.
-    use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, path::Path};
 
-    use livekit::prelude::{DisconnectReason, TrackSource};
+use livekit::prelude::{DisconnectReason, TrackSource};
 
-    use super::*;
-    use super::devices::devices_event;
-    use super::microphone::{drain_level, level_tap_follows, microphone_publish_options};
-    use super::participants::{codec_name, participants_event, set_microphone_state, set_screen_state, upsert_row};
-    use super::recording::{interruption_is_current, interruption_notice, recording_stopped_notice};
-    use super::run::{disconnected_end, End};
-    use super::screens::{frames_stalled, subscription_signal_allowed};
-    use crate::api::ApiError;
-    use crate::audio::devices::LevelMeter;
-    use kiotalk_core::recording::manifest::InterruptReason;
+use super::devices::devices_event;
+use super::microphone::{drain_level, level_tap_follows, microphone_publish_options};
+use super::participants::{codec_name, participants_event, set_microphone_state, set_screen_state, upsert_row};
+use super::recording::{interruption_is_current, interruption_notice, recording_stopped_notice};
+use super::run::{End, disconnected_end};
+use super::screens::{frames_stalled, subscription_signal_allowed};
+use super::*;
+use crate::api::ApiError;
+use crate::audio::devices::LevelMeter;
+use kiotalk_core::recording::manifest::InterruptReason;
 
-    fn row(identity: &str, name: &str) -> ParticipantRow {
-        ParticipantRow {
-            identity: identity.to_string(),
-            name: name.to_string(),
-            is_self: false,
-            speaking: false,
-            microphone_on: false,
-            screen_on: false,
-            screen_codec: String::new(),
-        }
+fn row(identity: &str, name: &str) -> ParticipantRow {
+    ParticipantRow {
+        identity: identity.to_string(),
+        name: name.to_string(),
+        is_self: false,
+        speaking: false,
+        microphone_on: false,
+        screen_on: false,
+        screen_codec: String::new(),
     }
+}
 
-    fn device(id: &str, name: &str) -> Device {
-        Device { id: id.to_string(), name: name.to_string() }
+fn device(id: &str, name: &str) -> Device {
+    Device {
+        id: id.to_string(),
+        name: name.to_string(),
     }
+}
 
-    #[test]
-    fn join_errors_name_their_texts_and_retryability() {
-        assert_eq!(JoinError::Unavailable.text(), "Сервер недоступен");
-        assert!(JoinError::Unavailable.retryable());
-        assert_eq!(
-            JoinError::InvalidLink.text(),
-            "Ссылка неверна. Попросите её у участников сервера."
-        );
-        assert!(!JoinError::InvalidLink.retryable(), "по ссылке повторять нечего");
-        assert_eq!(JoinError::Handshake("тик".into()).text(), "Не удалось войти в комнату: тик");
-        assert!(JoinError::Handshake("тик".into()).retryable());
-        assert_eq!(JoinError::Status(500).text(), "Сервер вернул ошибку 500");
-        assert!(JoinError::Status(400).retryable()); // «как сейчас»: прочие коды тоже дают «Повторить»
-    }
+#[test]
+fn join_errors_name_their_texts_and_retryability() {
+    assert_eq!(JoinError::Unavailable.text(), "Сервер недоступен");
+    assert!(JoinError::Unavailable.retryable());
+    assert_eq!(
+        JoinError::InvalidLink.text(),
+        "Ссылка неверна. Попросите её у участников сервера."
+    );
+    assert!(!JoinError::InvalidLink.retryable(), "по ссылке повторять нечего");
+    assert_eq!(
+        JoinError::Handshake("тик".into()).text(),
+        "Не удалось войти в комнату: тик"
+    );
+    assert!(JoinError::Handshake("тик".into()).retryable());
+    assert_eq!(JoinError::Status(500).text(), "Сервер вернул ошибку 500");
+    assert!(JoinError::Status(400).retryable()); // «как сейчас»: прочие коды тоже дают «Повторить»
+}
 
-    #[test]
-    fn api_errors_map_to_join_errors() {
-        assert_eq!(JoinError::from_api(ApiError::InvalidLink), JoinError::InvalidLink);
-        assert_eq!(JoinError::from_api(ApiError::ServerUnavailable), JoinError::Unavailable);
-        assert_eq!(JoinError::from_api(ApiError::UnexpectedStatus(404)), JoinError::Status(404));
-        assert_eq!(
-            JoinError::from_api(ApiError::BadResponse),
-            JoinError::Handshake("сервис вернул нечитаемый ответ".into())
-        );
-    }
+#[test]
+fn api_errors_map_to_join_errors() {
+    assert_eq!(JoinError::from_api(ApiError::InvalidLink), JoinError::InvalidLink);
+    assert_eq!(JoinError::from_api(ApiError::ServerUnavailable), JoinError::Unavailable);
+    assert_eq!(
+        JoinError::from_api(ApiError::UnexpectedStatus(404)),
+        JoinError::Status(404)
+    );
+    assert_eq!(
+        JoinError::from_api(ApiError::BadResponse),
+        JoinError::Handshake("сервис вернул нечитаемый ответ".into())
+    );
+}
 
-    #[test]
-    fn self_comes_first_and_others_are_sorted_by_name() {
-        let remotes = vec![row("b", "Вера"), row("a", "Анна"), row("c", "Борис")];
-        let UiEvent::Participants(rows) = participants_event("me", "Я", true, &HashSet::new(), &remotes) else {
-            panic!("ожидался список участников");
-        };
-        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
-        assert_eq!(names, ["Я", "Анна", "Борис", "Вера"]);
-        assert!(rows[0].is_self && rows[0].microphone_on);
-        assert!(rows[1..].iter().all(|row| !row.is_self && !row.microphone_on));
-    }
+#[test]
+fn self_comes_first_and_others_are_sorted_by_name() {
+    let remotes = vec![row("b", "Вера"), row("a", "Анна"), row("c", "Борис")];
+    let UiEvent::Participants(rows) = participants_event("me", "Я", true, &HashSet::new(), &remotes) else {
+        panic!("ожидался список участников");
+    };
+    let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["Я", "Анна", "Борис", "Вера"]);
+    assert!(rows[0].is_self && rows[0].microphone_on);
+    assert!(rows[1..].iter().all(|row| !row.is_self && !row.microphone_on));
+}
 
-    #[test]
-    fn speaking_marks_only_listed_identities() {
-        let remotes = vec![row("a", "Анна"), row("b", "Борис")];
-        let speaking: HashSet<String> = ["me".to_string(), "b".to_string()].into_iter().collect();
-        let UiEvent::Participants(rows) = participants_event("me", "Я", false, &speaking, &remotes) else {
-            panic!("ожидался список участников");
-        };
-        assert_eq!(rows.iter().map(|row| row.speaking).collect::<Vec<_>>(), [true, false, true]);
-    }
+#[test]
+fn speaking_marks_only_listed_identities() {
+    let remotes = vec![row("a", "Анна"), row("b", "Борис")];
+    let speaking: HashSet<String> = ["me".to_string(), "b".to_string()].into_iter().collect();
+    let UiEvent::Participants(rows) = participants_event("me", "Я", false, &speaking, &remotes) else {
+        panic!("ожидался список участников");
+    };
+    assert_eq!(
+        rows.iter().map(|row| row.speaking).collect::<Vec<_>>(),
+        [true, false, true]
+    );
+}
 
-    #[test]
-    fn upsert_adds_new_and_renames_known_participant() {
-        let mut rows = Vec::new();
-        upsert_row(&mut rows, "a", "Анна");
-        upsert_row(&mut rows, "a", "Анна Петрова");
-        upsert_row(&mut rows, "b", "Борис");
-        let names: Vec<(&str, &str)> = rows.iter().map(|row| (row.identity.as_str(), row.name.as_str())).collect();
-        assert_eq!(names, [("a", "Анна Петрова"), ("b", "Борис")]);
-    }
+#[test]
+fn upsert_adds_new_and_renames_known_participant() {
+    let mut rows = Vec::new();
+    upsert_row(&mut rows, "a", "Анна");
+    upsert_row(&mut rows, "a", "Анна Петрова");
+    upsert_row(&mut rows, "b", "Борис");
+    let names: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.identity.as_str(), row.name.as_str()))
+        .collect();
+    assert_eq!(names, [("a", "Анна Петрова"), ("b", "Борис")]);
+}
 
-    #[test]
-    fn microphone_state_follows_only_microphone_publications() {
-        let mut rows = vec![row("a", "Анна")];
-        set_microphone_state(&mut rows, "a", TrackSource::Screenshare, true);
-        assert!(!rows[0].microphone_on);
-        set_microphone_state(&mut rows, "a", TrackSource::Microphone, true);
-        assert!(rows[0].microphone_on);
-        set_microphone_state(&mut rows, "a", TrackSource::Microphone, false);
-        assert!(!rows[0].microphone_on);
-    }
+#[test]
+fn microphone_state_follows_only_microphone_publications() {
+    let mut rows = vec![row("a", "Анна")];
+    set_microphone_state(&mut rows, "a", TrackSource::Screenshare, true);
+    assert!(!rows[0].microphone_on);
+    set_microphone_state(&mut rows, "a", TrackSource::Microphone, true);
+    assert!(rows[0].microphone_on);
+    set_microphone_state(&mut rows, "a", TrackSource::Microphone, false);
+    assert!(!rows[0].microphone_on);
+}
 
-    #[test]
-    fn microphone_publish_options_match_the_specification() {
-        let options = microphone_publish_options();
-        assert_eq!(options.source, TrackSource::Microphone);
-        assert!(!options.dtx, "DTX выключен: фраза после паузы кодируется с самого начала");
-        let encoding = options.audio_encoding.expect("битрейт задан явно");
-        assert_eq!(encoding.max_bitrate, 64_000, "потолок 64 кбит/с — запас на шум микрофона");
-    }
+#[test]
+fn microphone_publish_options_match_the_specification() {
+    let options = microphone_publish_options();
+    assert_eq!(options.source, TrackSource::Microphone);
+    assert!(
+        !options.dtx,
+        "DTX выключен: фраза после паузы кодируется с самого начала"
+    );
+    let encoding = options.audio_encoding.expect("битрейт задан явно");
+    assert_eq!(
+        encoding.max_bitrate, 64_000,
+        "потолок 64 кбит/с — запас на шум микрофона"
+    );
+}
 
-    #[test]
-    fn screen_state_names_the_codec_and_clears_with_the_publication() {
-        let mut rows = vec![row("a", "Анна")];
-        set_screen_state(&mut rows, "a", Some("VP9"));
-        assert!(rows[0].screen_on);
-        assert_eq!(rows[0].screen_codec, "VP9");
-        set_screen_state(&mut rows, "a", None);
-        assert!(!rows[0].screen_on);
-        assert_eq!(rows[0].screen_codec, "");
-        // Неизвестному участнику состояние не заводится.
-        set_screen_state(&mut rows, "b", Some("VP8"));
-        assert_eq!(rows.len(), 1);
-    }
+#[test]
+fn screen_state_names_the_codec_and_clears_with_the_publication() {
+    let mut rows = vec![row("a", "Анна")];
+    set_screen_state(&mut rows, "a", Some("VP9"));
+    assert!(rows[0].screen_on);
+    assert_eq!(rows[0].screen_codec, "VP9");
+    set_screen_state(&mut rows, "a", None);
+    assert!(!rows[0].screen_on);
+    assert_eq!(rows[0].screen_codec, "");
+    // Неизвестному участнику состояние не заводится.
+    set_screen_state(&mut rows, "b", Some("VP8"));
+    assert_eq!(rows.len(), 1);
+}
 
-    #[test]
-    fn codec_name_is_cut_from_the_mime_type() {
-        assert_eq!(codec_name("video/VP8"), "VP8");
-        assert_eq!(codec_name("video/rtx"), "rtx");
-        assert_eq!(codec_name("VP8"), "VP8");
-    }
+#[test]
+fn codec_name_is_cut_from_the_mime_type() {
+    assert_eq!(codec_name("video/VP8"), "VP8");
+    assert_eq!(codec_name("video/rtx"), "rtx");
+    assert_eq!(codec_name("VP8"), "VP8");
+}
 
-    #[test]
-    fn subscription_signal_is_sent_at_most_once_per_spacing() {
-        let spacing = Duration::from_secs(1);
-        assert!(subscription_signal_allowed(None, spacing), "первый сигнал всегда можно");
-        assert!(!subscription_signal_allowed(Some(Duration::from_millis(200)), spacing), "сигнал ушёл мгновение назад: встречный запрос откладывается до тика");
-        assert!(subscription_signal_allowed(Some(Duration::from_millis(1200)), spacing), "с прошлого сигнала достаточно времени");
-    }
+#[test]
+fn subscription_signal_is_sent_at_most_once_per_spacing() {
+    let spacing = Duration::from_secs(1);
+    assert!(subscription_signal_allowed(None, spacing), "первый сигнал всегда можно");
+    assert!(
+        !subscription_signal_allowed(Some(Duration::from_millis(200)), spacing),
+        "сигнал ушёл мгновение назад: встречный запрос откладывается до тика"
+    );
+    assert!(
+        subscription_signal_allowed(Some(Duration::from_millis(1200)), spacing),
+        "с прошлого сигнала достаточно времени"
+    );
+}
 
-    #[test]
-    fn screen_frames_stall_is_detected_only_while_watching_live() {
-        let stall = Duration::from_secs(10);
-        assert!(!frames_stalled(None, true, stall), "кадров не было вовсе: это обычное ожидание первого кадра");
-        assert!(!frames_stalled(Some(Duration::from_secs(3)), true, stall), "кадры идут недавно");
-        assert!(frames_stalled(Some(Duration::from_secs(11)), true, stall), "кадры встали: журнал предупреждает");
-        assert!(!frames_stalled(Some(Duration::from_secs(11)), false, stall), "живой показ не смотрят: сторож молчит");
-    }
+#[test]
+fn screen_frames_stall_is_detected_only_while_watching_live() {
+    let stall = Duration::from_secs(10);
+    assert!(
+        !frames_stalled(None, true, stall),
+        "кадров не было вовсе: это обычное ожидание первого кадра"
+    );
+    assert!(
+        !frames_stalled(Some(Duration::from_secs(3)), true, stall),
+        "кадры идут недавно"
+    );
+    assert!(
+        frames_stalled(Some(Duration::from_secs(11)), true, stall),
+        "кадры встали: журнал предупреждает"
+    );
+    assert!(
+        !frames_stalled(Some(Duration::from_secs(11)), false, stall),
+        "живой показ не смотрят: сторож молчит"
+    );
+}
 
-    #[test]
-    fn selected_device_missing_from_list_is_reset_to_default() {
-        let lists = (vec![device("m1", "Микрофон")], vec![device("s1", "Динамики"), device("s2", "Наушники")]);
-        let UiEvent::Devices { microphone, output, .. } = devices_event(&lists, Some("gone"), Some("s2")) else {
-            panic!("ожидался список устройств");
-        };
-        assert_eq!(microphone, None);
-        assert_eq!(output, Some("s2".to_string()));
-    }
+#[test]
+fn selected_device_missing_from_list_is_reset_to_default() {
+    let lists = (
+        vec![device("m1", "Микрофон")],
+        vec![device("s1", "Динамики"), device("s2", "Наушники")],
+    );
+    let UiEvent::Devices { microphone, output, .. } = devices_event(&lists, Some("gone"), Some("s2")) else {
+        panic!("ожидался список устройств");
+    };
+    assert_eq!(microphone, None);
+    assert_eq!(output, Some("s2".to_string()));
+}
 
-    #[test]
-    fn late_interruption_of_previous_recording_is_recognised() {
-        let current = Path::new("C:/Записи/2026-11-24 12.00 room");
-        assert!(interruption_is_current(current, Some(current)), "обрыв идущей записи");
-        assert!(interruption_is_current(current, None), "записи нет: сообщение относится к последней");
-        assert!(!interruption_is_current(Path::new("C:/Записи/прежняя"), Some(current)));
-    }
+#[test]
+fn late_interruption_of_previous_recording_is_recognised() {
+    let current = Path::new("C:/Записи/2026-11-24 12.00 room");
+    assert!(interruption_is_current(current, Some(current)), "обрыв идущей записи");
+    assert!(
+        interruption_is_current(current, None),
+        "записи нет: сообщение относится к последней"
+    );
+    assert!(!interruption_is_current(Path::new("C:/Записи/прежняя"), Some(current)));
+}
 
-    #[test]
-    fn interruption_notice_names_the_reason_and_the_folder() {
-        let folder = PathBuf::from("C:/Записи/встреча");
-        assert_eq!(
-            interruption_notice(InterruptReason::DiskFull, &folder),
-            "Запись остановлена: закончилось место на диске. Файлы: C:/Записи/встреча"
-        );
-        assert_eq!(
-            interruption_notice(InterruptReason::WriteError, &folder),
-            "Запись остановлена: ошибка записи. Файлы: C:/Записи/встреча"
-        );
-    }
+#[test]
+fn interruption_notice_names_the_reason_and_the_folder() {
+    let folder = PathBuf::from("C:/Записи/встреча");
+    assert_eq!(
+        interruption_notice(InterruptReason::DiskFull, &folder),
+        "Запись остановлена: закончилось место на диске. Файлы: C:/Записи/встреча"
+    );
+    assert_eq!(
+        interruption_notice(InterruptReason::WriteError, &folder),
+        "Запись остановлена: ошибка записи. Файлы: C:/Записи/встреча"
+    );
+}
 
-    #[test]
-    fn level_follows_the_tap_and_decays_without_frames() {
-        let (frames, tap) = std::sync::mpsc::channel();
-        let mut meter = LevelMeter::default();
-        assert_eq!(drain_level(Some(&tap), &mut meter), 0.0, "кадров нет — ноль");
-        let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
-        frames.send(loud).unwrap();
-        assert!(drain_level(Some(&tap), &mut meter) > 0.9, "громкий кадр поднимает уровень");
-        let level = (0..200).map(|_| drain_level(Some(&tap), &mut meter)).last().expect("200 опросов");
-        assert_eq!(level, 0.0, "без кадров уровень спадает до нуля, а не замирает");
-        assert_eq!(drain_level(None, &mut LevelMeter::default()), 0.0, "тапа нет — микрофон выключен");
-    }
+#[test]
+fn level_follows_the_tap_and_decays_without_frames() {
+    let (frames, tap) = std::sync::mpsc::channel();
+    let mut meter = LevelMeter::default();
+    assert_eq!(drain_level(Some(&tap), &mut meter), 0.0, "кадров нет — ноль");
+    let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
+    frames.send(loud).unwrap();
+    assert!(
+        drain_level(Some(&tap), &mut meter) > 0.9,
+        "громкий кадр поднимает уровень"
+    );
+    let level = (0..200)
+        .map(|_| drain_level(Some(&tap), &mut meter))
+        .last()
+        .expect("200 опросов");
+    assert_eq!(level, 0.0, "без кадров уровень спадает до нуля, а не замирает");
+    assert_eq!(
+        drain_level(None, &mut LevelMeter::default()),
+        0.0,
+        "тапа нет — микрофон выключен"
+    );
+}
 
-    #[test]
-    fn replaced_tract_reopens_the_tap_while_the_old_one_is_set() {
-        // Републикация микрофона после снятия: старый тракт брошен (отправитель его тапа умер),
-        // но тап в `Some` — синхронизация обязана переоткрыть его у нового тракта.
-        let (old_frames, old_tap) = std::sync::mpsc::channel::<Vec<i16>>();
-        drop(old_frames);
-        let mut tap = Some(old_tap);
-        let mut meter = LevelMeter::default();
-        let (new_frames, new_tap) = std::sync::mpsc::channel::<Vec<i16>>();
-        level_tap_follows(true, true, &mut tap, &mut meter, || new_tap);
-        let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
-        new_frames.send(loud).unwrap();
-        assert!(drain_level(tap.as_ref(), &mut meter) > 0.9, "новый тап приносит кадры нового тракта");
-    }
+#[test]
+fn replaced_tract_reopens_the_tap_while_the_old_one_is_set() {
+    // Републикация микрофона после снятия: старый тракт брошен (отправитель его тапа умер),
+    // но тап в `Some` — синхронизация обязана переоткрыть его у нового тракта.
+    let (old_frames, old_tap) = std::sync::mpsc::channel::<Vec<i16>>();
+    drop(old_frames);
+    let mut tap = Some(old_tap);
+    let mut meter = LevelMeter::default();
+    let (new_frames, new_tap) = std::sync::mpsc::channel::<Vec<i16>>();
+    level_tap_follows(true, true, &mut tap, &mut meter, || new_tap);
+    let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
+    new_frames.send(loud).unwrap();
+    assert!(
+        drain_level(tap.as_ref(), &mut meter) > 0.9,
+        "новый тап приносит кадры нового тракта"
+    );
+}
 
-    #[test]
-    fn unchanged_tract_keeps_its_tap() {
-        // Без замены живой тап остаётся: новый не открывается.
-        let (frames, tap_rx) = std::sync::mpsc::channel::<Vec<i16>>();
-        let mut tap = Some(tap_rx);
-        let mut meter = LevelMeter::default();
-        level_tap_follows(true, false, &mut tap, &mut meter, || panic!("живой тап не переоткрывается"));
-        frames.send(vec![0i16; 480]).unwrap();
-        assert_eq!(drain_level(tap.as_ref(), &mut meter), 0.0, "кадр тишины — уровень нулевой, тап прежний");
-    }
+#[test]
+fn unchanged_tract_keeps_its_tap() {
+    // Без замены живой тап остаётся: новый не открывается.
+    let (frames, tap_rx) = std::sync::mpsc::channel::<Vec<i16>>();
+    let mut tap = Some(tap_rx);
+    let mut meter = LevelMeter::default();
+    level_tap_follows(true, false, &mut tap, &mut meter, || {
+        panic!("живой тап не переоткрывается")
+    });
+    frames.send(vec![0i16; 480]).unwrap();
+    assert_eq!(
+        drain_level(tap.as_ref(), &mut meter),
+        0.0,
+        "кадр тишины — уровень нулевой, тап прежний"
+    );
+}
 
-    #[test]
-    fn recording_and_share_notices_read_as_in_the_spec() {
-        assert_eq!(
-            recording_stopped_notice(Path::new("C:/Записи/встреча")),
-            "Запись остановлена. Файлы: C:/Записи/встреча"
-        );
-        assert_eq!(MICROPHONE_UNAVAILABLE, "Микрофон недоступен: вы в комнате без микрофона");
-        assert_eq!(SOURCE_GONE_NOTICE, "Показ остановлен: источник исчез");
-    }
+#[test]
+fn recording_and_share_notices_read_as_in_the_spec() {
+    assert_eq!(
+        recording_stopped_notice(Path::new("C:/Записи/встреча")),
+        "Запись остановлена. Файлы: C:/Записи/встреча"
+    );
+    assert_eq!(
+        MICROPHONE_UNAVAILABLE,
+        "Микрофон недоступен: вы в комнате без микрофона"
+    );
+    assert_eq!(SOURCE_GONE_NOTICE, "Показ остановлен: источник исчез");
+}
 
-    #[test]
-    fn active_recording_carries_its_start() {
-        let before = Instant::now();
-        let state = RecordingState::Active { folder: PathBuf::from("C:/Записи"), started_at: Instant::now() };
-        let RecordingState::Active { folder, started_at } = state else { panic!("запись идёт") };
-        assert_eq!(folder, PathBuf::from("C:/Записи"));
-        assert!(started_at >= before, "момент старта приходит с состоянием записи");
-    }
+#[test]
+fn active_recording_carries_its_start() {
+    let before = Instant::now();
+    let state = RecordingState::Active {
+        folder: PathBuf::from("C:/Записи"),
+        started_at: Instant::now(),
+    };
+    let RecordingState::Active { folder, started_at } = state else {
+        panic!("запись идёт")
+    };
+    assert_eq!(folder, PathBuf::from("C:/Записи"));
+    assert!(started_at >= before, "момент старта приходит с состоянием записи");
+}
 
-    #[test]
-    fn any_disconnect_not_by_the_user_is_a_lost_connection() {
-        assert_eq!(disconnected_end(DisconnectReason::ClientInitiated), End::Left);
-        // Закрытие или удаление комнаты LiveKit — например, перезапущен сервер: для участника
-        // это тот же обрыв, а не «встреча завершена»: комната вечная.
-        assert_eq!(disconnected_end(DisconnectReason::RoomDeleted), End::Lost(CONNECTION_LOST.to_string()));
-        assert_eq!(disconnected_end(DisconnectReason::RoomClosed), End::Lost(CONNECTION_LOST.to_string()));
-        assert_eq!(disconnected_end(DisconnectReason::UnknownReason), End::Lost(CONNECTION_LOST.to_string()));
-    }
+#[test]
+fn any_disconnect_not_by_the_user_is_a_lost_connection() {
+    assert_eq!(disconnected_end(DisconnectReason::ClientInitiated), End::Left);
+    // Закрытие или удаление комнаты LiveKit — например, перезапущен сервер: для участника
+    // это тот же обрыв, а не «встреча завершена»: комната вечная.
+    assert_eq!(
+        disconnected_end(DisconnectReason::RoomDeleted),
+        End::Lost(CONNECTION_LOST.to_string())
+    );
+    assert_eq!(
+        disconnected_end(DisconnectReason::RoomClosed),
+        End::Lost(CONNECTION_LOST.to_string())
+    );
+    assert_eq!(
+        disconnected_end(DisconnectReason::UnknownReason),
+        End::Lost(CONNECTION_LOST.to_string())
+    );
+}

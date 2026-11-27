@@ -13,11 +13,7 @@ use futures_util::StreamExt;
 use kiotalk_core::recording::manifest::{InterruptReason, Status};
 use kiotalk_core::recording::{Recording, RecordingError, SAMPLE_RATE};
 use livekit::prelude::*;
-use livekit::webrtc::{
-    audio_frame::AudioFrame,
-    audio_stream::native::NativeAudioStream,
-    audio_track::RtcAudioTrack,
-};
+use livekit::webrtc::{audio_frame::AudioFrame, audio_stream::native::NativeAudioStream, audio_track::RtcAudioTrack};
 use tokio::{
     sync::{mpsc::UnboundedSender, oneshot},
     task::JoinHandle as Task,
@@ -33,12 +29,23 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Команда писателю. Не блокирует отправителя.
 enum Message {
-    Joined { identity: String, name: String },
-    Left { identity: String },
+    Joined {
+        identity: String,
+        name: String,
+    },
+    Left {
+        identity: String,
+    },
     /// Кадр дорожки: 48 кГц, моно; `at` — когда кадр получен от SDK.
-    Audio { identity: String, at: Instant, samples: Vec<i16> },
+    Audio {
+        identity: String,
+        at: Instant,
+        samples: Vec<i16>,
+    },
     /// Заканчивает запись и отвечает, когда файлы закрыты.
-    Stop { reply: oneshot::Sender<Result<(), RecordingError>> },
+    Stop {
+        reply: oneshot::Sender<Result<(), RecordingError>>,
+    },
 }
 
 /// Запись прервана ошибкой. К этому моменту файлы закрыты, в манифесте стоит `interrupted`.
@@ -85,33 +92,43 @@ impl Recorder {
         let folder = recording.folder().to_path_buf();
         let (tx, rx) = mpsc::channel();
         let stranded = folder.clone();
-        let writer = thread::Builder::new()
-            .name("recording".to_string())
-            .spawn(move || {
-                let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    write_loop(recording, rx, started, interrupted.clone())
-                }));
-                // Писатель упал: сессия должна узнать, что записи больше нет.
-                if written.is_err() {
-                    let stopped = Interrupted { reason: InterruptReason::WriteError, folder: stranded };
-                    let _ = interrupted.send(stopped);
-                }
-            });
+        let writer = thread::Builder::new().name("recording".to_string()).spawn(move || {
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_loop(recording, rx, started, interrupted.clone())
+            }));
+            // Писатель упал: сессия должна узнать, что записи больше нет.
+            if written.is_err() {
+                let stopped = Interrupted {
+                    reason: InterruptReason::WriteError,
+                    folder: stranded,
+                };
+                let _ = interrupted.send(stopped);
+            }
+        });
         if let Err(error) = writer {
             return Err(RecordingError::Folder(folder, error));
         }
-        let mut recorder =
-            Self { tx, captures: HashMap::new(), local: None, local_identity: local.identity().to_string(), folder };
+        let mut recorder = Self {
+            tx,
+            captures: HashMap::new(),
+            local: None,
+            local_identity: local.identity().to_string(),
+            folder,
+        };
 
         let identity = recorder.local_identity.clone();
         recorder.joined(&identity, &local.name());
         // Кто в записи, решает комната, а `remotes` задаёт порядок: участник, о котором
         // сессия ещё не успела узнать, тоже должен попасть в файлы.
         let participants = room.remote_participants();
-        let present: Vec<String> =
-            participants.values().map(|participant| participant.identity().to_string()).collect();
+        let present: Vec<String> = participants
+            .values()
+            .map(|participant| participant.identity().to_string())
+            .collect();
         for identity in recording_order(remotes, &present) {
-            let participant = participants.get(&ParticipantIdentity::from(identity.as_str())).expect("взято из карты");
+            let participant = participants
+                .get(&ParticipantIdentity::from(identity.as_str()))
+                .expect("взято из карты");
             recorder.joined(&identity, &participant.name());
             if let Some(track) = remote_microphone(participant) {
                 recorder.capture(&identity, track.rtc_track());
@@ -126,13 +143,18 @@ impl Recorder {
 
     /// Участник появился в записи: для него заводится файл.
     pub fn joined(&mut self, identity: &str, name: &str) {
-        let _ = self.tx.send(Message::Joined { identity: identity.to_string(), name: name.to_string() });
+        let _ = self.tx.send(Message::Joined {
+            identity: identity.to_string(),
+            name: name.to_string(),
+        });
     }
 
     /// Участник вышел: его файл заканчивается.
     pub fn left(&mut self, identity: &str) {
         self.detach(identity);
-        let _ = self.tx.send(Message::Left { identity: identity.to_string() });
+        let _ = self.tx.send(Message::Left {
+            identity: identity.to_string(),
+        });
     }
 
     /// Подключает чтение дорожки — своего или удалённого микрофона.
@@ -141,15 +163,22 @@ impl Recorder {
         let mut stream = NativeAudioStream::new(track, SAMPLE_RATE as i32, 1);
         let tx = self.tx.clone();
         let identity = identity.to_string();
-        self.captures.insert(identity.clone(), tokio::spawn(async move {
-            while let Some(frame) = stream.next().await {
-                // Время кадра отмечается здесь: затор писателя не должен превращаться в тишину.
-                let audio = Message::Audio { identity: identity.clone(), at: Instant::now(), samples: mono(&frame) };
-                if tx.send(audio).is_err() {
-                    break;
+        self.captures.insert(
+            identity.clone(),
+            tokio::spawn(async move {
+                while let Some(frame) = stream.next().await {
+                    // Время кадра отмечается здесь: затор писателя не должен превращаться в тишину.
+                    let audio = Message::Audio {
+                        identity: identity.clone(),
+                        at: Instant::now(),
+                        samples: mono(&frame),
+                    };
+                    if tx.send(audio).is_err() {
+                        break;
+                    }
                 }
-            }
-        }));
+            }),
+        );
     }
 
     /// Подключает запись СВОЕГО микрофона: готовые обработанные кадры тракта (`tract.rs`).
@@ -164,15 +193,21 @@ impl Recorder {
             .spawn(move || {
                 for samples in incoming {
                     // Время кадра отмечается здесь: затор писателя не должен превращаться в тишину.
-                    let audio = Message::Audio { identity: identity.clone(), at: Instant::now(), samples };
+                    let audio = Message::Audio {
+                        identity: identity.clone(),
+                        at: Instant::now(),
+                        samples,
+                    };
                     if tx.send(audio).is_err() {
                         break;
                     }
                 }
             })
             .map_err(|error| format!("нить пересылки: {error}"))?;
-        self.local =
-            Some(LocalReading { identity: self.local_identity.clone(), forwarding: Some(forwarding) });
+        self.local = Some(LocalReading {
+            identity: self.local_identity.clone(),
+            forwarding: Some(forwarding),
+        });
         Ok(())
     }
 
@@ -268,7 +303,9 @@ fn mono(frame: &AudioFrame<'_>) -> Vec<i16> {
     }
     (0..frame.samples_per_channel as usize)
         .map(|index| {
-            let sum: i32 = (0..channels).map(|channel| i32::from(frame.data[index * channels + channel])).sum();
+            let sum: i32 = (0..channels)
+                .map(|channel| i32::from(frame.data[index * channels + channel]))
+                .sum();
             (sum / channels as i32) as i16
         })
         .collect()
@@ -331,12 +368,7 @@ fn write_loop(
 }
 
 /// Запись прервана ошибкой: закрывает файлы со статусом `interrupted` и сообщает сессии.
-fn abort(
-    recording: Recording,
-    now: Duration,
-    error: RecordingError,
-    interrupted: UnboundedSender<Interrupted>,
-) {
+fn abort(recording: Recording, now: Duration, error: RecordingError, interrupted: UnboundedSender<Interrupted>) {
     let reason = match &error {
         RecordingError::File(_, cause) => InterruptReason::of(cause),
         RecordingError::NotEnoughSpace(_) | RecordingError::Folder(..) => InterruptReason::WriteError,
@@ -351,14 +383,22 @@ fn abort(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use super::*;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
     fn temp_parent() -> PathBuf {
-        let unique = format!("kiotalk-recorder-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let unique = format!(
+            "kiotalk-recorder-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         let path = std::env::temp_dir().join(unique);
         fs::create_dir_all(&path).unwrap();
         path
@@ -377,7 +417,12 @@ mod tests {
     }
 
     fn frame(data: Vec<i16>, channels: u32, samples_per_channel: u32) -> AudioFrame<'static> {
-        AudioFrame { data: data.into(), sample_rate: SAMPLE_RATE, num_channels: channels, samples_per_channel }
+        AudioFrame {
+            data: data.into(),
+            sample_rate: SAMPLE_RATE,
+            num_channels: channels,
+            samples_per_channel,
+        }
     }
 
     #[test]
@@ -409,7 +454,11 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();
         let writer = thread::spawn(move || write_loop(recording, rx, started, interrupted_tx));
-        tx.send(Message::Joined { identity: "me".to_string(), name: "Я".to_string() }).unwrap();
+        tx.send(Message::Joined {
+            identity: "me".to_string(),
+            name: "Я".to_string(),
+        })
+        .unwrap();
         // Полсекунды кадров поступают в очередь быстрее реального времени, как после затора.
         for step in 0..50 {
             let audio = Message::Audio {
@@ -421,7 +470,11 @@ mod tests {
         }
         let (reply, done) = oneshot::channel();
         tx.send(Message::Stop { reply }).unwrap();
-        tokio::time::timeout(STOP_TIMEOUT, done).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(STOP_TIMEOUT, done)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         writer.join().unwrap();
 
         let file = fs::read(folder.join("01_Я.wav")).unwrap();
@@ -431,7 +484,10 @@ mod tests {
         // тишина до момента остановки: тест не зависит от того, как быстро работала машина.
         let tone = 2 * 50 * 480;
         assert!(data_bytes >= tone, "полсекунды звука на месте, а их {data_bytes} байт");
-        assert!(file[44..44 + tone].chunks(2).all(|pair| pair == [7, 0]), "тишины между кадрами нет");
+        assert!(
+            file[44..44 + tone].chunks(2).all(|pair| pair == [7, 0]),
+            "тишины между кадрами нет"
+        );
         fs::remove_dir_all(parent).unwrap();
     }
 
@@ -443,12 +499,24 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();
         let writer = thread::spawn(move || write_loop(recording, rx, Instant::now(), interrupted_tx));
-        tx.send(Message::Joined { identity: "me".to_string(), name: "Я".to_string() }).unwrap();
-        let audio = |at: Instant| Message::Audio { identity: "me".to_string(), at, samples: vec![7; 480] };
+        tx.send(Message::Joined {
+            identity: "me".to_string(),
+            name: "Я".to_string(),
+        })
+        .unwrap();
+        let audio = |at: Instant| Message::Audio {
+            identity: "me".to_string(),
+            at,
+            samples: vec![7; 480],
+        };
         tx.send(audio(Instant::now())).unwrap();
         let (reply, done) = oneshot::channel();
         tx.send(Message::Stop { reply }).unwrap();
-        tokio::time::timeout(STOP_TIMEOUT, done).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(STOP_TIMEOUT, done)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         writer.join().unwrap();
 
         let file = fs::read(folder.join("01_Я.wav")).unwrap();

@@ -74,12 +74,18 @@ impl CursorState {
 
     /// Отправитель вышел или приём его экрана сброшен: курсор больше не рисуют.
     pub fn forget(&self, identity: &str) {
-        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(identity);
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(identity);
     }
 
     /// Все образцы: переподключение зрителя.
     pub fn clear(&self) {
-        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 }
 
@@ -124,7 +130,13 @@ impl CursorView {
         if self.identity != identity {
             let sample = identity.as_deref().and_then(|id| state.get(id, Instant::now()));
             let pos = sample.map_or((0.0, 0.0), |sample| (sample.x, sample.y));
-            *self = Self { identity, pos, sample, at: sample.map(|_| Instant::now()), last_tick: None };
+            *self = Self {
+                identity,
+                pos,
+                sample,
+                at: sample.map(|_| Instant::now()),
+                last_tick: None,
+            };
             return;
         }
         let Some(sample) = self.identity.as_deref().and_then(|id| state.get(id, Instant::now())) else {
@@ -171,8 +183,24 @@ mod tests {
     fn packet_round_trips() {
         let bytes = encode(7, true, 0.25, 0.75);
         assert_eq!(bytes.len(), 13, "seq 4 + flags 1 + x 4 + y 4");
-        assert_eq!(parse(&bytes), Some(Sample { seq: 7, visible: true, x: 0.25, y: 0.75 }));
-        assert_eq!(parse(&encode(u32::MAX, false, -1.0, 2.5)), Some(Sample { seq: u32::MAX, visible: false, x: -1.0, y: 2.5 }));
+        assert_eq!(
+            parse(&bytes),
+            Some(Sample {
+                seq: 7,
+                visible: true,
+                x: 0.25,
+                y: 0.75
+            })
+        );
+        assert_eq!(
+            parse(&encode(u32::MAX, false, -1.0, 2.5)),
+            Some(Sample {
+                seq: u32::MAX,
+                visible: false,
+                x: -1.0,
+                y: 2.5
+            })
+        );
     }
 
     #[test]
@@ -180,7 +208,16 @@ mod tests {
         assert_eq!(parse(b""), None, "пусто");
         assert_eq!(parse(&[0u8; 12]), None, "меньше пакета");
         assert_eq!(parse(&[0u8; 14]), None, "больше пакета");
-        assert_eq!(parse(&[0u8; 13]), Some(Sample { seq: 0, visible: false, x: 0.0, y: 0.0 }), "нулевой пакет валиден");
+        assert_eq!(
+            parse(&[0u8; 13]),
+            Some(Sample {
+                seq: 0,
+                visible: false,
+                x: 0.0,
+                y: 0.0
+            }),
+            "нулевой пакет валиден"
+        );
     }
 
     #[test]
@@ -196,29 +233,101 @@ mod tests {
     fn state_accepts_only_newer_samples_per_sender() {
         let state = CursorState::default();
         let now = Instant::now();
-        assert!(state.update("a", Sample { seq: 5, visible: true, x: 0.1, y: 0.1 }, now));
+        assert!(state.update(
+            "a",
+            Sample {
+                seq: 5,
+                visible: true,
+                x: 0.1,
+                y: 0.1
+            },
+            now
+        ));
         assert_eq!(state.get("a", now).expect("образец хранится").seq, 5);
         // Перестановка Lossy-каналом: устаревший и тот же — отброс.
-        assert!(!state.update("a", Sample { seq: 4, visible: false, x: 0.2, y: 0.2 }, now));
-        assert!(!state.update("a", Sample { seq: 5, visible: false, x: 0.2, y: 0.2 }, now));
+        assert!(!state.update(
+            "a",
+            Sample {
+                seq: 4,
+                visible: false,
+                x: 0.2,
+                y: 0.2
+            },
+            now
+        ));
+        assert!(!state.update(
+            "a",
+            Sample {
+                seq: 5,
+                visible: false,
+                x: 0.2,
+                y: 0.2
+            },
+            now
+        ));
         assert_eq!(state.get("a", now).expect("образец не тронут").x, 0.1);
         // Чужие отправители не мешают.
-        assert!(state.update("b", Sample { seq: 1, visible: true, x: 0.3, y: 0.3 }, now));
+        assert!(state.update(
+            "b",
+            Sample {
+                seq: 1,
+                visible: true,
+                x: 0.3,
+                y: 0.3
+            },
+            now
+        ));
         // Первый образец принимается любым номером.
-        assert!(state.update("c", Sample { seq: 9_000, visible: true, x: 0.0, y: 0.0 }, now));
+        assert!(state.update(
+            "c",
+            Sample {
+                seq: 9_000,
+                visible: true,
+                x: 0.0,
+                y: 0.0
+            },
+            now
+        ));
     }
 
     #[test]
     fn seq_order_survives_wrap() {
         let state = CursorState::default();
         let now = Instant::now();
-        assert!(state.update("a", Sample { seq: u32::MAX - 2, visible: true, x: 0.0, y: 0.0 }, now));
+        assert!(state.update(
+            "a",
+            Sample {
+                seq: u32::MAX - 2,
+                visible: true,
+                x: 0.0,
+                y: 0.0
+            },
+            now
+        ));
         assert!(
-            state.update("a", Sample { seq: 1, visible: true, x: 0.1, y: 0.1 }, now),
+            state.update(
+                "a",
+                Sample {
+                    seq: 1,
+                    visible: true,
+                    x: 0.1,
+                    y: 0.1
+                },
+                now
+            ),
             "через переполнение номер старше"
         );
         assert!(
-            !state.update("a", Sample { seq: u32::MAX - 1, visible: true, x: 0.2, y: 0.2 }, now),
+            !state.update(
+                "a",
+                Sample {
+                    seq: u32::MAX - 1,
+                    visible: true,
+                    x: 0.2,
+                    y: 0.2
+                },
+                now
+            ),
             "устаревший до переполнения"
         );
     }
@@ -227,8 +336,26 @@ mod tests {
     fn forget_and_clear_drop_entries() {
         let state = CursorState::default();
         let now = Instant::now();
-        state.update("a", Sample { seq: 1, visible: true, x: 0.0, y: 0.0 }, now);
-        state.update("b", Sample { seq: 1, visible: true, x: 0.0, y: 0.0 }, now);
+        state.update(
+            "a",
+            Sample {
+                seq: 1,
+                visible: true,
+                x: 0.0,
+                y: 0.0,
+            },
+            now,
+        );
+        state.update(
+            "b",
+            Sample {
+                seq: 1,
+                visible: true,
+                x: 0.0,
+                y: 0.0,
+            },
+            now,
+        );
         state.forget("a");
         assert_eq!(state.get("a", now), None, "показывающий вышел или приём сброшен");
         assert!(state.get("b", now).is_some());
@@ -244,7 +371,10 @@ mod tests {
         // Показ перезапустился (seq начался с малого), запись успела протухнуть: её seq
         // больше не отбрасывает новые пакеты.
         let now2 = now1 + std::time::Duration::from_secs(2);
-        assert!(state.update("a", at(1, 0.6, 0.6), now2), "протухшая запись принимает любой seq");
+        assert!(
+            state.update("a", at(1, 0.6, 0.6), now2),
+            "протухшая запись принимает любой seq"
+        );
         assert_eq!(state.get("a", now2).expect("свежий образец хранится").x, 0.6);
     }
 
@@ -253,7 +383,12 @@ mod tests {
         let state = CursorState::default();
         let now1 = Instant::now();
         state.update("a", at(9, 0.5, 0.5), now1);
-        assert_eq!(state.get("a", now1 + std::time::Duration::from_millis(500)).map(|s| s.x), Some(0.5));
+        assert_eq!(
+            state
+                .get("a", now1 + std::time::Duration::from_millis(500))
+                .map(|s| s.x),
+            Some(0.5)
+        );
         assert_eq!(
             state.get("a", now1 + std::time::Duration::from_secs(2)),
             None,
@@ -263,7 +398,12 @@ mod tests {
 
     /// Образец с полями по умолчанию: видимый, в точке (x, y).
     fn at(seq: u32, x: f32, y: f32) -> Sample {
-        Sample { seq, visible: true, x, y }
+        Sample {
+            seq,
+            visible: true,
+            x,
+            y,
+        }
     }
 
     #[test]
@@ -272,7 +412,11 @@ mod tests {
         state.update("a", at(1, 0.5, 0.5), Instant::now());
         let mut view = CursorView::default();
         view.observe(Some("a"), &state);
-        assert_eq!(view.tick(Instant::now()), Some((0.5, 0.5)), "первый образец — мгновенный перенос");
+        assert_eq!(
+            view.tick(Instant::now()),
+            Some((0.5, 0.5)),
+            "первый образец — мгновенный перенос"
+        );
     }
 
     #[test]
@@ -285,7 +429,11 @@ mod tests {
         assert_eq!(view.tick(Instant::now()), Some((0.5, 0.5)));
         // «Смотрю» сменился на нового показывающего без образцов: рисовать нечего.
         view.observe(None, &state);
-        assert_eq!(view.tick(Instant::now()), None, "курсор скрыт после смены показывающего");
+        assert_eq!(
+            view.tick(Instant::now()),
+            None,
+            "курсор скрыт после смены показывающего"
+        );
     }
 
     #[test]
@@ -295,9 +443,22 @@ mod tests {
         let mut view = CursorView::default();
         view.observe(Some("a"), &state);
         assert_eq!(view.tick(Instant::now()), Some((0.5, 0.5)));
-        state.update("a", Sample { seq: 2, visible: false, x: 0.5, y: 0.5 }, Instant::now());
+        state.update(
+            "a",
+            Sample {
+                seq: 2,
+                visible: false,
+                x: 0.5,
+                y: 0.5,
+            },
+            Instant::now(),
+        );
         view.observe(Some("a"), &state);
-        assert_eq!(view.tick(Instant::now()), None, "курсор системы скрыт — и у зрителя скрыт");
+        assert_eq!(
+            view.tick(Instant::now()),
+            None,
+            "курсор системы скрыт — и у зрителя скрыт"
+        );
     }
 
     #[test]
@@ -334,7 +495,11 @@ mod tests {
         view.tick(now);
         state.update("a", at(2, 0.9, 0.1), Instant::now());
         view.observe(Some("a"), &state);
-        assert_eq!(view.tick(now + std::time::Duration::from_millis(1)), Some((0.9, 0.1)), "далёкий скачок переносится");
+        assert_eq!(
+            view.tick(now + std::time::Duration::from_millis(1)),
+            Some((0.9, 0.1)),
+            "далёкий скачок переносится"
+        );
     }
 
     #[test]
@@ -345,8 +510,16 @@ mod tests {
         view.observe(Some("a"), &state);
         let now = Instant::now();
         assert_eq!(view.tick(now), Some((0.5, 0.5)));
-        assert_eq!(view.tick(now + std::time::Duration::from_millis(900)), Some((0.5, 0.5)), "пока жив — рисуется");
-        assert_eq!(view.tick(now + std::time::Duration::from_millis(1100)), None, "тишина дольше секунды — скрыт");
+        assert_eq!(
+            view.tick(now + std::time::Duration::from_millis(900)),
+            Some((0.5, 0.5)),
+            "пока жив — рисуется"
+        );
+        assert_eq!(
+            view.tick(now + std::time::Duration::from_millis(1100)),
+            None,
+            "тишина дольше секунды — скрыт"
+        );
     }
 
     #[test]
@@ -359,7 +532,11 @@ mod tests {
         let now = Instant::now();
         assert_eq!(view.tick(now), Some((0.9, 0.9)));
         view.observe(Some("b"), &state);
-        assert_eq!(view.tick(now), Some((0.1, 0.1)), "чужая позиция не переехала по экрану: перенос");
+        assert_eq!(
+            view.tick(now),
+            Some((0.1, 0.1)),
+            "чужая позиция не переехала по экрану: перенос"
+        );
     }
 }
 

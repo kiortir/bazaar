@@ -7,7 +7,9 @@ use std::{fs, io, path::Path};
 /// Если заменить цель не вышло — на Windows её может держать открытой другая программа, —
 /// файл перезаписывается на месте.
 pub fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let temporary = path.with_file_name(format!(".{name}.tmp"));
     if let Err(error) = fs::write(&temporary, contents) {
         let _ = fs::remove_file(&temporary);
@@ -30,7 +32,11 @@ pub fn overwrite_in_place(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use super::*;
 
@@ -38,7 +44,11 @@ mod tests {
 
     /// Своё имя на тест: тесты идут параллельно.
     fn temp_path() -> PathBuf {
-        let unique = format!("kiotalk-files-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let unique = format!(
+            "kiotalk-files-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         std::env::temp_dir().join(unique).join("nested").join("data.json")
     }
 

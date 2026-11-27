@@ -27,7 +27,12 @@ pub(crate) fn drain_level(tap: Option<&std::sync::mpsc::Receiver<Vec<i16>>>, met
 /// сброшен. `replaced` — тракт заменён новым при живом тапе (републикация микрофона после
 /// снятия): прежний тап смотрит на брошенный тракт и кадров больше не приносит. Вызывается
 /// после каждой смены тракта.
-pub(crate) fn sync_level_tap(tract: &Option<MicTract>, replaced: bool, tap: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>, meter: &mut LevelMeter) {
+pub(crate) fn sync_level_tap(
+    tract: &Option<MicTract>,
+    replaced: bool,
+    tap: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>,
+    meter: &mut LevelMeter,
+) {
     level_tap_follows(tract.is_some(), replaced, tap, meter, || {
         tract.as_ref().expect("тракт есть: тап открывается у него").add_tap()
     });
@@ -51,7 +56,6 @@ pub(crate) fn level_tap_follows(
     }
 }
 
-
 /// Публикует или снимает трек микрофона; `Ok(true)` — установлен новый тракт (републикация
 /// микрофона после снятия): прежний брошен, тапу уровня нужен новый. Трек создаётся из
 /// собственного тракта (`MicTract`): встроенная обработка SDK выключена, обработка — в тракте.
@@ -67,7 +71,12 @@ pub(crate) async fn set_microphone(
 ) -> Result<bool, String> {
     let installed = match (on, published.clone()) {
         (true, None) => {
-            let new_tract = MicTract::start(device, enhanced_noise_suppression, failures.clone(), enhanced_failures.clone())?;
+            let new_tract = MicTract::start(
+                device,
+                enhanced_noise_suppression,
+                failures.clone(),
+                enhanced_failures.clone(),
+            )?;
             let track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
             let publication = match room
                 .local_participant()
@@ -85,7 +94,10 @@ pub(crate) async fn set_microphone(
             true
         }
         (false, Some(sid)) => {
-            room.local_participant().unpublish_track(&sid).await.map_err(|error| error.to_string())?;
+            room.local_participant()
+                .unpublish_track(&sid)
+                .await
+                .map_err(|error| error.to_string())?;
             *tract = None;
             *published = None;
             false
@@ -107,4 +119,3 @@ pub(crate) fn microphone_publish_options() -> TrackPublishOptions {
         ..Default::default()
     }
 }
-

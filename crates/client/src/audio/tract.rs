@@ -20,12 +20,12 @@ use nnnoiseless::DenoiseState;
 use std::sync::{Arc, Mutex};
 
 use livekit::webrtc::audio_frame::AudioFrame;
-use livekit::webrtc::audio_source::{native::NativeAudioSource, AudioSourceOptions, RtcAudioSource};
+use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource, native::NativeAudioSource};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::audio::capture::Capture;
-use crate::audio::enhance::stage::ThreadStage;
 use crate::audio::enhance::DfnFilter;
+use crate::audio::enhance::stage::ThreadStage;
 
 /// Частота тракта, Гц — как у записи.
 const RATE: u32 = 48_000;
@@ -65,7 +65,11 @@ impl MicTract {
         enhanced_failures: UnboundedSender<String>,
     ) -> Result<Self, String> {
         let source = NativeAudioSource::new(
-            AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false },
+            AudioSourceOptions {
+                echo_cancellation: false,
+                noise_suppression: false,
+                auto_gain_control: false,
+            },
             RATE,
             1,
             QUEUE_MS,
@@ -332,9 +336,17 @@ impl SpeechGate {
         } else {
             self.factor // гистерезис: между порогами цель не меняется
         };
-        let step = if target > self.factor { GATE_ATTACK_STEP } else { -1.0 / GATE_RELEASE_FRAMES };
+        let step = if target > self.factor {
+            GATE_ATTACK_STEP
+        } else {
+            -1.0 / GATE_RELEASE_FRAMES
+        };
         // До цели остался не больше шага — ставим цель точно (без накопления ошибки f32).
-        self.factor = if (target - self.factor).abs() <= step.abs() + 1e-6 { target } else { self.factor + step };
+        self.factor = if (target - self.factor).abs() <= step.abs() + 1e-6 {
+            target
+        } else {
+            self.factor + step
+        };
         self.factor
     }
 }
@@ -374,7 +386,10 @@ pub(crate) struct AutoGain {
 
 impl AutoGain {
     pub(crate) fn new() -> Self {
-        Self { gain: 1.0, speech_rms: 0.0 }
+        Self {
+            gain: 1.0,
+            speech_rms: 0.0,
+        }
     }
 
     /// Обрабатывает кадр на месте: обновляет оценку речи и усиление, применяет усиление.
@@ -382,7 +397,11 @@ impl AutoGain {
         let rms = (frame.iter().map(|&s| (s as f32).powi(2)).sum::<f32>() / frame.len() as f32).sqrt();
         if rms > SILENCE_RMS {
             // Первый речевой кадр инициализирует оценку, чтобы не тянуть её от нуля.
-            self.speech_rms = if self.speech_rms == 0.0 { rms } else { self.speech_rms + (rms - self.speech_rms) * RMS_ALPHA };
+            self.speech_rms = if self.speech_rms == 0.0 {
+                rms
+            } else {
+                self.speech_rms + (rms - self.speech_rms) * RMS_ALPHA
+            };
             let desired = (TARGET_RMS / self.speech_rms).clamp(MIN_GAIN, MAX_GAIN);
             // Усиление движется к желаемому не быстрее GAIN_STEP раз за кадр, в обе стороны.
             self.gain = if desired > self.gain {
@@ -432,7 +451,10 @@ mod tests {
         assert!(assembler.next_frame().is_none(), "хвост ждёт дополнения");
         assembler.push(&(100..100 + 480 + 480).collect::<Vec<_>>());
         assert_eq!(assembler.next_frame().unwrap().to_vec(), (0..480).collect::<Vec<_>>());
-        assert_eq!(assembler.next_frame().unwrap().to_vec(), (480..480 + 480).collect::<Vec<_>>());
+        assert_eq!(
+            assembler.next_frame().unwrap().to_vec(),
+            (480..480 + 480).collect::<Vec<_>>()
+        );
         assert!(assembler.next_frame().is_none(), "осталось 100 отсчётов — не кадр");
     }
 
@@ -486,7 +508,10 @@ mod tests {
         }
         out_rms /= 200.0;
         assert!(peak <= 32767, "пик выхода {peak} превысил диапазон");
-        assert!((2800.0..=3400.0).contains(&out_rms), "RMS выхода {out_rms} вне 2800…3400");
+        assert!(
+            (2800.0..=3400.0).contains(&out_rms),
+            "RMS выхода {out_rms} вне 2800…3400"
+        );
     }
 
     #[test]
@@ -505,7 +530,10 @@ mod tests {
         let mut out = speech.to_vec();
         autogain.process(&mut out);
         let gain_applied = rms(&out) / rms(&speech);
-        assert!(gain_applied < 1.05, "усиление речевого кадра {gain_applied} заметно больше 1");
+        assert!(
+            gain_applied < 1.05,
+            "усиление речевого кадра {gain_applied} заметно больше 1"
+        );
     }
 
     #[test]
@@ -564,8 +592,13 @@ mod tests {
             }
         }
         // Выход не громче половины входа по среднеквадратичному уровню (−6 дБ).
-        assert!(power_out <= power_in / 4.0, "RMS выхода {} против входа {} ({} отсчётов)",
-            (power_out / count as f64).sqrt(), (power_in / count as f64).sqrt(), count);
+        assert!(
+            power_out <= power_in / 4.0,
+            "RMS выхода {} против входа {} ({} отсчётов)",
+            (power_out / count as f64).sqrt(),
+            (power_in / count as f64).sqrt(),
+            count
+        );
     }
 
     #[test]
@@ -573,7 +606,11 @@ mod tests {
         // Речь (prob 0.9): фактор 1.0 не позже второго кадра — начало фразы не режется.
         let mut gate = SpeechGate::new();
         let factors: Vec<f32> = (0..3).map(|_| gate.process(0.9)).collect();
-        assert!(factors[1] >= 1.0, "фактор на 2-м кадре {} — открытие медленнее 20 мс", factors[1]);
+        assert!(
+            factors[1] >= 1.0,
+            "фактор на 2-м кадре {} — открытие медленнее 20 мс",
+            factors[1]
+        );
     }
 
     #[test]
@@ -588,7 +625,13 @@ mod tests {
         }
         for (step, factor) in factors.iter().enumerate() {
             let expected = 1.0 - (step as f32 + 1.0) / GATE_RELEASE_FRAMES;
-            assert!((factor - expected.max(0.0)).abs() < 1e-4, "кадр {}: фактор {} против линейного {}", step, factor, expected);
+            assert!(
+                (factor - expected.max(0.0)).abs() < 1e-4,
+                "кадр {}: фактор {} против линейного {}",
+                step,
+                factor,
+                expected
+            );
         }
         assert_eq!(factors[39], 0.0, "через 40 кадров (400 мс) гейт должен быть закрыт");
     }
@@ -619,8 +662,18 @@ mod tests {
             for _ in 0..5 {
                 let factor = gate.process(prob);
                 let delta = factor - previous;
-                assert!(delta <= GATE_ATTACK_STEP + 1e-4, "скачок вверх {} на prob {}", delta, prob);
-                assert!(delta >= -1.0 / GATE_RELEASE_FRAMES - 1e-4, "скачок вниз {} на prob {}", delta, prob);
+                assert!(
+                    delta <= GATE_ATTACK_STEP + 1e-4,
+                    "скачок вверх {} на prob {}",
+                    delta,
+                    prob
+                );
+                assert!(
+                    delta >= -1.0 / GATE_RELEASE_FRAMES - 1e-4,
+                    "скачок вниз {} на prob {}",
+                    delta,
+                    prob
+                );
                 previous = factor;
             }
         }

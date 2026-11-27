@@ -107,7 +107,11 @@ pub enum StatusLine {
 impl StatusLine {
     /// Строка пользователя в комнате по состоянию его микрофона.
     pub fn in_room(microphone_on: bool) -> Self {
-        if microphone_on { Self::InRoom } else { Self::MicrophoneOff }
+        if microphone_on {
+            Self::InRoom
+        } else {
+            Self::MicrophoneOff
+        }
     }
 
     pub fn text(self, room: &RoomInfo) -> String {
@@ -195,11 +199,15 @@ fn server_header(ui: &mut egui::Ui, server_name: &str) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_ROW), egui::Sense::hover());
     let response = ui.interact(rect, id, egui::Sense::click());
     // Подсветка наведения с прошлого кадра: рисуется до содержимого, чтобы не закрыть текст.
-    if let Some(previous) = ui.ctx().read_response(id) && previous.hovered() {
+    if let Some(previous) = ui.ctx().read_response(id)
+        && previous.hovered()
+    {
         ui.painter().rect_filled(previous.rect, 8.0, theme::SURFACE);
     }
     let mut row = ui.new_child(
-        egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     server_badge(&mut row, server_name, 28.0);
     row.add_space(6.0);
@@ -257,14 +265,24 @@ fn room_row(ui: &mut egui::Ui, room: &RoomInfo, flags: RoomFlags) -> bool {
         ui.painter().rect_filled(previous.rect, 8.0, theme::SURFACE);
     }
     let mut row = ui.new_child(
-        egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     row.add_space(8.0);
     let (speaker, _) = row.allocate_exact_size(egui::vec2(17.0, 17.0), egui::Sense::hover());
     widgets::icon(row.painter(), widgets::Icon::Volume, speaker, theme::TEXT_SECONDARY);
     row.add_space(8.0);
-    let name_color = if flags.active { theme::TEXT } else { theme::TEXT_SECONDARY };
-    row.label(egui::RichText::new(&room.name).font(egui::FontId::new(14.0, theme::heavy_family())).color(name_color));
+    let name_color = if flags.active {
+        theme::TEXT
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    row.label(
+        egui::RichText::new(&room.name)
+            .font(egui::FontId::new(14.0, theme::heavy_family()))
+            .color(name_color),
+    );
     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         room_flags(ui, flags);
     });
@@ -292,7 +310,12 @@ fn occupant_rows(ui: &mut egui::Ui, occupants: &[Occupant<'_>]) {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             // У выключенного микрофона кольца не бывает (6.1).
-            let ring = speaking_ring(ui.ctx(), "side-speaking", occupant.identity, occupant.speaking && occupant.microphone_on);
+            let ring = speaking_ring(
+                ui.ctx(),
+                "side-speaking",
+                occupant.identity,
+                occupant.speaking && occupant.microphone_on,
+            );
             avatar_ring(ui, occupant.name, occupant.identity, 24.0, ring, theme::SIDEBAR);
             ui.label(egui::RichText::new(occupant.name).size(13.0));
             if occupant.is_self {
@@ -307,15 +330,25 @@ fn occupant_rows(ui: &mut egui::Ui, occupants: &[Occupant<'_>]) {
 }
 
 /// Строка пользователя: аватар, имя и строка под ним; клик открывает поповер «Имя».
-fn user_row(ui: &mut egui::Ui, room: &RoomInfo, status: StatusLine, user_name: &str, chrome: &mut Chrome) -> egui::Response {
+fn user_row(
+    ui: &mut egui::Ui,
+    room: &RoomInfo,
+    status: StatusLine,
+    user_name: &str,
+    chrome: &mut Chrome,
+) -> egui::Response {
     let id = egui::Id::unique("lobby-user-row");
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), USER_ROW), egui::Sense::hover());
     let response = ui.interact(rect, id, egui::Sense::click());
-    if let Some(previous) = ui.ctx().read_response(id) && previous.hovered() {
+    if let Some(previous) = ui.ctx().read_response(id)
+        && previous.hovered()
+    {
         ui.painter().rect_filled(previous.rect, 8.0, theme::SURFACE);
     }
     let mut row = ui.new_child(
-        egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     row.add_space(2.0);
     widgets::avatar(&mut row, user_name, user_name, 32.0);
@@ -323,7 +356,11 @@ fn user_row(ui: &mut egui::Ui, room: &RoomInfo, status: StatusLine, user_name: &
     row.vertical(|ui| {
         ui.label(egui::RichText::new(user_name).font(egui::FontId::new(14.0, theme::heavy_family())));
         // Выключенный микрофон — красным (решение P2).
-        let color = if status.is_alert() { theme::RED_TEXT } else { theme::TEXT_TERTIARY };
+        let color = if status.is_alert() {
+            theme::RED_TEXT
+        } else {
+            theme::TEXT_TERTIARY
+        };
         ui.label(egui::RichText::new(status.text(room)).size(12.0).color(color));
     });
     if response.clicked() {
@@ -337,7 +374,9 @@ fn user_row(ui: &mut egui::Ui, room: &RoomInfo, status: StatusLine, user_name: &
 /// и отбрасывает черновик.
 pub fn show_user_popover(anchor: &egui::Response, chrome: &mut Chrome) -> Vec<ShellAction> {
     let mut actions = Vec::new();
-    let Some(mut draft) = chrome.name_draft.clone() else { return actions };
+    let Some(mut draft) = chrome.name_draft.clone() else {
+        return actions;
+    };
     let mut open = true;
     egui::Popup::from_response(anchor)
         .open_bool(&mut open)
@@ -384,7 +423,10 @@ mod tests {
     use super::*;
 
     fn room() -> RoomInfo {
-        RoomInfo { id: "default".into(), name: "Default".into() }
+        RoomInfo {
+            id: "default".into(),
+            name: "Default".into(),
+        }
     }
 
     fn rows() -> Vec<ParticipantRow> {
@@ -421,11 +463,17 @@ mod tests {
         status: StatusLine,
     ) -> (Vec<ShellAction>, Texts) {
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SIDEBAR_WIDTH, 800.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(SIDEBAR_WIDTH, 800.0),
+            )),
             ..Default::default()
         };
         let room = room();
-        let server = Server { name: "Штаб", room: &room };
+        let server = Server {
+            name: "Штаб",
+            room: &room,
+        };
         let mut chrome = Chrome::default();
         ctx.run_ui(input.clone(), |ui| {
             let _ = show_sidebar(ui, server, occupants, flags, status, "Дима", &mut chrome);
@@ -460,15 +508,34 @@ mod tests {
 
     #[test]
     fn occupants_come_from_both_participant_kinds() {
-        let api = ApiParticipant { identity: "a".into(), name: "Анна".into(), microphone_on: false, screen_on: true };
+        let api = ApiParticipant {
+            identity: "a".into(),
+            name: "Анна".into(),
+            microphone_on: false,
+            screen_on: true,
+        };
         let from_api = Occupant::from(&api);
         assert_eq!(
-            (from_api.name, from_api.identity, from_api.microphone_on, from_api.is_self, from_api.speaking),
+            (
+                from_api.name,
+                from_api.identity,
+                from_api.microphone_on,
+                from_api.is_self,
+                from_api.speaking
+            ),
             ("Анна", "a", false, false, false)
         );
         let rows = rows();
         let from_row = Occupant::from(&rows[0]);
-        assert_eq!((from_row.name, from_row.is_self, from_row.speaking, from_row.microphone_on), ("Дима", true, true, true));
+        assert_eq!(
+            (
+                from_row.name,
+                from_row.is_self,
+                from_row.speaking,
+                from_row.microphone_on
+            ),
+            ("Дима", true, true, true)
+        );
     }
 
     #[test]
@@ -479,15 +546,25 @@ mod tests {
         let (_, texts) = show_offscreen(
             &ctx,
             &occupants,
-            RoomFlags { active: true, screen_on: true, recording: true },
+            RoomFlags {
+                active: true,
+                screen_on: true,
+                recording: true,
+            },
             StatusLine::in_room(true),
         );
         let text = |s: &str| texts.iter().any(|(t, _)| t == s);
         assert!(text("Штаб"), "шапка сервера");
         assert!(text("Комнаты"));
         assert!(text("Default"), "строка комнаты");
-        assert!(text("Дима") && text("(вы)") && text("Анна"), "в комнате в сайдбаре все, включая себя");
-        assert!(text("В комнате Default"), "строка пользователя говорит, что пользователь в комнате");
+        assert!(
+            text("Дима") && text("(вы)") && text("Анна"),
+            "в комнате в сайдбаре все, включая себя"
+        );
+        assert!(
+            text("В комнате Default"),
+            "строка пользователя говорит, что пользователь в комнате"
+        );
         assert!(!text("Вы не в комнате"));
         assert!(!text("Без шумоподавления"), "строки «Без шумоподавления» больше нет");
     }

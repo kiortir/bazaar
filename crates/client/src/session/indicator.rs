@@ -89,14 +89,20 @@ mod tests {
         assert_eq!(packet.payload, r#"{"name":"Анна"}"#.as_bytes());
         assert!(packet.reliable);
         assert!(packet.destination_identities.is_empty());
-        assert_eq!(message(Signal::Stopped, "Анна").topic.as_deref(), Some("recording_stopped"));
+        assert_eq!(
+            message(Signal::Stopped, "Анна").topic.as_deref(),
+            Some("recording_stopped")
+        );
     }
 
     #[test]
     fn own_message_round_trips() {
         for signal in [Signal::Started, Signal::Stopped] {
             let packet = message(signal, "Анна");
-            assert_eq!(parse(packet.topic.as_deref(), &packet.payload, "Борис"), Some((signal, "Анна".to_string())));
+            assert_eq!(
+                parse(packet.topic.as_deref(), &packet.payload, "Борис"),
+                Some((signal, "Анна".to_string()))
+            );
         }
     }
 
@@ -109,9 +115,15 @@ mod tests {
 
     #[test]
     fn unreadable_or_empty_body_falls_back_to_sender() {
-        assert_eq!(parse(Some("recording_started"), b"not json", "Борис"), Some((Signal::Started, "Борис".to_string())));
+        assert_eq!(
+            parse(Some("recording_started"), b"not json", "Борис"),
+            Some((Signal::Started, "Борис".to_string()))
+        );
         let blank = r#"{"name":"  "}"#.as_bytes();
-        assert_eq!(parse(Some("recording_started"), blank, "Борис"), Some((Signal::Started, "Борис".to_string())));
+        assert_eq!(
+            parse(Some("recording_started"), blank, "Борис"),
+            Some((Signal::Started, "Борис".to_string()))
+        );
     }
 
     #[test]

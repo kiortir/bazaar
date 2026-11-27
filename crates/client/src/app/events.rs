@@ -49,7 +49,11 @@ impl App {
                     // Конец чужого показа узнаётся по смене списка (6.2, 9.1).
                     let ended = view.participants_changed(rows, connected);
                     // Имя того, чей экран смотрят, остаётся и после выхода показывающего.
-                    if let Some(row) = view.participants.iter().find(|row| Some(row.identity.as_str()) == view.watching.as_deref()) {
+                    if let Some(row) = view
+                        .participants
+                        .iter()
+                        .find(|row| Some(row.identity.as_str()) == view.watching.as_deref())
+                    {
                         view.watched_name = Some(row.name.clone());
                     }
                     ended
@@ -58,7 +62,12 @@ impl App {
                     self.toasts.push(format!("{name} закончил(а) показ"));
                 }
             }
-            UiEvent::Devices { microphones, outputs, microphone, output } => {
+            UiEvent::Devices {
+                microphones,
+                outputs,
+                microphone,
+                output,
+            } => {
                 if let Some(view) = self.room_view() {
                     view.microphones = microphones;
                     view.outputs = outputs;
@@ -146,13 +155,23 @@ impl App {
         // лобби — с идентификатором.
         let (server_name, info, user_name) = match &self.screen {
             Screen::Server(state) => match &state.view {
-                ServerView::Lobby(lobby) => (state.info.server.name.clone(), lobby.room.clone(), lobby.user_name.clone()),
+                ServerView::Lobby(lobby) => (
+                    state.info.server.name.clone(),
+                    lobby.room.clone(),
+                    lobby.user_name.clone(),
+                ),
                 ServerView::Room(_) => return,
             },
             _ => return,
         };
         // Медиа остаются и у приложения: через них окно и сессия делят кадры показа.
-        let view = Room::new(self.media.clone(), info, server_name, user_name, self.settings.enhanced_noise_suppression_on);
+        let view = Room::new(
+            self.media.clone(),
+            info,
+            server_name,
+            user_name,
+            self.settings.enhanced_noise_suppression_on,
+        );
         if let Screen::Server(state) = &mut self.screen {
             state.view = ServerView::Room(view);
         }
@@ -186,8 +205,12 @@ impl App {
             Screen::Server(state) if matches!(&state.view, ServerView::Lobby(lobby) if lobby.audio.is_none())
         );
         let audio = audio_gone.then(|| self.lobby_audio());
-        let Screen::Server(state) = &mut self.screen else { return };
-        let ServerView::Lobby(lobby) = &mut state.view else { return };
+        let Screen::Server(state) = &mut self.screen else {
+            return;
+        };
+        let ServerView::Lobby(lobby) = &mut state.view else {
+            return;
+        };
         lobby.joining = false;
         lobby.join_error = Some(error);
         lobby.poll = Poll::start(Instant::now());
@@ -253,7 +276,10 @@ impl App {
             Ok(info) => self.open_server(outcome.link, info),
             Err(error) => {
                 if let Screen::Servers(servers) = &mut self.screen {
-                    servers.status = Status::Failed { link: outcome.link, error };
+                    servers.status = Status::Failed {
+                        link: outcome.link,
+                        error,
+                    };
                 }
             }
         }
@@ -265,7 +291,10 @@ impl App {
         self.question = None;
         self.commands = None;
         self.pending_link = None;
-        self.screen = Screen::Servers(Servers { status: Status::Failed { link, error }, forget: None });
+        self.screen = Screen::Servers(Servers {
+            status: Status::Failed { link, error },
+            forget: None,
+        });
     }
 
     /// Сервис признал ссылку: сервер запоминается, окно открывает лобби (8.4).
@@ -279,12 +308,17 @@ impl App {
         if self.settings.server_url.is_empty() {
             self.settings.server_url = link.base.clone();
         }
-        self.settings.touch_server(&info.server.id, &info.server.name, &link.url());
+        self.settings
+            .touch_server(&info.server.id, &info.server.name, &link.url());
         self.save_settings();
         let user_name = self.settings.name.clone();
         let audio = self.lobby_audio();
         let lobby = Lobby::new(info.server.name.clone(), room, audio, user_name);
-        self.screen = Screen::Server(ServerState { link, info, view: ServerView::Lobby(lobby) });
+        self.screen = Screen::Server(ServerState {
+            link,
+            info,
+            view: ServerView::Lobby(lobby),
+        });
     }
 
     /// Опрос лобби (8.5): первый — сразу при открытии, дальше раз в 5 секунд, пока
@@ -332,7 +366,9 @@ impl App {
         match outcome.result {
             Ok(rows) => {
                 if let Screen::Server(state) = &mut self.screen {
-                    let ServerView::Lobby(lobby) = &mut state.view else { return };
+                    let ServerView::Lobby(lobby) = &mut state.view else {
+                        return;
+                    };
                     lobby.participants = rows;
                 }
             }
@@ -360,7 +396,10 @@ impl App {
                             create.secret.clone(),
                             connect.name.trim().to_string(),
                             link,
-                            ServerInfo { server: created.server, rooms: created.rooms },
+                            ServerInfo {
+                                server: created.server,
+                                rooms: created.rooms,
+                            },
                         ));
                         connect.create = None;
                         success
@@ -383,7 +422,9 @@ impl App {
             }
             _ => None,
         };
-        let Some((secret, name, link, info)) = success else { return };
+        let Some((secret, name, link, info)) = success else {
+            return;
+        };
         self.settings.organizer_secret = secret;
         // «Создать» сохраняет имя, как «Войти» (решение 12), — но у диалога нет поля
         // для отказа: пустое имя после trim просто остаётся прежним.

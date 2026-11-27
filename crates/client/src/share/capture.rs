@@ -18,8 +18,7 @@ use livekit::{
     prelude::*,
     webrtc::{
         desktop_capturer::{
-            CaptureError, DesktopCapturer, DesktopCapturerOptions, DesktopCaptureSourceType,
-            DesktopFrame,
+            CaptureError, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions, DesktopFrame,
         },
         native::yuv_helper,
         video_frame::{I420Buffer, VideoBuffer as _, VideoFrame, VideoRotation},
@@ -119,7 +118,11 @@ fn enumerate_sources() -> Result<Vec<CaptureTarget>, String> {
                 CaptureKind::Screen => format!("Монитор {ordinal}"),
                 CaptureKind::Window => title,
             };
-            sources.push(CaptureTarget { kind, id: source.id(), label });
+            sources.push(CaptureTarget {
+                kind,
+                id: source.id(),
+                label,
+            });
         }
     }
     Ok(sources)
@@ -177,7 +180,13 @@ impl ScreenShare {
             Ok(Err(_)) | Err(_) => return Err(NO_FRAME.to_string()),
         };
         let (width, height) = screen::frame_size(size.0, size.1);
-        log::info!("показ экрана: {}, {}×{} → {width}×{height}, запрошен кодек {}", target.label, size.0, size.1, codec.as_str());
+        log::info!(
+            "показ экрана: {}, {}×{} → {width}×{height}, запрошен кодек {}",
+            target.label,
+            size.0,
+            size.1,
+            codec.as_str()
+        );
 
         let source = NativeVideoSource::new(VideoResolution { width, height }, true);
         let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source.clone()));
@@ -195,7 +204,14 @@ impl ScreenShare {
         // Отправитель курсора: размер кадра без потолка 2560 — по нему опознаётся источник.
         let cursor = CursorSender::start(local.clone(), target.clone(), size);
         let id = capture.id;
-        Ok(Self { capture, cursor, id, track, sid: publication.sid(), label: target.label })
+        Ok(Self {
+            capture,
+            cursor,
+            id,
+            track,
+            sid: publication.sid(),
+            label: target.label,
+        })
     }
 
     /// Номер захвата: им сессия узнаёт сообщение потока захвата этого показа.
@@ -209,7 +225,11 @@ impl ScreenShare {
         drop(self.capture);
         drop(self.track);
         drop(self.cursor);
-        room.local_participant().unpublish_track(&sid).await.map(|_| ()).map_err(|error| error.to_string())
+        room.local_participant()
+            .unpublish_track(&sid)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -220,7 +240,10 @@ fn publish_options(codec: VideoCodec) -> TrackPublishOptions {
         source: TrackSource::Screenshare,
         video_codec: codec,
         simulcast: false,
-        video_encoding: Some(VideoEncoding { max_bitrate: MAX_BITRATE, max_framerate: FRAMES_PER_SEC as f64 }),
+        video_encoding: Some(VideoEncoding {
+            max_bitrate: MAX_BITRATE,
+            max_framerate: FRAMES_PER_SEC as f64,
+        }),
         ..Default::default()
     }
 }
@@ -274,7 +297,14 @@ impl Capture {
                 move || capture_loop(target, id, slot, stop, first_tx, failed, preview)
             })
             .map_err(|error| format!("не удалось запустить захват: {error}"))?;
-        Ok((Self { id, stop, thread: Some(thread) }, first_rx))
+        Ok((
+            Self {
+                id,
+                stop,
+                thread: Some(thread),
+            },
+            first_rx,
+        ))
     }
 }
 
@@ -320,7 +350,13 @@ impl LastFrame {
     /// Снимок плоскостей буфера.
     fn snapshot(buffer: &I420Buffer, width: u32, height: u32) -> Self {
         let (y, u, v) = buffer.data();
-        Self { width, height, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() }
+        Self {
+            width,
+            height,
+            y: y.to_vec(),
+            u: u.to_vec(),
+            v: v.to_vec(),
+        }
     }
 
     /// Восстанавливает буфер из снимка.
@@ -360,7 +396,10 @@ fn capture_loop(
         return;
     };
     // Список, из которого выбирал пользователь, мог устареть: источник ищется заново.
-    let source = capturer.get_source_list().into_iter().find(|source| source.id() == target.id);
+    let source = capturer
+        .get_source_list()
+        .into_iter()
+        .find(|source| source.id() == target.id);
     let Some(source) = source else {
         let _ = first.send(First::Failed(SOURCE_GONE.to_string()));
         return;
@@ -398,7 +437,10 @@ fn capture_loop(
         }
         thread::sleep(SLEEP_STEP);
     };
-    let _ = first.send(First::Frame { width: (size >> 32) as u32, height: size as u32 });
+    let _ = first.send(First::Frame {
+        width: (size >> 32) as u32,
+        height: size as u32,
+    });
 
     // Дальше — ровно `FRAMES_PER_SEC` кадров в секунду, пока показ не остановят.
     let period = Duration::from_secs(1) / FRAMES_PER_SEC;
@@ -427,15 +469,18 @@ fn capture_loop(
             progress = Instant::now();
             last_new_frame_at = Instant::now();
         } else if progress.elapsed() > NO_FRAME_LOG_AFTER {
-            log::warn!("показ идёт без кадров уже {} с: {}", NO_FRAME_LOG_AFTER.as_secs(), SOURCE_GONE);
+            log::warn!(
+                "показ идёт без кадров уже {} с: {}",
+                NO_FRAME_LOG_AFTER.as_secs(),
+                SOURCE_GONE
+            );
             progress = Instant::now();
         }
         // Статичный показ: последний кадр повторяется в трек с низким темпом, чтобы запрос
         // ключевого кадра от зрителя был выполнен. Повтор не считается новым кадром: сторож
         // должен видеть остановку захватчика.
         if last_new_frame_at.elapsed() >= REPEAT_FRAME_AFTER {
-            let snapshot =
-                last.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let snapshot = last.lock().unwrap_or_else(PoisonError::into_inner).clone();
             if let (Some(source), Some(frame)) = (slot.get(), snapshot) {
                 source.capture_frame(&VideoFrame {
                     rotation: VideoRotation::VideoRotation0,
@@ -498,12 +543,15 @@ fn on_frame(
     if width == 0 || height == 0 {
         return;
     }
-    seen.size.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
+    seen.size
+        .store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
     let Some(source) = slot.get() else {
         return;
     };
     // Паника не должна уходить через стек захвата SDK: кадр просто пропускается.
-    let converted = catch_unwind(AssertUnwindSafe(|| to_i420(frame.data(), frame.stride(), width, height)));
+    let converted = catch_unwind(AssertUnwindSafe(|| {
+        to_i420(frame.data(), frame.stride(), width, height)
+    }));
     let mut buffer = match converted {
         Ok(Some(buffer)) => buffer,
         Ok(None) => return,
@@ -576,17 +624,28 @@ mod tests {
         // Яркость по BT.601: у красного около 82, у синего около 41.
         let red = to_i420(&bgra_frame(0, 0, 255), 8, 2, 2).expect("кадр переведён");
         let (y, u, v) = red.data();
-        assert!(y.iter().all(|&y| (75..=90).contains(&y)), "красный ярче: y={y:?} u={u:?} v={v:?}");
+        assert!(
+            y.iter().all(|&y| (75..=90).contains(&y)),
+            "красный ярче: y={y:?} u={u:?} v={v:?}"
+        );
         let blue = to_i420(&bgra_frame(255, 0, 0), 8, 2, 2).expect("кадр переведён");
         let (y, u, v) = blue.data();
-        assert!(y.iter().all(|&y| (35..=50).contains(&y)), "синий темнее: y={y:?} u={u:?} v={v:?}");
+        assert!(
+            y.iter().all(|&y| (35..=50).contains(&y)),
+            "синий темнее: y={y:?} u={u:?} v={v:?}"
+        );
     }
 
     #[test]
     fn wide_frame_within_the_cap_is_kept_as_is() {
         let (width, height) = (2000, 100);
-        let frame = to_i420(&vec![255; (width * 4 * height) as usize], width * 4, width, height).expect("кадр переведён");
-        assert_eq!((frame.width(), frame.height()), (2000, 100), "натив до потолка идёт без ресемплинга");
+        let frame =
+            to_i420(&vec![255; (width * 4 * height) as usize], width * 4, width, height).expect("кадр переведён");
+        assert_eq!(
+            (frame.width(), frame.height()),
+            (2000, 100),
+            "натив до потолка идёт без ресемплинга"
+        );
         let (y, _, _) = frame.data();
         assert!(y.iter().all(|&v| v >= 230), "белый кадр остаётся белым: {}", y[0]);
     }
@@ -594,7 +653,8 @@ mod tests {
     #[test]
     fn wide_frame_is_scaled_down_to_the_cap() {
         let (width, height) = (3200, 100);
-        let frame = to_i420(&vec![255; (width * 4 * height) as usize], width * 4, width, height).expect("кадр переведён");
+        let frame =
+            to_i420(&vec![255; (width * 4 * height) as usize], width * 4, width, height).expect("кадр переведён");
         assert_eq!((frame.width(), frame.height()), (2560, 80));
         let (y, _, _) = frame.data();
         assert!(y.iter().all(|&v| v >= 230), "белый кадр остаётся белым: {}", y[0]);
@@ -623,15 +683,27 @@ mod tests {
         for row in 0..height as usize {
             let line = &y[row * width as usize..row * width as usize + width as usize];
             // Яркость по BT.601: у красного около 82, у синего около 41.
-            assert!(line[..2].iter().all(|&y| (75..=90).contains(&y)), "слева красное: {line:?}");
-            assert!(line[2..].iter().all(|&y| (35..=50).contains(&y)), "справа синее: {line:?}");
+            assert!(
+                line[..2].iter().all(|&y| (75..=90).contains(&y)),
+                "слева красное: {line:?}"
+            );
+            assert!(
+                line[2..].iter().all(|&y| (35..=50).contains(&y)),
+                "справа синее: {line:?}"
+            );
         }
     }
 
     #[test]
     fn frame_that_does_not_fit_its_data_is_rejected() {
-        assert!(to_i420(&bgra_frame(0, 0, 0), 4, 2, 2).is_none(), "шаг меньше строки пикселей");
-        assert!(to_i420(&bgra_frame(0, 0, 0)[..12], 8, 2, 2).is_none(), "данных меньше `stride × height`");
+        assert!(
+            to_i420(&bgra_frame(0, 0, 0), 4, 2, 2).is_none(),
+            "шаг меньше строки пикселей"
+        );
+        assert!(
+            to_i420(&bgra_frame(0, 0, 0)[..12], 8, 2, 2).is_none(),
+            "данных меньше `stride × height`"
+        );
     }
 
     #[test]

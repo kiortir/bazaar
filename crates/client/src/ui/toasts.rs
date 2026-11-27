@@ -119,7 +119,9 @@ impl Toasts {
                                 // Длинный путь к папке переносится; тост не шире 420 px.
                                 ui.set_max_width(420.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(egui::RichText::new(text.as_str()).color(theme::TEXT.gamma_multiply(alpha)));
+                                    ui.label(
+                                        egui::RichText::new(text.as_str()).color(theme::TEXT.gamma_multiply(alpha)),
+                                    );
                                     // «Перейти» — только у тостов с папкой (решение 23).
                                     if folder.is_some() && crate::ui::widgets::link_button(ui, JUMP).clicked() {
                                         jump = folder.clone();
@@ -148,9 +150,17 @@ mod tests {
         let text = "Запись остановлена. Файлы: C:/Записи/встреча";
         toasts.push_folder_at(text.to_string(), Some(folder.clone()), now);
         toasts.push_folder_at("Ссылка скопирована".to_string(), None, now);
-        assert_eq!(toasts.folders(now), [(text.to_string(), folder)], "папку знает только тост о записи");
+        assert_eq!(
+            toasts.folders(now),
+            [(text.to_string(), folder)],
+            "папку знает только тост о записи"
+        );
         let gone: [(String, std::path::PathBuf); 0] = [];
-        assert_eq!(toasts.folders(now + std::time::Duration::from_millis(3601)), gone, "3,6 с — тост с кнопкой ушёл");
+        assert_eq!(
+            toasts.folders(now + std::time::Duration::from_millis(3601)),
+            gone,
+            "3,6 с — тост с кнопкой ушёл"
+        );
     }
 
     #[test]
@@ -163,6 +173,10 @@ mod tests {
         assert_eq!(toasts.texts(now), ["два", "три", "четыре"], "старейший вытеснен");
         // Краткий план писал `[""] as [&str; 0]`: приведение массивов не primitive и не собирается.
         let gone: [&str; 0] = [];
-        assert_eq!(toasts.texts(now + std::time::Duration::from_millis(3601)), gone, "3,6 с — все ушли");
+        assert_eq!(
+            toasts.texts(now + std::time::Duration::from_millis(3601)),
+            gone,
+            "3,6 с — все ушли"
+        );
     }
 }

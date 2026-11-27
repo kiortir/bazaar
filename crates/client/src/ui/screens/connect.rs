@@ -125,10 +125,7 @@ impl CreateServer {
 
     /// Форма готова к отправке: поля без ошибок и запрос ещё не идёт.
     pub fn ready(&self) -> bool {
-        self.errors.name.is_none()
-            && self.errors.secret.is_none()
-            && self.errors.url.is_none()
-            && !self.busy
+        self.errors.name.is_none() && self.errors.secret.is_none() && self.errors.url.is_none() && !self.busy
     }
 
     /// Адрес сервиса из поля: без пробелов по краям и без завершающих слэшей.
@@ -166,12 +163,7 @@ const SIDE: i8 = 72;
 const TOP: i8 = 40;
 
 /// Рисует экран и возвращает действия пользователя за этот кадр.
-pub fn show(
-    ui: &mut egui::Ui,
-    ctx: &egui::Context,
-    state: &mut Connect,
-    settings: &Settings,
-) -> Vec<ConnectAction> {
+pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Connect, settings: &Settings) -> Vec<ConnectAction> {
     let mut actions = Vec::new();
     // Ссылка созрела для проверки: запрос запустит машина состояний (задача 10), ответ
     // вернётся в `set_result`, поэтому экрану достаточно отдать ссылку наружу.
@@ -213,9 +205,7 @@ pub fn show(
                 state.check.on_edit(&state.link_text, Instant::now());
             }
             // Вставка в поле ссылки: проверяем текущий текст сразу, без паузы (спека 8.2).
-            if link_response.has_focus()
-                && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))))
-            {
+            if link_response.has_focus() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
                 state.check.on_paste(&state.link_text, Instant::now());
             }
             status_line(ui, state);
@@ -301,9 +291,15 @@ fn try_join(state: &mut Connect, actions: &mut Vec<ConnectAction>) {
         state.name_error = Some(error);
         return;
     }
-    let Ok(link) = Link::parse(&state.link_text) else { return };
+    let Ok(link) = Link::parse(&state.link_text) else {
+        return;
+    };
     if let LinkState::Valid { info, .. } = state.check.state() {
-        actions.push(ConnectAction::Join { name: state.name.trim().to_string(), link, info });
+        actions.push(ConnectAction::Join {
+            name: state.name.trim().to_string(),
+            link,
+            info,
+        });
     }
 }
 
@@ -314,67 +310,72 @@ fn show_create(ui: &mut egui::Ui, state: &mut Connect, actions: &mut Vec<Connect
     let Some(create) = state.create.as_mut() else { return };
     let mut submit_pressed = false;
     let mut cancel_pressed = false;
-    let response = egui::Modal::new(egui::Id::unique("connect-create-server"))
-        .show(ui.ctx(), |ui| {
-            // «Узкий» диалог прототипа: 460 px с полями.
-            ui.set_min_width(460.0);
-            ui.label(RichText::new(CREATE_TITLE).font(egui::FontId::new(18.0, theme::heavy_family())));
-            ui.label(RichText::new(CREATE_LEAD).size(15.0).color(theme::TEXT_SECONDARY));
-            ui.add_space(6.0);
+    let response = egui::Modal::new(egui::Id::unique("connect-create-server")).show(ui.ctx(), |ui| {
+        // «Узкий» диалог прототипа: 460 px с полями.
+        ui.set_min_width(460.0);
+        ui.label(RichText::new(CREATE_TITLE).font(egui::FontId::new(18.0, theme::heavy_family())));
+        ui.label(RichText::new(CREATE_LEAD).size(15.0).color(theme::TEXT_SECONDARY));
+        ui.add_space(6.0);
 
-            // Имя сервера; правка снимает и отказ прошлого запроса — он был про старые значения.
-            let name = field(ui, SERVER_NAME_LABEL, Some(SERVER_NAME_HINT), "create-name", &mut create.name);
-            if name.changed() {
-                create.errors.name = None;
-                create.failed = None;
-            }
-            if let Some(error) = create.errors.name {
-                ui.label(RichText::new(error).small().color(theme::RED));
-            }
+        // Имя сервера; правка снимает и отказ прошлого запроса — он был про старые значения.
+        let name = field(
+            ui,
+            SERVER_NAME_LABEL,
+            Some(SERVER_NAME_HINT),
+            "create-name",
+            &mut create.name,
+        );
+        if name.changed() {
+            create.errors.name = None;
+            create.failed = None;
+        }
+        if let Some(error) = create.errors.name {
+            ui.label(RichText::new(error).small().color(theme::RED));
+        }
 
-            // Секрет организатора; проверок нет, отказ 401 приходит в `failed`.
-            let secret = field(ui, SECRET_LABEL, None, "create-secret", &mut create.secret);
-            if secret.changed() {
-                create.failed = None;
-            }
-            let mut secret_error = create.errors.secret;
-            if matches!(create.failed, Some(ApiError::BadOrganizerSecret)) {
-                secret_error = Some("Неверный секрет организатора");
-            }
-            if let Some(error) = secret_error {
-                ui.label(RichText::new(error).small().color(theme::RED));
-            }
+        // Секрет организатора; проверок нет, отказ 401 приходит в `failed`.
+        let secret = field(ui, SECRET_LABEL, None, "create-secret", &mut create.secret);
+        if secret.changed() {
+            create.failed = None;
+        }
+        let mut secret_error = create.errors.secret;
+        if matches!(create.failed, Some(ApiError::BadOrganizerSecret)) {
+            secret_error = Some("Неверный секрет организатора");
+        }
+        if let Some(error) = secret_error {
+            ui.label(RichText::new(error).small().color(theme::RED));
+        }
 
-            // Адрес сервиса ссылок.
-            let url = field(ui, URL_LABEL, None, "create-url", &mut create.url);
-            if url.changed() {
-                create.errors.url = None;
-                create.failed = None;
-            }
-            if let Some(error) = create.errors.url {
-                ui.label(RichText::new(error).small().color(theme::RED));
-            }
+        // Адрес сервиса ссылок.
+        let url = field(ui, URL_LABEL, None, "create-url", &mut create.url);
+        if url.changed() {
+            create.errors.url = None;
+            create.failed = None;
+        }
+        if let Some(error) = create.errors.url {
+            ui.label(RichText::new(error).small().color(theme::RED));
+        }
 
-            // Неудача не про поля — над кнопками; «Повторить» — только когда сервер не ответил.
-            if let Some(failed) = &create.failed
-                && !matches!(failed, ApiError::BadOrganizerSecret)
-            {
-                ui.label(RichText::new(failed.text()).small().color(theme::RED));
-                if failed.retryable() && link_button(ui, RETRY).clicked() {
-                    submit_pressed = true;
-                }
+        // Неудача не про поля — над кнопками; «Повторить» — только когда сервер не ответил.
+        if let Some(failed) = &create.failed
+            && !matches!(failed, ApiError::BadOrganizerSecret)
+        {
+            ui.label(RichText::new(failed.text()).small().color(theme::RED));
+            if failed.retryable() && link_button(ui, RETRY).clicked() {
+                submit_pressed = true;
             }
+        }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // «Создать» недоступна, пока запрос идёт.
-                if crate::ui::widgets::primary_button_on(ui, CREATE, !create.busy).clicked() {
-                    submit_pressed = true;
-                }
-                if button(ui, CANCEL).clicked() {
-                    cancel_pressed = true;
-                }
-            });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // «Создать» недоступна, пока запрос идёт.
+            if crate::ui::widgets::primary_button_on(ui, CREATE, !create.busy).clicked() {
+                submit_pressed = true;
+            }
+            if button(ui, CANCEL).clicked() {
+                cancel_pressed = true;
+            }
         });
+    });
 
     let submit = submit_pressed && !create.busy;
     let cancel = cancel_pressed || response.should_close();
@@ -406,8 +407,14 @@ mod tests {
 
     fn server(name: &str) -> ServerInfo {
         ServerInfo {
-            server: ServerBrief { id: "Ab3xYzQwEr12".into(), name: name.into() },
-            rooms: vec![RoomInfo { id: "default".into(), name: "Default".into() }],
+            server: ServerBrief {
+                id: "Ab3xYzQwEr12".into(),
+                name: name.into(),
+            },
+            rooms: vec![RoomInfo {
+                id: "default".into(),
+                name: "Default".into(),
+            }],
         }
     }
 
@@ -432,7 +439,9 @@ mod tests {
         let dialog_was_open = state.create.is_some();
         if !dialog_was_open {
             for label in ["Войти", "Создать сервер"] {
-                let Some((_, pos, size)) = frame_texts.iter().find(|(t, _, _)| t == label) else { continue };
+                let Some((_, pos, size)) = frame_texts.iter().find(|(t, _, _)| t == label) else {
+                    continue;
+                };
                 let pos = *pos + *size * 0.5;
                 let press = egui::Event::PointerButton {
                     pos,
@@ -479,16 +488,20 @@ mod tests {
         shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) => {
-                    Some((text.galley.text().to_string(), text.pos, text.galley.size()))
-                }
+                egui::Shape::Text(text) => Some((text.galley.text().to_string(), text.pos, text.galley.size())),
                 _ => None,
             })
             .collect()
     }
 
     fn connect() -> Connect {
-        Connect { link_text: String::new(), check: LinkCheck::default(), name: "Анна".into(), name_error: None, create: None }
+        Connect {
+            link_text: String::new(),
+            check: LinkCheck::default(),
+            name: "Анна".into(),
+            name_error: None,
+            create: None,
+        }
     }
 
     /// Приводит проверку ссылки к заданному результату тем же путём, что и экран.
@@ -498,7 +511,10 @@ mod tests {
         if state.check.state() == LinkState::Unreadable {
             return state; // нечитаемая ссылка без запроса
         }
-        let link = state.check.due(Instant::now() + Duration::from_millis(400)).expect("ссылка должна уйти в проверку");
+        let link = state
+            .check
+            .due(Instant::now() + Duration::from_millis(400))
+            .expect("ссылка должна уйти в проверку");
         state.check.set_result(&link, result);
         state
     }
@@ -511,9 +527,15 @@ mod tests {
         state.link_text = URL.into();
         state.check.on_edit(URL, Instant::now());
         let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
-        assert!(texts.iter().any(|(t, _)| t == "Проверяем ссылку…"), "Checking — «Проверяем ссылку…» не показан");
+        assert!(
+            texts.iter().any(|(t, _)| t == "Проверяем ссылку…"),
+            "Checking — «Проверяем ссылку…» не показан"
+        );
         for (result, expected) in [
-            (Err(ApiError::InvalidLink), "Ссылка неверна. Попросите её у участников сервера."),
+            (
+                Err(ApiError::InvalidLink),
+                "Ссылка неверна. Попросите её у участников сервера.",
+            ),
             (Err(ApiError::ServerUnavailable), "Сервер недоступен"),
             (Err(ApiError::BadResponse), "Сервер недоступен"),
         ] {
@@ -523,13 +545,18 @@ mod tests {
         }
         let mut state = checked(connect(), &Ok(server("Штаб")));
         let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
-        assert!(texts.iter().any(|(t, _)| t == "Штаб"), "Valid — имя сервера не показано");
+        assert!(
+            texts.iter().any(|(t, _)| t == "Штаб"),
+            "Valid — имя сервера не показано"
+        );
         let mut state = connect();
         state.link_text = "не ссылка".into();
         state.check.on_edit("не ссылка", Instant::now());
         let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
         assert!(
-            texts.iter().any(|(t, _)| t == "Не получилось прочитать ссылку. Вставьте ссылку, которую вам прислали."),
+            texts
+                .iter()
+                .any(|(t, _)| t == "Не получилось прочитать ссылку. Вставьте ссылку, которую вам прислали."),
             "Unreadable — отказ не показан"
         );
     }
@@ -545,14 +572,19 @@ mod tests {
         let link = state.check.due(Instant::now() + Duration::from_millis(400)).unwrap();
         state.check.set_result(&link, &Err(ApiError::InvalidLink));
         let (actions, _) = show_offscreen(&ctx, &mut state, &settings);
-        assert!(!actions.iter().any(|a| matches!(a, ConnectAction::Join { .. })), "после отказа «Войти» не срабатывает");
+        assert!(
+            !actions.iter().any(|a| matches!(a, ConnectAction::Join { .. })),
+            "после отказа «Войти» не срабатывает"
+        );
         // Проверка удалась: «Войти» срабатывает и несёт имя, ссылку и сведения о сервере.
         state.name = "Дима".into();
         state.check.on_edit(URL, Instant::now());
         let link = state.check.due(Instant::now() + Duration::from_millis(400)).unwrap();
         state.check.set_result(&link, &Ok(server("Штаб")));
         let (actions, _) = show_offscreen(&ctx, &mut state, &settings);
-        let Some(ConnectAction::Join { name, link, info }) = actions.iter().find(|a| matches!(a, ConnectAction::Join { .. })) else {
+        let Some(ConnectAction::Join { name, link, info }) =
+            actions.iter().find(|a| matches!(a, ConnectAction::Join { .. }))
+        else {
             panic!("после успеха «Войти» срабатывает");
         };
         assert_eq!(name, "Дима");
@@ -580,7 +612,10 @@ mod tests {
         settings.server_url = "https://<service-domain>".into();
         let mut state = connect();
         let (actions, _) = show_offscreen(&ctx, &mut state, &settings);
-        assert!(actions.iter().any(|a| matches!(a, ConnectAction::OpenCreate)), "кнопка «Создать сервер» не нарисована");
+        assert!(
+            actions.iter().any(|a| matches!(a, ConnectAction::OpenCreate)),
+            "кнопка «Создать сервер» не нарисована"
+        );
         state.open_create(&settings); // предзаполнение обрабатывает экран
         let create = state.create.as_ref().unwrap();
         assert_eq!(create.secret, "organizer");
@@ -596,10 +631,18 @@ mod tests {
     fn create_validates_name_and_address() {
         // Экран в проверках диалога не участвует — держим его рядом для контекста.
         let _state = connect();
-        let mut create = CreateServer { name: "  ".into(), secret: "s".into(), url: "ftp://x".into(), ..Default::default() };
+        let mut create = CreateServer {
+            name: "  ".into(),
+            secret: "s".into(),
+            url: "ftp://x".into(),
+            ..Default::default()
+        };
         create.validate();
         assert_eq!(create.errors.name, Some("Введите имя сервера"));
-        assert_eq!(create.errors.url, Some("Адрес сервера должен начинаться с http:// или https://"));
+        assert_eq!(
+            create.errors.url,
+            Some("Адрес сервера должен начинаться с http:// или https://")
+        );
         create.name = "я".repeat(65);
         create.url = "https://<service-domain>".into();
         create.validate();
@@ -615,27 +658,58 @@ mod tests {
         let ctx = egui::Context::default();
         let settings = Settings::default();
         let mut state = connect();
-        let mut create = CreateServer { name: "Штаб".into(), secret: "s".into(), url: "https://x".into(), ..Default::default() };
+        let mut create = CreateServer {
+            name: "Штаб".into(),
+            secret: "s".into(),
+            url: "https://x".into(),
+            ..Default::default()
+        };
         create.failed = Some(ApiError::BadOrganizerSecret);
         state.create = Some(create);
         let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
-        assert!(texts.iter().any(|(t, _)| t == "Неверный секрет организатора"), "401 — под полем секрета");
+        assert!(
+            texts.iter().any(|(t, _)| t == "Неверный секрет организатора"),
+            "401 — под полем секрета"
+        );
         assert!(texts.iter().any(|(t, _)| t == "Создать сервер"));
-        let mut create = CreateServer { name: "Штаб".into(), secret: "s".into(), url: "https://x".into(), ..Default::default() };
+        let mut create = CreateServer {
+            name: "Штаб".into(),
+            secret: "s".into(),
+            url: "https://x".into(),
+            ..Default::default()
+        };
         create.failed = Some(ApiError::ServerUnavailable);
         state.create = Some(create);
         let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
-        assert!(texts.iter().any(|(t, _)| t == "Сервер недоступен"), "недоступен — над кнопками");
+        assert!(
+            texts.iter().any(|(t, _)| t == "Сервер недоступен"),
+            "недоступен — над кнопками"
+        );
         assert!(texts.iter().any(|(t, _)| t == "Повторить"));
     }
 
     #[test]
     fn base_drops_edge_spaces_and_trailing_slashes() {
-        let create = CreateServer { name: "Штаб".into(), secret: "s".into(), url: "  https://x.example/  ".into(), ..Default::default() };
-        assert_eq!(create.base(), "https://x.example", "пробелы по краям и завершающий слэш не уходят в запрос");
-        let bare = CreateServer { url: "https://x.example".into(), ..create.clone() };
+        let create = CreateServer {
+            name: "Штаб".into(),
+            secret: "s".into(),
+            url: "  https://x.example/  ".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            create.base(),
+            "https://x.example",
+            "пробелы по краям и завершающий слэш не уходят в запрос"
+        );
+        let bare = CreateServer {
+            url: "https://x.example".into(),
+            ..create.clone()
+        };
         assert_eq!(bare.base(), "https://x.example");
-        let path = CreateServer { url: "https://x.example/sub/".into(), ..create.clone() };
+        let path = CreateServer {
+            url: "https://x.example/sub/".into(),
+            ..create.clone()
+        };
         assert_eq!(path.base(), "https://x.example/sub", "путь адреса сохраняется");
     }
 }

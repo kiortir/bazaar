@@ -3,12 +3,10 @@
 
 use std::{
     fs::File,
-    path::{Path, PathBuf},
     io::{self, BufWriter, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     time::Duration,
 };
-
-
 
 use super::{RecordingError, SAMPLE_RATE};
 

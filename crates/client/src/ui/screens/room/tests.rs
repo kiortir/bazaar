@@ -1,8 +1,8 @@
 //! Тесты комнаты: раскладка плиток и панелей, шапка, текстуры и прямоугольник показа.
 use std::time::{Duration, Instant};
 
+use super::texture::{ARROW_OUTLINE, screen_rect};
 use super::*;
-use super::texture::{screen_rect, ARROW_OUTLINE};
 use crate::share::cursor;
 
 const WINDOW: egui::Vec2 = egui::vec2(1280.0, 800.0);
@@ -20,16 +20,28 @@ fn row(identity: &str, name: &str) -> ParticipantRow {
 }
 
 fn me() -> ParticipantRow {
-    ParticipantRow { identity: "me".into(), name: "Дима".into(), is_self: true, ..row("", "") }
+    ParticipantRow {
+        identity: "me".into(),
+        name: "Дима".into(),
+        is_self: true,
+        ..row("", "")
+    }
 }
 
 /// Анна показывает экран.
 fn anna() -> ParticipantRow {
-    ParticipantRow { screen_on: true, screen_codec: "VP9".into(), ..row("a", "Анна") }
+    ParticipantRow {
+        screen_on: true,
+        screen_codec: "VP9".into(),
+        ..row("a", "Анна")
+    }
 }
 
 fn room() -> Room {
-    let info = RoomInfo { id: "default".into(), name: "Default".into() };
+    let info = RoomInfo {
+        id: "default".into(),
+        name: "Default".into(),
+    };
     Room::new(RoomMedia::default(), info, "Штаб".into(), "Дима".into(), false)
 }
 
@@ -59,9 +71,10 @@ fn draw_frame(
     let drawn = shapes
         .iter()
         .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) => {
-                Some(Drawn { text: text.galley.text().to_string(), rect: egui::Rect::from_min_size(text.pos, text.galley.size()) })
-            }
+            egui::Shape::Text(text) => Some(Drawn {
+                text: text.galley.text().to_string(),
+                rect: egui::Rect::from_min_size(text.pos, text.galley.size()),
+            }),
             _ => None,
         })
         .collect();
@@ -69,7 +82,10 @@ fn draw_frame(
 }
 
 /// Рисует комнату без ввода; первый кадр раскладывает панели, смотрим второй.
-fn show_offscreen(ctx: &egui::Context, state: &mut Room) -> (Vec<RoomAction>, Vec<Drawn>, Vec<egui::epaint::ClippedShape>) {
+fn show_offscreen(
+    ctx: &egui::Context,
+    state: &mut Room,
+) -> (Vec<RoomAction>, Vec<Drawn>, Vec<egui::epaint::ClippedShape>) {
     show_offscreen_at(ctx, state, WINDOW)
 }
 
@@ -116,7 +132,11 @@ fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
 /// «Нажимает» на текст `label` и возвращает действия кадра с отпусканием.
 fn click(ctx: &egui::Context, state: &mut Room, label: &str) -> Vec<RoomAction> {
     let (_, drawn, _) = show_offscreen(ctx, state);
-    let target = drawn.iter().find(|d| d.text == label).map(|d| d.rect.center()).unwrap_or_else(|| panic!("«{label}» не нарисован"));
+    let target = drawn
+        .iter()
+        .find(|d| d.text == label)
+        .map(|d| d.rect.center())
+        .unwrap_or_else(|| panic!("«{label}» не нарисован"));
     let _ = draw_frame(ctx, state, WINDOW, vec![press(target, true)]);
     draw_frame(ctx, state, WINDOW, vec![press(target, false)]).0
 }
@@ -124,14 +144,22 @@ fn click(ctx: &egui::Context, state: &mut Room, label: &str) -> Vec<RoomAction> 
 /// Кладёт в очередь чужой экран белый кадр: исходный 1920×1080, текстура 64×36.
 fn load_screen(ctx: &egui::Context, state: &mut Room) {
     let generation = state.media.frames.generation();
-    state.media.frames.replace(generation, (1920, 1080), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+    state.media.frames.replace(
+        generation,
+        (1920, 1080),
+        egui::ColorImage::filled([64, 36], egui::Color32::WHITE),
+    );
     state.refresh_textures(ctx);
 }
 
 /// То же для своего превью.
 fn load_preview(ctx: &egui::Context, state: &mut Room) {
     let generation = state.media.preview.generation();
-    state.media.preview.replace(generation, (1920, 1080), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+    state.media.preview.replace(
+        generation,
+        (1920, 1080),
+        egui::ColorImage::filled([64, 36], egui::Color32::WHITE),
+    );
     state.refresh_textures(ctx);
 }
 
@@ -142,14 +170,22 @@ fn content_follows_the_table_of_states() {
     use Content::*;
     // Смотрю чужой показ — его экран, даже при своём показе.
     assert_eq!(content(true, true, false, true, true), Screen);
-    assert_eq!(content(true, true, true, false, false), Screen, "кадр есть — показываем его, отказ не мешает");
+    assert_eq!(
+        content(true, true, true, false, false),
+        Screen,
+        "кадр есть — показываем его, отказ не мешает"
+    );
     // Кадр ещё не пришёл — плитки (решение 22); экран не принимается — сообщение.
     assert_eq!(content(true, false, false, false, false), Tiles);
     assert_eq!(content(true, false, true, false, false), ScreenFailed);
     // Своё превью — только когда чужой экран не смотрится; без своего кадра — плитки.
     assert_eq!(content(false, false, false, true, true), OwnPreview);
     assert_eq!(content(false, false, false, true, false), Tiles);
-    assert_eq!(content(false, true, false, false, false), Tiles, "кадр без выбора не показывается");
+    assert_eq!(
+        content(false, true, false, false, false),
+        Tiles,
+        "кадр без выбора не показывается"
+    );
 }
 
 #[test]
@@ -159,7 +195,8 @@ fn tile_status_keeps_its_priority() {
     assert_eq!(tile_status(false, true, false), TileStatus::Recording);
     assert_eq!(tile_status(false, false, false), TileStatus::MicrophoneOff);
     assert_eq!(tile_status(false, false, true), TileStatus::None);
-    let texts = |showing, recording, microphone_on, is_self| tile_status(showing, recording, microphone_on).text(is_self);
+    let texts =
+        |showing, recording, microphone_on, is_self| tile_status(showing, recording, microphone_on).text(is_self);
     assert_eq!(texts(true, false, true, false), Some("показывает экран"));
     assert_eq!(texts(true, false, true, true), Some("вы показываете экран"));
     assert_eq!(texts(false, true, true, false), Some("ведёт запись"));
@@ -194,7 +231,11 @@ fn tiles_put_the_user_last_and_count_own_showing() {
         ("Дима".to_string(), TileStatus::Showing),
         "свой показ важнее своей записи"
     );
-    assert_eq!(names(&Sharing::Starting, true)[3].1, TileStatus::Recording, "запускающийся показ ещё не показ");
+    assert_eq!(
+        names(&Sharing::Starting, true)[3].1,
+        TileStatus::Recording,
+        "запускающийся показ ещё не показ"
+    );
 }
 
 #[test]
@@ -214,9 +255,15 @@ fn tile_rows_are_centred() {
     let six = tile_rects(area, 6);
     assert!((six[4].top() - six[0].bottom() - 28.0).abs() < 0.5, "между рядами 28");
     let last = egui::Rect::from_min_max(six[4].min, six[5].max);
-    assert!((last.center().x - area.center().x).abs() < 0.5, "неполный ряд по центру: {last:?}");
+    assert!(
+        (last.center().x - area.center().x).abs() < 0.5,
+        "неполный ряд по центру: {last:?}"
+    );
     // Узкая область: по одной в ряду.
-    let narrow = tile_rects(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 600.0)), 3);
+    let narrow = tile_rects(
+        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 600.0)),
+        3,
+    );
     assert!(narrow[2].top() > narrow[0].top(), "третья плитка переносится");
 }
 
@@ -228,8 +275,14 @@ fn header_counts_people_and_names_recorders() {
     assert_eq!(recorders_line(&[]), None, "чужой записи нет — метки нет");
     let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
     assert_eq!(recorders_line(&names(&["Вера"])).as_deref(), Some("Запись ведёт Вера"));
-    assert_eq!(recorders_line(&names(&["Анна", "Вера"])).as_deref(), Some("Запись ведут Анна и Вера"));
-    assert_eq!(screen_hint(Some((1920, 1080)), "VP9").as_deref(), Some("1920×1080 · VP9"));
+    assert_eq!(
+        recorders_line(&names(&["Анна", "Вера"])).as_deref(),
+        Some("Запись ведут Анна и Вера")
+    );
+    assert_eq!(
+        screen_hint(Some((1920, 1080)), "VP9").as_deref(),
+        Some("1920×1080 · VP9")
+    );
     assert_eq!(screen_hint(Some((1920, 1080)), "").as_deref(), Some("1920×1080"));
     assert_eq!(screen_hint(None, "VP9"), None);
 }
@@ -238,15 +291,30 @@ fn header_counts_people_and_names_recorders() {
 fn record_toast_is_shown_once_per_recording() {
     let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
     let mut toasts = RecordToasts::default();
-    assert_eq!(toasts.update(&names(&["Вера"]), true), vec!["Вера".to_string()], "пишущий появился");
+    assert_eq!(
+        toasts.update(&names(&["Вера"]), true),
+        vec!["Вера".to_string()],
+        "пишущий появился"
+    );
     // Сообщение повторяется раз в 5 секунд — тост не повторяется.
     for _ in 0..5 {
-        assert!(toasts.update(&names(&["Вера"]), true).is_empty(), "повтор сообщения не даёт тоста");
+        assert!(
+            toasts.update(&names(&["Вера"]), true).is_empty(),
+            "повтор сообщения не даёт тоста"
+        );
     }
-    assert!(toasts.update(&names(&["Вера", "Анна"]), true).contains(&"Анна".to_string()), "новый пишущий — новый тост");
+    assert!(
+        toasts
+            .update(&names(&["Вера", "Анна"]), true)
+            .contains(&"Анна".to_string()),
+        "новый пишущий — новый тост"
+    );
     // Собственное переподключение: список пустеет и возвращается — молча.
     assert!(toasts.update(&[], false).is_empty());
-    assert!(toasts.update(&names(&["Вера"]), true).is_empty(), "после переподключения о прежнем не говорят");
+    assert!(
+        toasts.update(&names(&["Вера"]), true).is_empty(),
+        "после переподключения о прежнем не говорят"
+    );
     // Запись закончилась при живой связи и началась снова — тост снова.
     assert!(toasts.update(&[], true).is_empty());
     assert_eq!(toasts.update(&names(&["Вера"]), true), vec!["Вера".to_string()]);
@@ -255,13 +323,20 @@ fn record_toast_is_shown_once_per_recording() {
 #[test]
 fn share_toast_names_who_stopped_and_skips_reconnects() {
     let mut toasts = ShareToasts::default();
-    assert!(toasts.update(&[me(), anna()], true).is_empty(), "вход в комнату с идущим показом — без тоста");
+    assert!(
+        toasts.update(&[me(), anna()], true).is_empty(),
+        "вход в комнату с идущим показом — без тоста"
+    );
     assert!(toasts.update(&[me(), anna()], true).is_empty());
     // Анна закончила показ.
     assert_eq!(toasts.update(&[me(), row("a", "Анна")], true), vec!["Анна".to_string()]);
     // Анна снова показывает и выходит из комнаты — показ кончился.
     assert!(toasts.update(&[me(), anna()], true).is_empty());
-    assert_eq!(toasts.update(&[me()], true), vec!["Анна".to_string()], "уход показывающего — конец показа");
+    assert_eq!(
+        toasts.update(&[me()], true),
+        vec!["Анна".to_string()],
+        "уход показывающего — конец показа"
+    );
     // Собственное переподключение: строки исчезают и возвращаются — тоста нет.
     toasts.update(&[me(), anna()], true);
     assert!(toasts.update(&[], false).is_empty(), "во время переподключения — молча");
@@ -281,15 +356,27 @@ fn preview_is_fed_only_while_it_is_shown() {
     let mut state = room();
     state.media.preview_target.set(Some((320, 180)));
     state.refresh_textures(&ctx);
-    assert_eq!(state.media.preview_target.get(), None, "показа нет — цель снята, захват не переводит кадры");
+    assert_eq!(
+        state.media.preview_target.get(),
+        None,
+        "показа нет — цель снята, захват не переводит кадры"
+    );
     state.sharing = Sharing::Active("Монитор 1".to_string());
     load_preview(&ctx, &mut state);
     state.media.preview_target.set(Some((320, 180)));
     state.refresh_textures(&ctx);
-    assert_eq!(state.media.preview_target.get(), Some((320, 180)), "превью показывается — цель живёт");
+    assert_eq!(
+        state.media.preview_target.get(),
+        Some((320, 180)),
+        "превью показывается — цель живёт"
+    );
     state.watching = Some("a".into());
     state.refresh_textures(&ctx);
-    assert_eq!(state.media.preview_target.get(), None, "смотрим чужой экран — своё превью не переводится");
+    assert_eq!(
+        state.media.preview_target.get(),
+        None,
+        "смотрим чужой экран — своё превью не переводится"
+    );
     assert_eq!(state.preview.size(), None, "и его текстура сброшена");
 }
 
@@ -299,10 +386,18 @@ fn new_choice_resets_the_screen_and_keeps_the_name() {
     state.participants = vec![me(), anna()];
     state.screen_error = Some(("Анна".to_string(), "тик".to_string()));
     state.watching_changed(Some("a".into()));
-    assert_eq!(state.watched_name.as_deref(), Some("Анна"), "имя показывающего — для шапки");
+    assert_eq!(
+        state.watched_name.as_deref(),
+        Some("Анна"),
+        "имя показывающего — для шапки"
+    );
     assert_eq!(state.screen_error, None, "новый выбор снимает отказ приёма");
     state.watching_changed(None);
-    assert_eq!(state.watched_name.as_deref(), Some("Анна"), "имя прошлого выбора не мешает");
+    assert_eq!(
+        state.watched_name.as_deref(),
+        Some("Анна"),
+        "имя прошлого выбора не мешает"
+    );
 }
 
 // ---- состояния 5.5 без окна ----
@@ -315,15 +410,23 @@ fn room_shows_tiles_header_dock_and_the_people_panel() {
     state.participants = vec![me(), row("a", "Анна"), row("b", "Борис"), row("c", "Вера")];
     let (actions, drawn, shapes) = show_offscreen(&ctx, &mut state);
     assert!(actions.is_empty(), "без кликов действий нет");
-    assert!(text(&drawn, "Default") && text(&drawn, "4 человека в комнате"), "шапка: комната и счёт");
+    assert!(
+        text(&drawn, "Default") && text(&drawn, "4 человека в комнате"),
+        "шапка: комната и счёт"
+    );
     for label in ["Микрофон", "Показать экран", "Запись", "Выйти"] {
         assert!(text(&drawn, label), "кнопка «{label}» на месте");
     }
-    assert!(text(&drawn, "Участники") && text(&drawn, "4"), "панель участников открыта и считает всех");
+    assert!(
+        text(&drawn, "Участники") && text(&drawn, "4"),
+        "панель участников открыта и считает всех"
+    );
     for label in ["Анна", "Борис", "Вера", "Дима", "(вы)", "В комнате Default"] {
         assert!(text(&drawn, label), "«{label}» не нарисован");
     }
-    assert!(!text(&drawn, "Закончить показ") && !text(&drawn, "Остановить запись") && !text(&drawn, "Перестать смотреть"));
+    assert!(
+        !text(&drawn, "Закончить показ") && !text(&drawn, "Остановить запись") && !text(&drawn, "Перестать смотреть")
+    );
     assert!(!text(&drawn, "показывает экран"), "никто не показывает");
     assert!(image_rect(&shapes).is_none(), "кадра нет");
     // На плитках остальные в порядке списка, пользователь — последним.
@@ -336,7 +439,10 @@ fn room_shows_tiles_header_dock_and_the_people_panel() {
             .rect
             .left()
     };
-    assert!(tile("Анна") < tile("Борис") && tile("Борис") < tile("Вера") && tile("Вера") < tile("Дима"), "пользователь на плитках последний");
+    assert!(
+        tile("Анна") < tile("Борис") && tile("Борис") < tile("Вера") && tile("Вера") < tile("Дима"),
+        "пользователь на плитках последний"
+    );
 }
 
 /// `#room,anna`: смотрю чужой экран.
@@ -349,17 +455,26 @@ fn watching_shows_the_screen_and_its_caption() {
     state.watched_name = Some("Анна".into());
     load_screen(&ctx, &mut state);
     let (_, drawn, shapes) = show_offscreen(&ctx, &mut state);
-    assert!(text(&drawn, "Экран Анна") && text(&drawn, "1920×1080"), "шапка называет экран и размер");
+    assert!(
+        text(&drawn, "Экран Анна") && text(&drawn, "1920×1080"),
+        "шапка называет экран и размер"
+    );
     assert!(!text(&drawn, "последний кадр"), "показ идёт");
     assert!(text(&drawn, "Перестать смотреть"));
     assert!(text(&drawn, "Смотрю"), "кнопка Анны активна");
     assert!(!text(&drawn, "показывает экран"), "плиток нет — в области экран");
     let image = image_rect(&shapes).expect("кадр нарисован");
-    assert!(image.left() >= 232.0 && image.right() <= 992.0 && image.top() >= 48.0, "кадр в основной области: {image:?}");
+    assert!(
+        image.left() >= 232.0 && image.right() <= 992.0 && image.top() >= 48.0,
+        "кадр в основной области: {image:?}"
+    );
     // Показывающий закончил показ: последний кадр остаётся с пометкой (6.2).
     state.participants = vec![me(), row("a", "Анна"), row("b", "Борис")];
     let (_, drawn, shapes) = show_offscreen(&ctx, &mut state);
-    assert!(text(&drawn, "последний кадр") && text(&drawn, "Экран Анна"), "шапка помечает последний кадр");
+    assert!(
+        text(&drawn, "последний кадр") && text(&drawn, "Экран Анна"),
+        "шапка помечает последний кадр"
+    );
     assert!(image_rect(&shapes).is_some(), "последний кадр стоит в области");
     // Показывающий вышел: кадр стоит, имя помним.
     state.participants = vec![me(), row("b", "Борис")];
@@ -377,10 +492,16 @@ fn tiles_wait_for_the_first_frame() {
     state.watching = Some("a".into());
     state.watched_name = Some("Анна".into());
     let (_, drawn, shapes) = show_offscreen(&ctx, &mut state);
-    assert!(text(&drawn, "Экран Анна") && text(&drawn, "Перестать смотреть"), "шапка уже называет экран");
+    assert!(
+        text(&drawn, "Экран Анна") && text(&drawn, "Перестать смотреть"),
+        "шапка уже называет экран"
+    );
     assert!(text(&drawn, "показывает экран"), "кадра нет — плитки");
     assert!(image_rect(&shapes).is_none());
-    assert!(!drawn.iter().any(|d| d.text.starts_with("Ждём экран")), "заглушек ожидания нет");
+    assert!(
+        !drawn.iter().any(|d| d.text.starts_with("Ждём экран")),
+        "заглушек ожидания нет"
+    );
 }
 
 #[test]
@@ -392,7 +513,10 @@ fn screen_failure_lands_in_the_main_area() {
     state.watched_name = Some("Анна".into());
     state.screen_error = Some(("Анна".to_string(), "тик".to_string()));
     let (_, drawn, shapes) = show_offscreen(&ctx, &mut state);
-    assert!(text(&drawn, "Не удалось показать экран Анна: тик"), "сообщение в основной области");
+    assert!(
+        text(&drawn, "Не удалось показать экран Анна: тик"),
+        "сообщение в основной области"
+    );
     assert!(!text(&drawn, "показывает экран"), "плиток нет — только сообщение");
     assert!(text(&drawn, "Перестать смотреть"), "выбор держится");
     assert!(image_rect(&shapes).is_none());
@@ -413,7 +537,10 @@ fn own_share_shows_the_preview_and_recording_shows_the_timer() {
     let (_, drawn, shapes) = show_offscreen(&ctx, &mut state);
     assert!(text(&drawn, "Вы показываете «Монитор 1»"), "шапка называет источник");
     assert_eq!(count(&drawn, "Закончить показ"), 2, "в шапке и в панели управления");
-    assert!(text(&drawn, "Остановить запись") && text(&drawn, "12:34"), "таймер идёт от старта записи");
+    assert!(
+        text(&drawn, "Остановить запись") && text(&drawn, "12:34"),
+        "таймер идёт от старта записи"
+    );
     assert!(!text(&drawn, "Запись"), "кнопки «Запись» нет, пока идёт запись");
     assert!(image_rect(&shapes).is_some(), "своё превью в основной области");
     assert!(!text(&drawn, "показывает экран"), "плиток нет");
@@ -423,8 +550,15 @@ fn own_share_shows_the_preview_and_recording_shows_the_timer() {
     state.watched_name = Some("Анна".into());
     load_screen(&ctx, &mut state);
     let (_, drawn, _) = show_offscreen(&ctx, &mut state);
-    assert!(text(&drawn, "Экран Анна") && text(&drawn, "Перестать смотреть"), "в шапке — просмотр (5.4)");
-    assert_eq!(count(&drawn, "Закончить показ"), 1, "своя кнопка показа — в панели управления");
+    assert!(
+        text(&drawn, "Экран Анна") && text(&drawn, "Перестать смотреть"),
+        "в шапке — просмотр (5.4)"
+    );
+    assert_eq!(
+        count(&drawn, "Закончить показ"),
+        1,
+        "своя кнопка показа — в панели управления"
+    );
 }
 
 #[test]
@@ -434,10 +568,17 @@ fn starting_share_keeps_the_button_silent() {
     state.participants = vec![me()];
     state.sharing = Sharing::Starting;
     let (_, drawn) = look(&ctx, &mut state);
-    assert!(text(&drawn, "Показать экран"), "пока показ запускается, кнопка на месте");
+    assert!(
+        text(&drawn, "Показать экран"),
+        "пока показ запускается, кнопка на месте"
+    );
     assert!(!text(&drawn, "Закончить показ"));
     // Кнопка недоступна: клик не открывает диалог и второй показ не запускает.
-    assert!(!click(&ctx, &mut state, "Показать экран").iter().any(|a| matches!(a, RoomAction::PickScreenSource)));
+    assert!(
+        !click(&ctx, &mut state, "Показать экран")
+            .iter()
+            .any(|a| matches!(a, RoomAction::PickScreenSource))
+    );
 }
 
 /// `#room,veraRec`: другой участник пишет.
@@ -453,7 +594,10 @@ fn another_recorder_is_marked_in_the_header_and_on_the_tile() {
     assert!(!text(&drawn, "вы ведёте запись"), "своей записи нет");
     state.recorders = vec!["Анна".to_string(), "Вера".to_string()];
     let (_, drawn) = look(&ctx, &mut state);
-    assert!(text(&drawn, "Запись ведут Анна и Вера"), "несколько пишущих — «Запись ведут … и …»");
+    assert!(
+        text(&drawn, "Запись ведут Анна и Вера"),
+        "несколько пишущих — «Запись ведут … и …»"
+    );
 }
 
 /// `#room,anna,micOff,reconnect`: микрофон выключен, идёт переподключение.
@@ -468,8 +612,14 @@ fn off_microphone_and_reconnecting_are_named() {
     let (_, drawn) = look(&ctx, &mut state);
     assert!(text(&drawn, "микрофон выключен"), "строка состояния на своей плитке");
     assert!(text(&drawn, "Микрофон выключен"), "строка пользователя в сайдбаре");
-    assert!(!text(&drawn, "В комнате Default"), "выключенный микрофон важнее (решение P2)");
-    assert!(text(&drawn, "Связь с комнатой потеряна. Переподключение…"), "плашка переподключения");
+    assert!(
+        !text(&drawn, "В комнате Default"),
+        "выключенный микрофон важнее (решение P2)"
+    );
+    assert!(
+        text(&drawn, "Связь с комнатой потеряна. Переподключение…"),
+        "плашка переподключения"
+    );
     // Показ при переподключении всё равно можно выбрать — правила MVP 8 без изменений.
     assert!(text(&drawn, "показывает экран"));
 }
@@ -485,17 +635,30 @@ fn narrow_window_hides_the_people_panel_and_keeps_the_dock_whole() {
         let (actions, drawn, _) = show_offscreen_at(&ctx, &mut state, small);
         (actions, drawn)
     };
-    assert!(!text(&drawn, "Участники"), "до 1120 px панель участников по умолчанию скрыта");
+    assert!(
+        !text(&drawn, "Участники"),
+        "до 1120 px панель участников по умолчанию скрыта"
+    );
     for label in ["Микрофон", "Показать экран", "Запись", "Выйти"] {
-        let rect = drawn.iter().find(|d| d.text == label).unwrap_or_else(|| panic!("«{label}»")).rect;
-        assert!(rect.bottom() <= 600.0 && rect.left() >= 0.0 && rect.right() <= 960.0, "{label} обрезан: {rect:?}");
+        let rect = drawn
+            .iter()
+            .find(|d| d.text == label)
+            .unwrap_or_else(|| panic!("«{label}»"))
+            .rect;
+        assert!(
+            rect.bottom() <= 600.0 && rect.left() >= 0.0 && rect.right() <= 960.0,
+            "{label} обрезан: {rect:?}"
+        );
     }
     state.people = Some(true);
     let (_, drawn) = {
         let (actions, drawn, _) = show_offscreen_at(&ctx, &mut state, small);
         (actions, drawn)
     };
-    assert!(text(&drawn, "Участники"), "выбор переключателя открывает панель и в узком окне");
+    assert!(
+        text(&drawn, "Участники"),
+        "выбор переключателя открывает панель и в узком окне"
+    );
 }
 
 #[test]
@@ -505,7 +668,10 @@ fn clicks_report_the_users_intention() {
     state.participants = vec![me(), anna()];
     // Строка «показывает экран» на плитке — кнопка (решение P4).
     assert!(click(&ctx, &mut state, "показывает экран").contains(&RoomAction::Watch(Some("a".into()))));
-    assert!(click(&ctx, &mut state, "Смотреть").contains(&RoomAction::Watch(Some("a".into()))), "«Смотреть» в панели участников");
+    assert!(
+        click(&ctx, &mut state, "Смотреть").contains(&RoomAction::Watch(Some("a".into()))),
+        "«Смотреть» в панели участников"
+    );
     state.watching = Some("a".into());
     state.watched_name = Some("Анна".into());
     assert!(click(&ctx, &mut state, "Перестать смотреть").contains(&RoomAction::Watch(None)));
@@ -541,7 +707,10 @@ fn screen_rect_at_100_percent_keeps_pixels() {
         1.0,
     );
     assert_eq!(target, (400, 300));
-    assert_eq!(rect, egui::Rect::from_min_size(egui::pos2(200.0, 150.0), egui::vec2(400.0, 300.0)));
+    assert_eq!(
+        rect,
+        egui::Rect::from_min_size(egui::pos2(200.0, 150.0), egui::vec2(400.0, 300.0))
+    );
 }
 
 #[test]
@@ -552,7 +721,16 @@ fn cursor_is_painted_over_the_frame_rect() {
     state.participants = vec![me(), anna()];
     state.watching = Some("a".into());
     state.watched_name = Some("Анна".into());
-    state.media.cursor.update("a", cursor::Sample { seq: 1, visible: true, x: 0.5, y: 0.5 }, Instant::now());
+    state.media.cursor.update(
+        "a",
+        cursor::Sample {
+            seq: 1,
+            visible: true,
+            x: 0.5,
+            y: 0.5,
+        },
+        Instant::now(),
+    );
     load_screen(&ctx, &mut state);
     let (_, _, shapes) = show_offscreen(&ctx, &mut state);
     let arrow = shapes.iter().find_map(|clipped| match &clipped.shape {
@@ -563,9 +741,15 @@ fn cursor_is_painted_over_the_frame_rect() {
     });
     let arrow = arrow.expect("стрелка курсора нарисована");
     let frame = image_rect(&shapes).expect("кадр нарисован");
-    assert!(arrow.intersects(frame), "курсор внутри кадра: {arrow:?} против {frame:?}");
+    assert!(
+        arrow.intersects(frame),
+        "курсор внутри кадра: {arrow:?} против {frame:?}"
+    );
     let center = frame.center();
-    assert!((arrow.center().x - center.x).abs() < 20.0, "кончик у центра кадра: {arrow:?}");
+    assert!(
+        (arrow.center().x - center.x).abs() < 20.0,
+        "кончик у центра кадра: {arrow:?}"
+    );
 }
 
 #[test]
@@ -591,11 +775,19 @@ fn screen_texture_follows_new_frames_and_clears() {
     screen.refresh(&ctx, &frames, &ScreenTarget::default());
     assert_eq!(screen.size(), None, "кадра ещё не было");
 
-    frames.replace(frames.generation(), (64, 36), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+    frames.replace(
+        frames.generation(),
+        (64, 36),
+        egui::ColorImage::filled([64, 36], egui::Color32::WHITE),
+    );
     screen.refresh(&ctx, &frames, &ScreenTarget::default());
     assert_eq!(screen.size(), Some((64, 36)));
 
-    frames.replace(frames.generation(), (32, 32), egui::ColorImage::filled([32, 32], egui::Color32::BLACK));
+    frames.replace(
+        frames.generation(),
+        (32, 32),
+        egui::ColorImage::filled([32, 32], egui::Color32::BLACK),
+    );
     screen.refresh(&ctx, &frames, &ScreenTarget::default());
     assert_eq!(screen.size(), Some((32, 32)), "новый кадр заменяет прежний");
 
@@ -606,7 +798,11 @@ fn screen_texture_follows_new_frames_and_clears() {
     screen.refresh(&ctx, &frames, &ScreenTarget::default());
     assert_eq!(screen.size(), None);
 
-    frames.replace(frames.generation(), (8, 8), egui::ColorImage::filled([8, 8], egui::Color32::BLACK));
+    frames.replace(
+        frames.generation(),
+        (8, 8),
+        egui::ColorImage::filled([8, 8], egui::Color32::BLACK),
+    );
     screen.refresh(&ctx, &frames, &ScreenTarget::default());
     assert_eq!(screen.size(), Some((8, 8)), "новый кадр загружается в новую текстуру");
 }
@@ -616,7 +812,11 @@ fn screen_texture_is_dropped_with_the_frame_queue() {
     let ctx = egui::Context::default();
     let frames = LatestFrame::default();
     let mut screen = ScreenTexture::default();
-    frames.replace(frames.generation(), (64, 36), egui::ColorImage::filled([64, 36], egui::Color32::WHITE));
+    frames.replace(
+        frames.generation(),
+        (64, 36),
+        egui::ColorImage::filled([64, 36], egui::Color32::WHITE),
+    );
     screen.refresh(&ctx, &frames, &ScreenTarget::default());
     assert_eq!(screen.size(), Some((64, 36)));
 

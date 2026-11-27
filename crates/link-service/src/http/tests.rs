@@ -1,13 +1,12 @@
 //! Тесты HTTP: маршруты, проверки секретов, ошибки хранилища; LiveKit подменяется
 //! заглушкой `RoomGate`.
 
-
-use livekit_api::services::{ServiceError, ServerError, ServerErrorCode};
+use livekit_api::services::{ServerError, ServerErrorCode, ServiceError};
 use livekit_protocol as proto;
 
-use super::*;
 use super::dto::ParticipantDto;
-use super::gate::{listed, room_options, BoxFut, RoomError, RoomGate};
+use super::gate::{BoxFut, RoomError, RoomGate, listed, room_options};
+use super::*;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine;
@@ -74,17 +73,15 @@ fn test_app() -> (Router, Arc<FakeGate>, Arc<SqliteStore>) {
         token_ttl_secs: 600,
         db: String::new(),
     });
-    let app = router(AppState { cfg, gate: gate.clone(), store: store.clone() });
+    let app = router(AppState {
+        cfg,
+        gate: gate.clone(),
+        store: store.clone(),
+    });
     (app, gate, store)
 }
 
-async fn call(
-    app: &Router,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    auth: Option<&str>,
-) -> (StatusCode, Value) {
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>, auth: Option<&str>) -> (StatusCode, Value) {
     let mut request = Request::builder()
         .method(method)
         .uri(uri)
@@ -105,7 +102,14 @@ async fn call(
 
 /// Создаёт сервер «Штаб» организатором и возвращает ответ сервиса.
 async fn create(app: &Router, name: &str) -> Value {
-    let (status, json) = call(app, "POST", "/api/servers", Some(json!({ "name": name })), Some(ORGANIZER)).await;
+    let (status, json) = call(
+        app,
+        "POST",
+        "/api/servers",
+        Some(json!({ "name": name })),
+        Some(ORGANIZER),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{json}");
     json
 }
@@ -121,7 +125,11 @@ fn participant(identity: &str, name: &str, source: proto::TrackSource, muted: bo
     proto::ParticipantInfo {
         identity: identity.to_string(),
         name: name.to_string(),
-        tracks: vec![proto::TrackInfo { source: source as i32, muted, ..Default::default() }],
+        tracks: vec![proto::TrackInfo {
+            source: source as i32,
+            muted,
+            ..Default::default()
+        }],
         ..Default::default()
     }
 }
@@ -143,8 +151,18 @@ async fn servers_without_secret_is_401() {
 #[tokio::test]
 async fn servers_with_wrong_secret_is_401() {
     let (app, _, store) = test_app();
-    let (status, json) = call(&app, "POST", "/api/servers", Some(json!({ "name": "Штаб" })), Some("nope")).await;
-    assert_eq!((status, json["error"].clone()), (StatusCode::UNAUTHORIZED, json!("unauthorized")));
+    let (status, json) = call(
+        &app,
+        "POST",
+        "/api/servers",
+        Some(json!({ "name": "Штаб" })),
+        Some("nope"),
+    )
+    .await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::UNAUTHORIZED, json!("unauthorized"))
+    );
     assert_eq!(store.server_by_link(&store::link_hash("nope")).unwrap(), None);
 }
 
@@ -152,8 +170,19 @@ async fn servers_with_wrong_secret_is_401() {
 async fn link_secret_does_not_create_servers() {
     let (app, _, _) = test_app();
     let (_, secret) = create_with_secret(&app).await;
-    let (status, _) = call(&app, "POST", "/api/servers", Some(json!({ "name": "Ещё" })), Some(&secret)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "секрет ссылки открывает вход, но не создание");
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/servers",
+        Some(json!({ "name": "Ещё" })),
+        Some(&secret),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "секрет ссылки открывает вход, но не создание"
+    );
 }
 
 #[tokio::test]
@@ -162,9 +191,19 @@ async fn created_link_opens_its_server() {
     let (created, secret) = create_with_secret(&app).await;
     // Ссылка, которую вернул сервис, читается клиентом.
     let link = Link::parse(created["url"].as_str().unwrap()).unwrap();
-    assert_eq!(link, Link { base: "https://voice.example.com".to_string(), secret: secret.clone() });
+    assert_eq!(
+        link,
+        Link {
+            base: "https://voice.example.com".to_string(),
+            secret: secret.clone()
+        }
+    );
     assert_eq!(created["name"], "Штаб");
-    assert_eq!(created["rooms"], json!([{ "id": "default", "name": "Default" }]), "комната одна — Default");
+    assert_eq!(
+        created["rooms"],
+        json!([{ "id": "default", "name": "Default" }]),
+        "комната одна — Default"
+    );
     let (status, server) = call(&app, "GET", "/api/server", None, Some(&secret)).await;
     assert_eq!(status, StatusCode::OK, "{server}");
     assert_eq!(server["server"], json!({ "id": created["id"], "name": "Штаб" }));
@@ -176,12 +215,23 @@ async fn creation_stores_the_hash_of_the_secret() {
     let (app, _, store) = test_app();
     let (created, secret) = create_with_secret(&app).await;
     // Сервер находится по SHA-256 секрета — значит, в базе лежит хеш, а не секрет.
-    let stored = store.server_by_link(&store::link_hash(&secret)).unwrap().expect("сервер найден по хешу ссылки");
+    let stored = store
+        .server_by_link(&store::link_hash(&secret))
+        .unwrap()
+        .expect("сервер найден по хешу ссылки");
     assert_eq!(stored.id, created["id"].as_str().unwrap());
     assert_eq!(stored.key.len(), 32);
     assert_eq!(stored.rooms.len(), 1, "комната одна");
-    assert_eq!((stored.rooms[0].id.as_str(), stored.rooms[0].name.as_str()), ("default", "Default"));
-    assert_eq!(store.server_by_link(&store::link_hash("Kl9mNopQrSt8Uv7Wx6Yz5Q")).unwrap(), None);
+    assert_eq!(
+        (stored.rooms[0].id.as_str(), stored.rooms[0].name.as_str()),
+        ("default", "Default")
+    );
+    assert_eq!(
+        store
+            .server_by_link(&store::link_hash("Kl9mNopQrSt8Uv7Wx6Yz5Q"))
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -192,7 +242,11 @@ async fn checking_a_link_reads_only_the_database() {
         let (status, _) = call(&app, "GET", "/api/server", None, Some(&secret)).await;
         assert_eq!(status, StatusCode::OK);
     }
-    assert_eq!(gate.ensured.load(Ordering::SeqCst), 0, "проверка ссылки не создаёт комнату LiveKit");
+    assert_eq!(
+        gate.ensured.load(Ordering::SeqCst),
+        0,
+        "проверка ссылки не создаёт комнату LiveKit"
+    );
     assert!(gate.asked.lock().unwrap().is_empty(), "в LiveKit не ходили");
 }
 
@@ -201,9 +255,16 @@ async fn unknown_link_is_403() {
     let (app, gate, _) = test_app();
     for auth in [None, Some("nope"), Some("Kl9mNopQrSt8Uv7Wx6Yz5Q"), Some("")] {
         let (status, json) = call(&app, "GET", "/api/server", None, auth).await;
-        assert_eq!((status, json["error"].clone()), (StatusCode::FORBIDDEN, json!("invalid_link")), "секрет {auth:?}");
+        assert_eq!(
+            (status, json["error"].clone()),
+            (StatusCode::FORBIDDEN, json!("invalid_link")),
+            "секрет {auth:?}"
+        );
     }
-    assert!(gate.asked.lock().unwrap().is_empty(), "по неверной ссылке в LiveKit не ходили");
+    assert!(
+        gate.asked.lock().unwrap().is_empty(),
+        "по неверной ссылке в LiveKit не ходили"
+    );
 }
 
 #[tokio::test]
@@ -254,8 +315,14 @@ async fn participants_are_503_when_livekit_does_not_answer() {
 async fn token_carries_the_key_and_grants_and_ensures_the_room() {
     let (app, gate, store) = test_app();
     let (created, secret) = create_with_secret(&app).await;
-    let (status, json) =
-        call(&app, "POST", "/api/rooms/default/token", Some(json!({ "name": "Анна" })), Some(&secret)).await;
+    let (status, json) = call(
+        &app,
+        "POST",
+        "/api/rooms/default/token",
+        Some(json!({ "name": "Анна" })),
+        Some(&secret),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["url"], "wss://voice.example.com");
     let livekit_room = format!("{}-default", created["id"].as_str().unwrap());
@@ -266,12 +333,25 @@ async fn token_carries_the_key_and_grants_and_ensures_the_room() {
     assert_eq!(payload["video"]["canSubscribe"], true);
     assert_eq!(payload["video"]["canPublishData"], true);
     assert_eq!(payload["name"], "Анна");
-    assert!(payload["sub"].as_str().is_some_and(|identity| identity.starts_with("p_")), "случайный идентификатор");
+    assert!(
+        payload["sub"]
+            .as_str()
+            .is_some_and(|identity| identity.starts_with("p_")),
+        "случайный идентификатор"
+    );
     // Ключ шифрования едет с токеном: тот самый, что лежит в базе.
-    assert_eq!(json["key"].as_str().unwrap().len(), 43, "32 байта в base64url без заполнения");
+    assert_eq!(
+        json["key"].as_str().unwrap().len(),
+        43,
+        "32 байта в base64url без заполнения"
+    );
     let stored = store.server_by_link(&store::link_hash(&secret)).unwrap().unwrap();
     assert_eq!(json["key"], B64.encode(stored.key));
-    assert_eq!(*gate.asked.lock().unwrap(), [livekit_room], "комната LiveKit создана при выдаче токена");
+    assert_eq!(
+        *gate.asked.lock().unwrap(),
+        [livekit_room],
+        "комната LiveKit создана при выдаче токена"
+    );
 }
 
 #[tokio::test]
@@ -279,9 +359,18 @@ async fn token_is_503_when_the_livekit_room_cannot_be_ensured() {
     let (app, gate, _) = test_app();
     let (_, secret) = create_with_secret(&app).await;
     gate.ensure_fails.store(true, Ordering::SeqCst);
-    let (status, json) =
-        call(&app, "POST", "/api/rooms/default/token", Some(json!({ "name": "Анна" })), Some(&secret)).await;
-    assert_eq!((status, json["error"].clone()), (StatusCode::SERVICE_UNAVAILABLE, json!("room_unavailable")));
+    let (status, json) = call(
+        &app,
+        "POST",
+        "/api/rooms/default/token",
+        Some(json!({ "name": "Анна" })),
+        Some(&secret),
+    )
+    .await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("room_unavailable"))
+    );
 }
 
 #[tokio::test]
@@ -290,18 +379,44 @@ async fn refusals_are_checked_in_order_link_room_name() {
     let (_, secret) = create_with_secret(&app).await;
     // Ссылка: неизвестный секрет — 403, даже с испорченным телом.
     let (status, json) = call(&app, "POST", "/api/rooms/default/token", None, Some("nope")).await;
-    assert_eq!((status, json["error"].clone()), (StatusCode::FORBIDDEN, json!("invalid_link")));
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("invalid_link"))
+    );
     let (status, json) = call(&app, "GET", "/api/rooms/default/participants", None, Some("nope")).await;
-    assert_eq!((status, json["error"].clone()), (StatusCode::FORBIDDEN, json!("invalid_link")));
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("invalid_link"))
+    );
     // Комната: не из списка комнат сервера — 404.
-    let (status, json) = call(&app, "POST", "/api/rooms/other/token", Some(json!({ "name": "Анна" })), Some(&secret)).await;
-    assert_eq!((status, json["error"].clone()), (StatusCode::NOT_FOUND, json!("unknown_room")));
+    let (status, json) = call(
+        &app,
+        "POST",
+        "/api/rooms/other/token",
+        Some(json!({ "name": "Анна" })),
+        Some(&secret),
+    )
+    .await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_room"))
+    );
     let (status, json) = call(&app, "GET", "/api/rooms/other/participants", None, Some(&secret)).await;
-    assert_eq!((status, json["error"].clone()), (StatusCode::NOT_FOUND, json!("unknown_room")));
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_room"))
+    );
     // Имя: пустое, из пробелов и длиннее 64 символов — 400; без тела и с не-JSON — тоже.
-    for body in [json!({ "name": "" }), json!({ "name": "   " }), json!({ "name": "я".repeat(65) })] {
+    for body in [
+        json!({ "name": "" }),
+        json!({ "name": "   " }),
+        json!({ "name": "я".repeat(65) }),
+    ] {
         let (status, json) = call(&app, "POST", "/api/rooms/default/token", Some(body), Some(&secret)).await;
-        assert_eq!((status, json["error"].clone()), (StatusCode::BAD_REQUEST, json!("bad_request")));
+        assert_eq!(
+            (status, json["error"].clone()),
+            (StatusCode::BAD_REQUEST, json!("bad_request"))
+        );
     }
     for body in [None, Some(json!("не json"))] {
         let (status, _) = call(&app, "POST", "/api/rooms/default/token", body, Some(&secret)).await;
@@ -309,18 +424,43 @@ async fn refusals_are_checked_in_order_link_room_name() {
     }
     // Поля срока нет ни в одном ответе: у ссылки и токена его больше нет.
     let (_, server) = call(&app, "GET", "/api/server", None, Some(&secret)).await;
-    let (_, created) = call(&app, "POST", "/api/servers", Some(json!({ "name": "Ещё" })), Some(ORGANIZER)).await;
-    assert!(!server.to_string().contains("expires") && !created.to_string().contains("expires"), "{server} {created}");
+    let (_, created) = call(
+        &app,
+        "POST",
+        "/api/servers",
+        Some(json!({ "name": "Ещё" })),
+        Some(ORGANIZER),
+    )
+    .await;
+    assert!(
+        !server.to_string().contains("expires") && !created.to_string().contains("expires"),
+        "{server} {created}"
+    );
     // До верного имени в LiveKit не ходили.
-    assert!(gate.asked.lock().unwrap().is_empty(), "{:?}", gate.asked.lock().unwrap());
+    assert!(
+        gate.asked.lock().unwrap().is_empty(),
+        "{:?}",
+        gate.asked.lock().unwrap()
+    );
 }
 
 #[tokio::test]
 async fn create_rejects_blank_and_long_names() {
     let (app, gate, _) = test_app();
     for name in ["", "   ", &"я".repeat(65)] {
-        let (status, json) = call(&app, "POST", "/api/servers", Some(json!({ "name": name })), Some(ORGANIZER)).await;
-        assert_eq!((status, json["error"].clone()), (StatusCode::BAD_REQUEST, json!("bad_request")), "имя {name:?}");
+        let (status, json) = call(
+            &app,
+            "POST",
+            "/api/servers",
+            Some(json!({ "name": name })),
+            Some(ORGANIZER),
+        )
+        .await;
+        assert_eq!(
+            (status, json["error"].clone()),
+            (StatusCode::BAD_REQUEST, json!("bad_request")),
+            "имя {name:?}"
+        );
     }
     for body in [None, Some(json!({ "name": 7 })), Some(json!("не json"))] {
         let (status, _) = call(&app, "POST", "/api/servers", body, Some(ORGANIZER)).await;
@@ -329,7 +469,10 @@ async fn create_rejects_blank_and_long_names() {
     // Граничное имя из 64 символов проходит, пробелы по краям отбрасываются.
     let created = create(&app, &format!(" {} ", "я".repeat(64))).await;
     assert_eq!(created["name"], "я".repeat(64));
-    assert!(gate.asked.lock().unwrap().is_empty(), "создание сервера не трогает LiveKit");
+    assert!(
+        gate.asked.lock().unwrap().is_empty(),
+        "создание сервера не трогает LiveKit"
+    );
 }
 
 #[test]
@@ -348,8 +491,14 @@ fn missing_livekit_room_is_an_empty_list() {
             meta: Default::default(),
         }))
     };
-    assert_eq!(listed(Err(code(ServerErrorCode::NOT_FOUND))).unwrap(), Vec::<proto::ParticipantInfo>::new());
-    assert!(listed(Err(code(ServerErrorCode::INTERNAL))).is_err(), "другая ошибка LiveKit — не пустой список");
+    assert_eq!(
+        listed(Err(code(ServerErrorCode::NOT_FOUND))).unwrap(),
+        Vec::<proto::ParticipantInfo>::new()
+    );
+    assert!(
+        listed(Err(code(ServerErrorCode::INTERNAL))).is_err(),
+        "другая ошибка LiveKit — не пустой список"
+    );
     assert!(listed(Err(ServiceError::Env(std::env::VarError::NotPresent))).is_err());
     assert_eq!(listed(Ok(Vec::new())).unwrap(), Vec::<proto::ParticipantInfo>::new());
 }
@@ -365,9 +514,15 @@ fn participant_flags_follow_unmuted_tracks() {
         ..Default::default()
     };
     let dto = ParticipantDto::from(sound_of_share);
-    assert!(!dto.microphone_on && !dto.screen_on, "звук показа — не показ и не микрофон");
+    assert!(
+        !dto.microphone_on && !dto.screen_on,
+        "звук показа — не показ и не микрофон"
+    );
     let muted = participant("p_v", "Вера", proto::TrackSource::ScreenShare, true);
-    assert!(!ParticipantDto::from(muted).screen_on, "выключенный трек считается выключенным");
+    assert!(
+        !ParticipantDto::from(muted).screen_on,
+        "выключенный трек считается выключенным"
+    );
 }
 
 #[test]

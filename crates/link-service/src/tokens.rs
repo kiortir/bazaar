@@ -47,7 +47,11 @@ pub fn issue_token(cfg: &TokenConfig, room: &str, key: &[u8; 32], name: &str) ->
         .to_jwt()
         .map_err(|_| TokenError::TokenSigning)?;
 
-    Ok(TokenResponse { url: cfg.livekit_url.clone(), token, key: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key) })
+    Ok(TokenResponse {
+        url: cfg.livekit_url.clone(),
+        token,
+        key: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key),
+    })
 }
 
 #[cfg(test)]
@@ -81,7 +85,12 @@ mod tests {
         assert_eq!(payload["video"]["canSubscribe"], true);
         assert_eq!(payload["video"]["canPublishData"], true);
         assert_eq!(payload["name"], "Анна");
-        assert!(payload["sub"].as_str().is_some_and(|identity| identity.starts_with("p_")), "случайный идентификатор");
+        assert!(
+            payload["sub"]
+                .as_str()
+                .is_some_and(|identity| identity.starts_with("p_")),
+            "случайный идентификатор"
+        );
     }
 
     #[test]

@@ -2,9 +2,9 @@
 //! типов и ошибка API с HTTP-ответом (`ApiError`).
 
 use axum::{
+    Json,
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use livekit_protocol as proto;
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,10 @@ pub struct RoomDto {
 
 impl From<StoredRoom> for RoomDto {
     fn from(room: StoredRoom) -> Self {
-        Self { id: room.id, name: room.name }
+        Self {
+            id: room.id,
+            name: room.name,
+        }
     }
 }
 

@@ -121,7 +121,9 @@ fn authorized(request: ureq::Request, secret: &str) -> ureq::Request {
             _ => on_the_wire.push_str(&format!("%{byte:02X}")),
         }
     }
-    request.timeout(TIMEOUT).set("authorization", &format!("Bearer {on_the_wire}"))
+    request
+        .timeout(TIMEOUT)
+        .set("authorization", &format!("Bearer {on_the_wire}"))
 }
 
 /// Разбирает исход запроса: `denied_status` превращает в `denied`, 5xx и транспортную ошибку —
@@ -163,10 +165,17 @@ pub fn fetch_server(link: &Link) -> Result<ServerInfo, ApiError> {
 /// Меняет секрет ссылки на токен LiveKit и ключ шифрования. Ключ только приходит:
 /// в запросах клиента его нет никогда.
 pub fn fetch_token(link: &Link, room: &str, name: &str) -> Result<Fetched, ApiError> {
-    let response = authorized(ureq::post(&format!("{}/api/rooms/{room}/token", link.base)), &link.secret)
-        .send_json(serde_json::json!({ "name": name }));
+    let response = authorized(
+        ureq::post(&format!("{}/api/rooms/{room}/token", link.base)),
+        &link.secret,
+    )
+    .send_json(serde_json::json!({ "name": name }));
     let response: TokenResponseDto = read_json(send(response, 403, ApiError::InvalidLink)?)?;
-    Ok(Fetched { url: response.url, token: response.token, key: decode_key(&response.key)? })
+    Ok(Fetched {
+        url: response.url,
+        token: response.token,
+        key: decode_key(&response.key)?,
+    })
 }
 
 /// Ключ шифрования из ответа: 32 байта в base64url без заполнения.
@@ -192,13 +201,24 @@ pub fn create_server(base: &str, organizer_secret: &str, name: &str) -> Result<C
     let response = authorized(ureq::post(&format!("{}/api/servers", base)), organizer_secret)
         .send_json(serde_json::json!({ "name": name }));
     let dto: CreatedResponseDto = read_json(send(response, 401, ApiError::BadOrganizerSecret)?)?;
-    Ok(Created { server: ServerBrief { id: dto.id, name: dto.name }, rooms: dto.rooms, url: dto.url })
+    Ok(Created {
+        server: ServerBrief {
+            id: dto.id,
+            name: dto.name,
+        },
+        rooms: dto.rooms,
+        url: dto.url,
+    })
 }
 
 /// Перечисляет участников комнаты. Сервис отдаёт их в произвольном порядке (спека сервера 7),
 /// поэтому сортирует клиент: список в интерфейсе не должен прыгать от опроса к опросу.
 pub fn fetch_participants(link: &Link, room: &str) -> Result<Vec<ApiParticipant>, ApiError> {
-    let response = authorized(ureq::get(&format!("{}/api/rooms/{room}/participants", link.base)), &link.secret).call();
+    let response = authorized(
+        ureq::get(&format!("{}/api/rooms/{room}/participants", link.base)),
+        &link.secret,
+    )
+    .call();
     let mut rows = read_json::<ParticipantsResponseDto>(send(response, 403, ApiError::InvalidLink)?)?.participants;
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(rows)
@@ -216,10 +236,14 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "Ab3xYzQwEr12Cd5LmNo9Pq";
-    const SERVER: &str = r#"{"server":{"id":"Ab3xYzQwEr12","name":"Штаб"},"rooms":[{"id":"default","name":"Default"}]}"#;
+    const SERVER: &str =
+        r#"{"server":{"id":"Ab3xYzQwEr12","name":"Штаб"},"rooms":[{"id":"default","name":"Default"}]}"#;
 
     fn link(base: &str) -> Link {
-        Link { base: base.to_string(), secret: SECRET.to_string() }
+        Link {
+            base: base.to_string(),
+            secret: SECRET.to_string(),
+        }
     }
 
     /// Сервер на один запрос: возвращает свой адрес и канал с текстом запроса.
@@ -273,28 +297,59 @@ mod tests {
     fn server_request_carries_the_link_secret_and_nothing_else() {
         let (base, request) = serve_once("200 OK", SERVER);
         let server = fetch_server(&link(&base)).unwrap();
-        assert_eq!(server.server, ServerBrief { id: "Ab3xYzQwEr12".into(), name: "Штаб".into() });
-        assert_eq!(server.rooms, [RoomInfo { id: "default".into(), name: "Default".into() }]);
+        assert_eq!(
+            server.server,
+            ServerBrief {
+                id: "Ab3xYzQwEr12".into(),
+                name: "Штаб".into()
+            }
+        );
+        assert_eq!(
+            server.rooms,
+            [RoomInfo {
+                id: "default".into(),
+                name: "Default".into()
+            }]
+        );
         let request = request.recv().unwrap();
         // Заголовки сведены к строчным буквам — секрет сравнивается в том же регистре.
         let (head, body) = split(&request);
         assert!(head.starts_with("get /api/server http/1.1"), "{head}");
-        assert!(head.contains(&format!("authorization: bearer {}", SECRET.to_lowercase())), "{head}");
+        assert!(
+            head.contains(&format!("authorization: bearer {}", SECRET.to_lowercase())),
+            "{head}"
+        );
         assert!(body.is_empty(), "у запроса нет тела: ключу шифрования неоткуда утечь");
     }
 
     #[test]
     fn token_request_sends_the_name_and_brings_back_the_key() {
-        let body = format!(r#"{{"url":"wss://lk.example.com","token":"a.b.c","key":"{}"}}"#, B64.encode([7u8; 32]));
+        let body = format!(
+            r#"{{"url":"wss://lk.example.com","token":"a.b.c","key":"{}"}}"#,
+            B64.encode([7u8; 32])
+        );
         let (base, request) = serve_once("200 OK", &body);
         let fetched = fetch_token(&link(&base), "default", "Анна").unwrap();
-        assert_eq!(fetched, Fetched { url: "wss://lk.example.com".into(), token: "a.b.c".into(), key: [7; 32] });
+        assert_eq!(
+            fetched,
+            Fetched {
+                url: "wss://lk.example.com".into(),
+                token: "a.b.c".into(),
+                key: [7; 32]
+            }
+        );
         let request = request.recv().unwrap();
         let (head, body) = split(&request);
         assert!(head.starts_with("post /api/rooms/default/token http/1.1"), "{head}");
-        assert!(head.contains(&format!("authorization: bearer {}", SECRET.to_lowercase())), "{head}");
+        assert!(
+            head.contains(&format!("authorization: bearer {}", SECRET.to_lowercase())),
+            "{head}"
+        );
         // В теле только имя: ключ шифрования клиент никогда не отправляет.
-        assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(), json!({ "name": "Анна" }));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            json!({ "name": "Анна" })
+        );
     }
 
     #[test]
@@ -312,15 +367,24 @@ mod tests {
             assert_eq!(fetch_server(&link(&base)), Err(ApiError::ServerUnavailable), "{status}");
         }
         let (base, _) = serve_once("503 Service Unavailable", r#"{"error":"room_unavailable"}"#);
-        assert_eq!(fetch_token(&link(&base), "default", "Анна"), Err(ApiError::ServerUnavailable));
+        assert_eq!(
+            fetch_token(&link(&base), "default", "Анна"),
+            Err(ApiError::ServerUnavailable)
+        );
     }
 
     #[test]
     fn other_status_is_unexpected() {
         let (base, _) = serve_once("404 Not Found", r#"{"error":"unknown_room"}"#);
-        assert_eq!(fetch_token(&link(&base), "other", "Анна"), Err(ApiError::UnexpectedStatus(404)));
+        assert_eq!(
+            fetch_token(&link(&base), "other", "Анна"),
+            Err(ApiError::UnexpectedStatus(404))
+        );
         let (base, _) = serve_once("400 Bad Request", r#"{"error":"bad_request"}"#);
-        assert_eq!(fetch_token(&link(&base), "default", "Анна"), Err(ApiError::UnexpectedStatus(400)));
+        assert_eq!(
+            fetch_token(&link(&base), "default", "Анна"),
+            Err(ApiError::UnexpectedStatus(400))
+        );
     }
 
     #[test]
@@ -331,7 +395,11 @@ mod tests {
         for key in [B64.encode([7u8; 16]), "не base64***".to_string(), String::new()] {
             let body = format!(r#"{{"url":"wss://lk.example.com","token":"a.b.c","key":"{key}"}}"#);
             let (base, _) = serve_once("200 OK", &body);
-            assert_eq!(fetch_token(&link(&base), "default", "Анна"), Err(ApiError::BadResponse), "ключ {key:?}");
+            assert_eq!(
+                fetch_token(&link(&base), "default", "Анна"),
+                Err(ApiError::BadResponse),
+                "ключ {key:?}"
+            );
         }
     }
 
@@ -348,14 +416,21 @@ mod tests {
     #[test]
     fn only_unavailable_server_is_retryable() {
         assert!(ApiError::ServerUnavailable.retryable());
-        for error in [ApiError::InvalidLink, ApiError::UnexpectedStatus(404), ApiError::BadResponse] {
+        for error in [
+            ApiError::InvalidLink,
+            ApiError::UnexpectedStatus(404),
+            ApiError::BadResponse,
+        ] {
             assert!(!error.retryable(), "{error:?}");
         }
     }
 
     #[test]
     fn errors_name_their_texts() {
-        assert_eq!(ApiError::InvalidLink.text(), "Ссылка неверна. Попросите её у участников сервера.");
+        assert_eq!(
+            ApiError::InvalidLink.text(),
+            "Ссылка неверна. Попросите её у участников сервера."
+        );
         assert_eq!(ApiError::ServerUnavailable.text(), "Сервер недоступен");
         assert_eq!(ApiError::UnexpectedStatus(404).text(), "Сервер вернул ошибку 404");
     }
@@ -365,21 +440,39 @@ mod tests {
         let body = r#"{"id":"Ab3xYzQwEr12","name":"Штаб","url":"https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq","rooms":[{"id":"default","name":"Default"}]}"#;
         let (base, request) = serve_once("200 OK", body);
         let created = create_server(&base, "organizer", "Штаб").unwrap();
-        assert_eq!(created.server, ServerBrief { id: "Ab3xYzQwEr12".into(), name: "Штаб".into() });
-        assert_eq!(created.rooms, [RoomInfo { id: "default".into(), name: "Default".into() }]);
+        assert_eq!(
+            created.server,
+            ServerBrief {
+                id: "Ab3xYzQwEr12".into(),
+                name: "Штаб".into()
+            }
+        );
+        assert_eq!(
+            created.rooms,
+            [RoomInfo {
+                id: "default".into(),
+                name: "Default".into()
+            }]
+        );
         // Ссылка из ответа разбирается: из неё клиент берёт адрес сервиса и секрет.
         assert!(Link::parse(&created.url).is_ok());
         let request = request.recv().unwrap();
         let (head, body) = split(&request);
         assert!(head.starts_with("post /api/servers http/1.1"), "{head}");
         assert!(head.contains("authorization: bearer organizer"), "{head}");
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), json!({ "name": "Штаб" }));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            json!({ "name": "Штаб" })
+        );
     }
 
     #[test]
     fn wrong_organizer_secret_is_its_own_error() {
         let (base, _) = serve_once("401 Unauthorized", r#"{"error":"unauthorized"}"#);
-        assert_eq!(create_server(&base, "плохой", "Штаб"), Err(ApiError::BadOrganizerSecret));
+        assert_eq!(
+            create_server(&base, "плохой", "Штаб"),
+            Err(ApiError::BadOrganizerSecret)
+        );
         assert_eq!(ApiError::BadOrganizerSecret.text(), "Неверный секрет организатора");
         assert!(!ApiError::BadOrganizerSecret.retryable());
     }
@@ -391,22 +484,47 @@ mod tests {
             {"identity":"a","name":"Анна","microphone_on":false,"screen_on":true}]}"#;
         let (base, request) = serve_once("200 OK", body);
         let rows = fetch_participants(&link(&base), "default").unwrap();
-        assert_eq!(rows, vec![
-            ApiParticipant { identity: "a".into(), name: "Анна".into(), microphone_on: false, screen_on: true },
-            ApiParticipant { identity: "v".into(), name: "Вера".into(), microphone_on: true, screen_on: false },
-        ]);
+        assert_eq!(
+            rows,
+            vec![
+                ApiParticipant {
+                    identity: "a".into(),
+                    name: "Анна".into(),
+                    microphone_on: false,
+                    screen_on: true
+                },
+                ApiParticipant {
+                    identity: "v".into(),
+                    name: "Вера".into(),
+                    microphone_on: true,
+                    screen_on: false
+                },
+            ]
+        );
         let (head, _) = split(&request.recv().unwrap());
-        assert!(head.starts_with("get /api/rooms/default/participants http/1.1"), "{head}");
+        assert!(
+            head.starts_with("get /api/rooms/default/participants http/1.1"),
+            "{head}"
+        );
     }
 
     #[test]
     fn participants_refusals_follow_the_service_codes() {
         let (base, _) = serve_once("403 Forbidden", r#"{"error":"invalid_link"}"#);
         assert_eq!(fetch_participants(&link(&base), "default"), Err(ApiError::InvalidLink));
-        let (base, _) = serve_once("503 Service Unavailable", r#"{"error":"room_unavailable","detail":"…"}"#);
-        assert_eq!(fetch_participants(&link(&base), "default"), Err(ApiError::ServerUnavailable));
+        let (base, _) = serve_once(
+            "503 Service Unavailable",
+            r#"{"error":"room_unavailable","detail":"…"}"#,
+        );
+        assert_eq!(
+            fetch_participants(&link(&base), "default"),
+            Err(ApiError::ServerUnavailable)
+        );
         let (base, _) = serve_once("404 Not Found", r#"{"error":"unknown_room"}"#);
-        assert_eq!(fetch_participants(&link(&base), "default"), Err(ApiError::UnexpectedStatus(404)));
+        assert_eq!(
+            fetch_participants(&link(&base), "default"),
+            Err(ApiError::UnexpectedStatus(404))
+        );
     }
 
     #[test]

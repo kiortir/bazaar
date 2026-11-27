@@ -15,11 +15,11 @@ pub struct Config {
 impl Config {
     /// Читает настройки через `lookup`: окружение на практике, словарь в тестах.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let required = |name: &str| {
-            lookup(name).ok_or_else(|| format!("не задана переменная {name}"))
-        };
+        let required = |name: &str| lookup(name).ok_or_else(|| format!("не задана переменная {name}"));
         let secs = |name: &str, default: u64| match lookup(name) {
-            Some(value) => value.parse().map_err(|_| format!("переменная {name} не число: {value}")),
+            Some(value) => value
+                .parse()
+                .map_err(|_| format!("переменная {name} не число: {value}")),
             None => Ok(default),
         };
         Ok(Self {
@@ -57,14 +57,20 @@ mod tests {
     ];
 
     fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let map: HashMap<String, String> =
-            pairs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
         move |name| map.get(name).cloned()
     }
 
     #[test]
     fn missing_variable_is_named() {
-        let pairs: Vec<_> = REQUIRED.iter().copied().filter(|(key, _)| *key != "KIOTALK_DB").collect();
+        let pairs: Vec<_> = REQUIRED
+            .iter()
+            .copied()
+            .filter(|(key, _)| *key != "KIOTALK_DB")
+            .collect();
         let error = Config::from_lookup(lookup(&pairs)).unwrap_err();
         assert!(error.contains("KIOTALK_DB"), "{error}");
     }

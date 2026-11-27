@@ -9,16 +9,18 @@ use axum::{
     routing::{get, post},
 };
 
-use kiotalk_core::link::Link;
 use kiotalk_core::APP_NAME;
+use kiotalk_core::link::Link;
 
 use crate::{
     config::Config,
-    http::dto::{ApiError, CreateServerRequestDto, CreatedServerResponse, ParticipantDto, ParticipantsResponse, RoomDto, ServerDto, ServerResponse, TokenRequestDto},
+    http::dto::{
+        ApiError, CreateServerRequestDto, CreatedServerResponse, ParticipantDto, ParticipantsResponse, RoomDto,
+        ServerDto, ServerResponse, TokenRequestDto,
+    },
     http::gate::RoomGate,
     ident::{random_id, random_key, random_link_secret},
-    store::{self, DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, StoredRoom, StoredServer, Store},
-
+    store::{self, DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, Store, StoredRoom, StoredServer},
     tokens::{TokenConfig, TokenError, TokenResponse, issue_token},
 };
 
@@ -66,15 +68,18 @@ fn authorize(cfg: &Config, headers: &HeaderMap) -> Result<(), ApiError> {
 /// Сравнивает секреты за постоянное время: по длительности ответа нельзя подобрать секрет.
 fn secret_matches(expected: &str, actual: &str) -> bool {
     let (expected, actual) = (expected.as_bytes(), actual.as_bytes());
-    expected.len() == actual.len()
-        && expected.iter().zip(actual).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+    expected.len() == actual.len() && expected.iter().zip(actual).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
 }
 
 /// Участник: тот, кто предъявил секрет ссылки. Секрета нет в базе — 403 `invalid_link`,
 /// других отказов по ссылке нет: у неё нет ни срока, ни отзыва.
 fn server_for(state: &AppState, headers: &HeaderMap) -> Result<StoredServer, ApiError> {
     let secret = bearer(headers).ok_or(ApiError::InvalidLink)?;
-    state.store.server_by_link(&store::link_hash(secret)).map_err(storage_error)?.ok_or(ApiError::InvalidLink)
+    state
+        .store
+        .server_by_link(&store::link_hash(secret))
+        .map_err(storage_error)?
+        .ok_or(ApiError::InvalidLink)
 }
 
 fn storage_error(error: store::StoreError) -> ApiError {
@@ -84,7 +89,11 @@ fn storage_error(error: store::StoreError) -> ApiError {
 
 /// Комната сервера по идентификатору из пути.
 fn room_of<'a>(server: &'a StoredServer, id: &str) -> Result<&'a StoredRoom, ApiError> {
-    server.rooms.iter().find(|room| room.id == id).ok_or(ApiError::UnknownRoom)
+    server
+        .rooms
+        .iter()
+        .find(|room| room.id == id)
+        .ok_or(ApiError::UnknownRoom)
 }
 
 /// Имя комнаты LiveKit: `<id сервера>-<id комнаты>`. Техническое: пользователь его не видит.
@@ -113,19 +122,36 @@ async fn create_server(
         id: random_id(),
         name: request.name.trim().to_string(),
         key: random_key(),
-        rooms: vec![StoredRoom { id: DEFAULT_ROOM_ID.to_string(), name: DEFAULT_ROOM_NAME.to_string() }],
+        rooms: vec![StoredRoom {
+            id: DEFAULT_ROOM_ID.to_string(),
+            name: DEFAULT_ROOM_NAME.to_string(),
+        }],
     };
-    state.store.create_server(&server, &store::link_hash(&secret), store::now_unix()).map_err(storage_error)?;
-    let link = Link { base: state.cfg.public_url.clone(), secret };
+    state
+        .store
+        .create_server(&server, &store::link_hash(&secret), store::now_unix())
+        .map_err(storage_error)?;
+    let link = Link {
+        base: state.cfg.public_url.clone(),
+        secret,
+    };
     let StoredServer { id, name, rooms, .. } = server;
-    Ok(Json(CreatedServerResponse { id, name, url: link.url(), rooms: rooms.into_iter().map(RoomDto::from).collect() }))
+    Ok(Json(CreatedServerResponse {
+        id,
+        name,
+        url: link.url(),
+        rooms: rooms.into_iter().map(RoomDto::from).collect(),
+    }))
 }
 
 /// Проверка ссылки: читает только базу, ничего не создаёт.
 async fn server(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<ServerResponse>, ApiError> {
     let stored = server_for(&state, &headers)?;
     let response = ServerResponse {
-        server: ServerDto { id: stored.id.clone(), name: stored.name.clone() },
+        server: ServerDto {
+            id: stored.id.clone(),
+            name: stored.name.clone(),
+        },
         rooms: stored.rooms.iter().cloned().map(RoomDto::from).collect(),
     };
     Ok(Json(response))
@@ -139,8 +165,14 @@ async fn participants(
     let stored = server_for(&state, &headers)?;
     room_of(&stored, &room)?;
     let asked = livekit_room_name(&stored.id, &room);
-    let listed = state.gate.participants(asked).await.map_err(|error| ApiError::RoomUnavailable(error.0))?;
-    Ok(Json(ParticipantsResponse { participants: listed.into_iter().map(ParticipantDto::from).collect() }))
+    let listed = state
+        .gate
+        .participants(asked)
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(error.0))?;
+    Ok(Json(ParticipantsResponse {
+        participants: listed.into_iter().map(ParticipantDto::from).collect(),
+    }))
 }
 
 /// Порядок проверок: ссылка, комната, имя, затем комната LiveKit и токен.
@@ -157,19 +189,23 @@ async fn token(
         return Err(ApiError::BadRequest);
     }
     let livekit_room = livekit_room_name(&stored.id, &room);
-    state.gate.ensure(livekit_room.clone()).await.map_err(|error| ApiError::RoomUnavailable(error.0))?;
+    state
+        .gate
+        .ensure(livekit_room.clone())
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(error.0))?;
     let tokens = TokenConfig {
         livekit_url: state.cfg.livekit_url.clone(),
         livekit_key: state.cfg.livekit_key.clone(),
         livekit_secret: state.cfg.livekit_secret.clone(),
         token_ttl_secs: state.cfg.token_ttl_secs,
     };
-    let response = issue_token(&tokens, &livekit_room, &stored.key, request.name.trim()).map_err(|error| match error {
-        TokenError::TokenSigning => ApiError::RoomUnavailable("не удалось подписать токен".to_string()),
-    })?;
+    let response =
+        issue_token(&tokens, &livekit_room, &stored.key, request.name.trim()).map_err(|error| match error {
+            TokenError::TokenSigning => ApiError::RoomUnavailable("не удалось подписать токен".to_string()),
+        })?;
     Ok(Json(response))
 }
-
 
 pub mod dto;
 pub mod gate;

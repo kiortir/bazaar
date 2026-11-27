@@ -23,8 +23,12 @@ impl App {
     /// Вход в комнату из лобби (8.6): лобби бросает аудио и опрос, сессия берёт токен
     /// и подключается; комната откроется с `UiEvent::Connected`.
     pub(crate) fn join_room(&mut self) {
-        let Screen::Server(state) = &mut self.screen else { return };
-        let ServerView::Lobby(lobby) = &mut state.view else { return };
+        let Screen::Server(state) = &mut self.screen else {
+            return;
+        };
+        let ServerView::Lobby(lobby) = &mut state.view else {
+            return;
+        };
         // Вход уже идёт (токен берётся до 10 секунд): клик по строке комнаты и второй
         // «Присоединиться» не спавнят вторую сессию.
         if lobby.joining {
@@ -207,8 +211,12 @@ impl App {
             LobbyAction::Join | LobbyAction::RoomRow => self.join_room(),
             LobbyAction::ExitServer => self.exit_server(),
             LobbyAction::CopyLink => {
-                let Screen::Server(state) = &mut self.screen else { return };
-                let ServerView::Lobby(lobby) = &mut state.view else { return };
+                let Screen::Server(state) = &mut self.screen else {
+                    return;
+                };
+                let ServerView::Lobby(lobby) = &mut state.view else {
+                    return;
+                };
                 // Пункт меню закрывает его: иначе меню остаётся раскрытым поверх лобби.
                 lobby.chrome.menu_open = false;
                 let url = state.link.url();
@@ -216,15 +224,23 @@ impl App {
                 self.toasts.push("Ссылка скопирована".to_string());
             }
             LobbyAction::SelectMicrophone(id) => {
-                let Screen::Server(state) = &mut self.screen else { return };
-                let ServerView::Lobby(lobby) = &mut state.view else { return };
+                let Screen::Server(state) = &mut self.screen else {
+                    return;
+                };
+                let ServerView::Lobby(lobby) = &mut state.view else {
+                    return;
+                };
                 let Some(audio) = lobby.audio.as_mut() else { return };
                 audio.select_microphone(id);
                 self.choice = audio.choice.clone();
             }
             LobbyAction::SelectOutput(id) => {
-                let Screen::Server(state) = &mut self.screen else { return };
-                let ServerView::Lobby(lobby) = &mut state.view else { return };
+                let Screen::Server(state) = &mut self.screen else {
+                    return;
+                };
+                let ServerView::Lobby(lobby) = &mut state.view else {
+                    return;
+                };
                 let Some(audio) = lobby.audio.as_mut() else { return };
                 audio.select_output(id);
                 self.choice = audio.choice.clone();
@@ -238,17 +254,22 @@ impl App {
                 self.settings.name = name.clone();
                 self.save_settings();
                 if let Screen::Server(state) = &mut self.screen {
-                    let ServerView::Lobby(lobby) = &mut state.view else { return };
+                    let ServerView::Lobby(lobby) = &mut state.view else {
+                        return;
+                    };
                     lobby.chrome.name_draft = None;
                     // Строка пользователя показывает сохранённое имя; комната увидит его
                     // при следующем входе — об этом и тост.
                     lobby.user_name = name;
                 }
-                self.toasts.push("Имя изменено. Новое имя появится при следующем входе в комнату".to_string());
+                self.toasts
+                    .push("Имя изменено. Новое имя появится при следующем входе в комнату".to_string());
             }
             LobbyAction::CancelName => {
                 if let Screen::Server(state) = &mut self.screen {
-                    let ServerView::Lobby(lobby) = &mut state.view else { return };
+                    let ServerView::Lobby(lobby) = &mut state.view else {
+                        return;
+                    };
                     lobby.chrome.name_draft = None;
                 }
             }
@@ -293,7 +314,8 @@ impl App {
                     // при следующем входе — об этом и тост.
                     view.user_name = name;
                 }
-                self.toasts.push("Имя изменено. Новое имя появится при следующем входе в комнату".to_string());
+                self.toasts
+                    .push("Имя изменено. Новое имя появится при следующем входе в комнату".to_string());
                 return;
             }
             RoomAction::CancelName => {

@@ -5,7 +5,13 @@
 //! keep-alive раз в 200 мс, чтобы зритель отличал покой от потерь. Источник координат
 //! опознаётся один раз при старте показа (HWND окна, HMONITOR монитора).
 
-use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use livekit::{DataPacket, prelude::LocalParticipant};
 
@@ -82,7 +88,9 @@ impl CursorSender {
     /// Без Win32 отправлять нечего: задача не запускается.
     #[cfg(not(windows))]
     pub fn start(_local: LocalParticipant, _target: CaptureTarget, _frame: (u32, u32)) -> Self {
-        Self { stop: Arc::new(AtomicBool::new(false)) }
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
@@ -97,7 +105,10 @@ impl Drop for CursorSender {
 fn normalize(point: (i32, i32), origin: (i32, i32), size: (u32, u32)) -> (f32, f32) {
     let width = size.0.max(1) as f32;
     let height = size.1.max(1) as f32;
-    ((point.0 - origin.0) as f32 / width, (point.1 - origin.1) as f32 / height)
+    (
+        (point.0 - origin.0) as f32 / width,
+        (point.1 - origin.1) as f32 / height,
+    )
 }
 
 /// Точка внутри прямоугольника (лево, верх, право, низ); правая и нижняя границы — вне.
@@ -137,7 +148,10 @@ mod tests {
     fn monitor_visibility_requires_the_point_inside() {
         let rect = (0, 0, 1920, 1080);
         assert!(monitor_visible((1919, 1079), rect));
-        assert!(!monitor_visible((1920, 1079), rect), "правая граница — уже другой монитор");
+        assert!(
+            !monitor_visible((1920, 1079), rect),
+            "правая граница — уже другой монитор"
+        );
         assert!(!monitor_visible((-1, 500), rect));
     }
 
@@ -145,7 +159,10 @@ mod tests {
     fn window_visibility_requires_the_point_inside_and_over_the_window() {
         let rect = (100, 100, 900, 700);
         assert!(window_visible((500, 400), rect, true));
-        assert!(!window_visible((500, 400), rect, false), "над окном другое окно — курсора нет");
+        assert!(
+            !window_visible((500, 400), rect, false),
+            "над окном другое окно — курсора нет"
+        );
         assert!(!window_visible((500, 700), rect, true), "нижняя граница — вне окна");
         assert!(!window_visible((99, 400), rect, true));
     }
@@ -174,8 +191,8 @@ mod imp {
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             WindowsAndMessaging::{
-                CURSORINFO, CURSOR_SHOWING, EnumWindows, GA_ROOT, GetAncestor, GetCursorInfo,
-                GetWindowTextW, GetWindowRect, IsWindow, WindowFromPoint,
+                CURSOR_SHOWING, CURSORINFO, EnumWindows, GA_ROOT, GetAncestor, GetCursorInfo, GetWindowRect,
+                GetWindowTextW, IsWindow, WindowFromPoint,
             },
         },
     };
@@ -200,7 +217,13 @@ mod imp {
     /// (монитор); не опознался (id другой природы) — поиск по заголовку и размеру кадра.
     /// Не опознали вовсе — `Unknown`: курсор не отправляется, зритель его не ждёт.
     pub(crate) fn resolve_source(target: &CaptureTarget, frame: (u32, u32)) -> SourceRef {
-        log::info!("курсор: опознаю источник «{}», id {}, кадр {}×{}", target.label, target.id, frame.0, frame.1);
+        log::info!(
+            "курсор: опознаю источник «{}», id {}, кадр {}×{}",
+            target.label,
+            target.id,
+            frame.0,
+            frame.1
+        );
         match target.kind {
             CaptureKind::Window => {
                 let as_hwnd = target.id as isize;
@@ -218,7 +241,9 @@ mod imp {
                 if monitor_rect(as_hmon).is_some_and(|rect| rect_size(rect) == frame) {
                     return SourceRef::Monitor(as_hmon);
                 }
-                match unsafe { enum_monitors(&mut |hmon| monitor_rect(hmon).is_some_and(|rect| rect_size(rect) == frame)) } {
+                match unsafe {
+                    enum_monitors(&mut |hmon| monitor_rect(hmon).is_some_and(|rect| rect_size(rect) == frame))
+                } {
                     Some(handle) => SourceRef::Monitor(handle),
                     None => SourceRef::Unknown,
                 }
@@ -227,15 +252,28 @@ mod imp {
     }
 
     fn rect_size(rect: RECT) -> (u32, u32) {
-        ((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32)
+        (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        )
     }
 
     /// Прямоугольник монитора в виртуальном экране; адрес не HMONITOR — `None`.
     fn monitor_rect(handle: isize) -> Option<RECT> {
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            rcMonitor: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-            rcWork: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            rcMonitor: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rcWork: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
             dwFlags: 0,
         };
         (unsafe { GetMonitorInfoW(handle as HMONITOR, &mut info) } != 0).then_some(info.rcMonitor)
@@ -247,7 +285,12 @@ mod imp {
         if len == 0 || len > label.len() || !buf[..len].iter().copied().eq(label.encode_utf16().take(len)) {
             return false;
         }
-        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         if unsafe { GetWindowRect(hwnd as HWND, &mut rect) } == 0 {
             return false;
         }
@@ -286,14 +329,24 @@ mod imp {
             }
             1
         }
-        unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(procedure), &mut probe as *mut Probe as LPARAM) };
+        unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(procedure),
+                &mut probe as *mut Probe as LPARAM,
+            )
+        };
         probe.found
     }
 
     /// Позиция курсора в долях источника и видимость: `None` — источник неизвестен или
     /// курсор системы недоступен.
     pub(crate) fn read_cursor(source: &SourceRef) -> Option<((f32, f32), bool)> {
-        let mut info = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+        let mut info = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
         if unsafe { GetCursorInfo(&mut info) } == 0 {
             return None;
         }
@@ -303,16 +356,28 @@ mod imp {
             SourceRef::Monitor(handle) => {
                 let rect = monitor_rect(*handle)?;
                 let bounds = (rect.left, rect.top, rect.right, rect.bottom);
-                Some((normalize(point, (rect.left, rect.top), rect_size(rect)), showing && monitor_visible(point, bounds)))
+                Some((
+                    normalize(point, (rect.left, rect.top), rect_size(rect)),
+                    showing && monitor_visible(point, bounds),
+                ))
             }
             SourceRef::Window(handle) => {
-                let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
                 if unsafe { GetWindowRect(*handle as HWND, &mut rect) } == 0 {
                     return None;
                 }
                 let bounds = (rect.left, rect.top, rect.right, rect.bottom);
-                let over = unsafe { GetAncestor(WindowFromPoint(POINT { x: point.0, y: point.1 }), GA_ROOT) } == *handle as HWND;
-                Some((normalize(point, (rect.left, rect.top), rect_size(rect)), showing && window_visible(point, bounds, over)))
+                let over = unsafe { GetAncestor(WindowFromPoint(POINT { x: point.0, y: point.1 }), GA_ROOT) }
+                    == *handle as HWND;
+                Some((
+                    normalize(point, (rect.left, rect.top), rect_size(rect)),
+                    showing && window_visible(point, bounds, over),
+                ))
             }
             SourceRef::Unknown => None,
         }

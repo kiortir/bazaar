@@ -6,7 +6,7 @@ use crate::share::capture::{CaptureKind, CaptureTarget};
 use crate::ui::theme;
 use crate::ui::widgets::{self, primary_button_on};
 
-use super::dialogs::{item, section, CANCEL};
+use super::dialogs::{CANCEL, item, section};
 
 const LOADING: &str = "Собираем список мониторов и окон…";
 const SHOW: &str = "Показывать";
@@ -57,7 +57,11 @@ impl SourcePicker {
         self.state = match result {
             Ok(mut sources) => {
                 sources.sort_by_key(|source| matches!(source.kind, CaptureKind::Window));
-                Picker::Listed { sources, chosen: None, error: None }
+                Picker::Listed {
+                    sources,
+                    chosen: None,
+                    error: None,
+                }
             }
             Err(error) => Picker::Failed(error),
         };
@@ -79,7 +83,12 @@ impl SourcePicker {
 
     /// «Показывать» или Enter после выбора: отдаёт источник и закрывает диалог.
     pub fn confirm(&mut self) -> Option<CaptureTarget> {
-        let Picker::Listed { sources, chosen: Some(chosen), .. } = &self.state else {
+        let Picker::Listed {
+            sources,
+            chosen: Some(chosen),
+            ..
+        } = &self.state
+        else {
             return None;
         };
         let confirmed = chosen.clone();
@@ -96,11 +105,16 @@ impl SourcePicker {
     /// Показ не начался: диалог открывается снова с причиной, прежним списком и прежним
     /// выбором — предложить выбрать другой источник (раздел 8).
     pub fn failed(&mut self, reason: String) {
-        let Some((sources, chosen)) = self.remembered.clone() else { return };
-        self.state = Picker::Listed { sources, chosen: Some(chosen), error: Some(reason) };
+        let Some((sources, chosen)) = self.remembered.clone() else {
+            return;
+        };
+        self.state = Picker::Listed {
+            sources,
+            chosen: Some(chosen),
+            error: Some(reason),
+        };
     }
 }
-
 
 /// Рисует диалог «Что показать», пока он открыт. Возвращает источник, когда показ начинается
 /// («Показывать» или Enter после выбора); клик по фону, «Отмена» и Esc закрывают диалог без показа.
@@ -114,7 +128,11 @@ pub fn show_what_to_show(ctx: &egui::Context, picker: &mut SourcePicker) -> Opti
         // «Узкий» диалог: 460 px, как «Создать сервер».
         ui.set_min_width(460.0);
         ui.label(egui::RichText::new("Что показать").font(egui::FontId::new(18.0, theme::heavy_family())));
-        ui.label(egui::RichText::new("Участники увидят только выбранный экран или окно").size(15.0).color(theme::TEXT_SECONDARY));
+        ui.label(
+            egui::RichText::new("Участники увидят только выбранный экран или окно")
+                .size(15.0)
+                .color(theme::TEXT_SECONDARY),
+        );
         ui.add_space(6.0);
         match &mut picker.state {
             Picker::Closed => {}
@@ -125,30 +143,50 @@ pub fn show_what_to_show(ctx: &egui::Context, picker: &mut SourcePicker) -> Opti
                 });
             }
             Picker::Failed(error) => {
-                ui.label(egui::RichText::new(format!("Захват экрана недоступен: {error}")).small().color(theme::RED));
+                ui.label(
+                    egui::RichText::new(format!("Захват экрана недоступен: {error}"))
+                        .small()
+                        .color(theme::RED),
+                );
             }
             Picker::Listed { sources, chosen, error } => {
                 if sources.is_empty() {
-                    ui.label(egui::RichText::new("Не найдено ни одного монитора или окна").small().color(theme::TEXT_SECONDARY));
+                    ui.label(
+                        egui::RichText::new("Не найдено ни одного монитора или окна")
+                            .small()
+                            .color(theme::TEXT_SECONDARY),
+                    );
                 } else {
-                    egui::ScrollArea::vertical().max_height(320.0).id_salt("what-to-show-list").show(ui, |ui| {
-                        let mut kind = None;
-                        for source in &*sources {
-                            if kind != Some(source.kind) {
-                                kind = Some(source.kind);
-                                section(ui, kind_heading(source.kind));
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .id_salt("what-to-show-list")
+                        .show(ui, |ui| {
+                            let mut kind = None;
+                            for source in &*sources {
+                                if kind != Some(source.kind) {
+                                    kind = Some(source.kind);
+                                    section(ui, kind_heading(source.kind));
+                                }
+                                let chosen_here = chosen.as_ref() == Some(source);
+                                if item(
+                                    ui,
+                                    egui::Id::unique(("source", source.kind as usize, source.id)),
+                                    &source.label,
+                                    chosen_here,
+                                ) {
+                                    *chosen = Some(source.clone());
+                                }
                             }
-                            let chosen_here = chosen.as_ref() == Some(source);
-                            if item(ui, egui::Id::unique(("source", source.kind as usize, source.id)), &source.label, chosen_here) {
-                                *chosen = Some(source.clone());
-                            }
-                        }
-                    });
+                        });
                 }
                 // Показ с одного из этих источников не начался: причина остаётся в диалоге.
                 if let Some(error) = error {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(format!("Не удалось начать показ экрана: {error}")).small().color(theme::RED));
+                    ui.label(
+                        egui::RichText::new(format!("Не удалось начать показ экрана: {error}"))
+                            .small()
+                            .color(theme::RED),
+                    );
                 }
             }
         }
@@ -169,8 +207,8 @@ pub fn show_what_to_show(ctx: &egui::Context, picker: &mut SourcePicker) -> Opti
         return started;
     }
     // Enter после выбора источника начинает показ; фон и Esc закрывают без показа.
-    let enter =
-        matches!(picker.state, Picker::Listed { chosen: Some(_), .. }) && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    let enter = matches!(picker.state, Picker::Listed { chosen: Some(_), .. })
+        && ctx.input(|i| i.key_pressed(egui::Key::Enter));
     if enter && started.is_none() {
         started = picker.confirm();
     } else if cancelled || response.should_close() {
@@ -185,4 +223,3 @@ fn kind_heading(kind: CaptureKind) -> &'static str {
         CaptureKind::Window => "Окна",
     }
 }
-

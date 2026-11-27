@@ -6,8 +6,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-
-
 use std::time::Duration;
 
 use super::{FRAME, LAG_FRAMES, WARMUP_FRAMES, engine::DfEngine};
@@ -71,7 +69,12 @@ impl ThreadStage {
             .name("dfn".to_string())
             .spawn(move || thread_body(input_rx, output_tx, thread_ready, thread_error))
             .expect("нить DFN запускается");
-        Box::new(Self { input: input_tx, output: output_rx, ready, error })
+        Box::new(Self {
+            input: input_tx,
+            output: output_rx,
+            ready,
+            error,
+        })
     }
 
     fn take_error(&self) -> Option<String> {
@@ -165,7 +168,10 @@ pub(crate) struct FakeStage {
 #[cfg(test)]
 impl FakeStage {
     pub(crate) fn new() -> Box<dyn EnhancedStage> {
-        Box::new(Self { queue: std::collections::VecDeque::new(), fed: 0 })
+        Box::new(Self {
+            queue: std::collections::VecDeque::new(),
+            fed: 0,
+        })
     }
 }
 

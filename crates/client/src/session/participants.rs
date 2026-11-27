@@ -23,7 +23,10 @@ pub(crate) fn participants_event(
         })
         .collect();
     rows.sort_by(|a, b| {
-        a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.identity.cmp(&b.identity))
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.identity.cmp(&b.identity))
     });
     rows.insert(
         0,

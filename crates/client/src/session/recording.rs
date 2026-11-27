@@ -1,10 +1,7 @@
 //! Запись встречи на стороне сессии: очерёдность сообщений о записи (`Announcer`),
 //! завершение писателя и тексты для окна.
 
-use std::{
-    path::Path,
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use kiotalk_core::recording::manifest::InterruptReason;
 use livekit::prelude::*;
@@ -64,7 +61,10 @@ pub(crate) async fn stop_recording(recorder: Recorder, tx: &mpsc::UnboundedSende
         Ok(()) => {
             let _ = tx.send(finished);
             // Тост с папкой и кнопкой «Перейти» (решение 23).
-            let _ = tx.send(UiEvent::NoticeFolder { text: recording_stopped_notice(&folder), folder });
+            let _ = tx.send(UiEvent::NoticeFolder {
+                text: recording_stopped_notice(&folder),
+                folder,
+            });
         }
         Err(error) => {
             log::warn!("запись: {error}");
@@ -73,7 +73,6 @@ pub(crate) async fn stop_recording(recorder: Recorder, tx: &mpsc::UnboundedSende
         }
     }
 }
-
 
 /// Сообщение окна о записи, которую прервала ошибка.
 pub(crate) fn interruption_notice(reason: InterruptReason, folder: &Path) -> String {
@@ -84,8 +83,6 @@ pub(crate) fn interruption_notice(reason: InterruptReason, folder: &Path) -> Str
     format!("Запись остановлена: {reason}. Файлы: {}", folder.display())
 }
 
-
 pub(crate) fn recording_stopped_notice(folder: &Path) -> String {
     format!("Запись остановлена. Файлы: {}", folder.display())
 }
-

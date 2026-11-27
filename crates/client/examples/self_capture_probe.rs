@@ -5,7 +5,10 @@
 //! Запуск: `cargo run -p kiotalk-client --example self_capture_probe -- <секунды> [<guid устройства>]`
 
 // Отладочный инструмент: печатает в терминал.
-#![expect(clippy::print_stdout, reason = "зонд живого захвата: вывод в терминал — его назначение")]
+#![expect(
+    clippy::print_stdout,
+    reason = "зонд живого захвата: вывод в терминал — его назначение"
+)]
 
 use std::time::{Duration, Instant};
 
@@ -32,7 +35,10 @@ fn main() {
         }
     };
     let _guard = capture; // живёт до конца прогона
-    println!("захват начался, устройство: {} — говорите у микрофона", device.as_deref().unwrap_or("по умолчанию"));
+    println!(
+        "захват начался, устройство: {} — говорите у микрофона",
+        device.as_deref().unwrap_or("по умолчанию")
+    );
 
     let started = Instant::now();
     let mut frames = 0u64;
@@ -69,6 +75,10 @@ fn main() {
         "итог: {} кадров/с, пик {} — {}",
         frames as f64 / seconds,
         peak,
-        if peak > 0 { "звук идёт" } else { "полная тишина: захват не работает" }
+        if peak > 0 {
+            "звук идёт"
+        } else {
+            "полная тишина: захват не работает"
+        }
     );
 }

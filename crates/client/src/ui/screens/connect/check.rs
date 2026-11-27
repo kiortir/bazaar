@@ -45,7 +45,12 @@ pub struct LinkCheck {
 
 impl Default for LinkCheck {
     fn default() -> Self {
-        Self { link: None, deadline: None, issued: false, state: LinkState::Empty }
+        Self {
+            link: None,
+            deadline: None,
+            issued: false,
+            state: LinkState::Empty,
+        }
     }
 }
 
@@ -74,7 +79,11 @@ impl LinkCheck {
                 // Пробелы, как и пустое поле, — не ошибка: читать нечего и проверять нечего.
                 self.link = None;
                 self.deadline = None;
-                self.state = if text.trim().is_empty() { LinkState::Empty } else { LinkState::Unreadable };
+                self.state = if text.trim().is_empty() {
+                    LinkState::Empty
+                } else {
+                    LinkState::Unreadable
+                };
             }
         }
     }
@@ -98,7 +107,10 @@ impl LinkCheck {
             return;
         }
         self.state = match result {
-            Ok(info) => LinkState::Valid { name: info.server.name.clone(), info: info.clone() },
+            Ok(info) => LinkState::Valid {
+                name: info.server.name.clone(),
+                info: info.clone(),
+            },
             // 403 — единственный отказ по ссылке; сеть, 5xx и нечитаемый ответ снаружи
             // неотличимы: сервер недоступен.
             Err(ApiError::InvalidLink) => LinkState::InvalidLink,
@@ -122,12 +134,20 @@ mod tests {
 
     fn server(name: &str) -> ServerInfo {
         ServerInfo {
-            server: crate::api::ServerBrief { id: "Ab3xYzQwEr12".into(), name: name.into() },
-            rooms: vec![crate::api::RoomInfo { id: "default".into(), name: "Default".into() }],
+            server: crate::api::ServerBrief {
+                id: "Ab3xYzQwEr12".into(),
+                name: name.into(),
+            },
+            rooms: vec![crate::api::RoomInfo {
+                id: "default".into(),
+                name: "Default".into(),
+            }],
         }
     }
 
-    fn t(sec: u64) -> Instant { Instant::now() + Duration::from_secs(sec) }
+    fn t(sec: u64) -> Instant {
+        Instant::now() + Duration::from_secs(sec)
+    }
 
     #[test]
     fn unreadable_text_is_rejected_without_a_request() {
@@ -136,7 +156,11 @@ mod tests {
         assert_eq!(check.state(), LinkState::Unreadable);
         assert_eq!(check.due(t(1)), None, "нечитаемая не уходит в запрос");
         check.on_edit(URL, t(1));
-        assert_eq!(check.state(), LinkState::Empty, "правка после отказа — поле снова чистое");
+        assert_eq!(
+            check.state(),
+            LinkState::Empty,
+            "правка после отказа — поле снова чистое"
+        );
     }
 
     #[test]
@@ -144,10 +168,18 @@ mod tests {
         let mut check = LinkCheck::default();
         let start = Instant::now();
         check.on_edit(URL, start);
-        assert_eq!(check.due(start + Duration::from_millis(399)), None, "пауза 400 мс не истекла");
+        assert_eq!(
+            check.due(start + Duration::from_millis(399)),
+            None,
+            "пауза 400 мс не истекла"
+        );
         let link = check.due(start + Duration::from_millis(400)).expect("пауза истекла");
         assert_eq!(link.url(), URL);
-        assert_eq!(check.due(start + Duration::from_millis(500)), None, "второй запрос не нужен");
+        assert_eq!(
+            check.due(start + Duration::from_millis(500)),
+            None,
+            "второй запрос не нужен"
+        );
         assert!(matches!(check.state(), LinkState::Checking));
     }
 
@@ -166,9 +198,18 @@ mod tests {
         check.on_edit(URL, start);
         let link = check.due(start + Duration::from_secs(1)).unwrap();
         check.set_result(&link, &Ok(server("Штаб")));
-        assert_eq!(check.state(), LinkState::Valid { name: "Штаб".into(), info: server("Штаб") });
+        assert_eq!(
+            check.state(),
+            LinkState::Valid {
+                name: "Штаб".into(),
+                info: server("Штаб")
+            }
+        );
         check.on_edit(URL, start + Duration::from_secs(2));
-        assert!(!matches!(check.state(), LinkState::Valid { .. }), "правка сбросила прошлый результат");
+        assert!(
+            !matches!(check.state(), LinkState::Valid { .. }),
+            "правка сбросила прошлый результат"
+        );
     }
 
     #[test]

@@ -37,7 +37,10 @@ impl Poll {
 
     /// Остановлен ли опрос. Тестовый интерфейс: машина состояний окна бросает лобби
     /// целиком вместе с расписанием, проверять его ей незачем.
-    #[cfg_attr(not(test), expect(dead_code, reason = "тестовый интерфейс (контракт шага 2, задача 9)"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "тестовый интерфейс (контракт шага 2, задача 9)")
+    )]
     pub fn stopped(&self) -> bool {
         self.next.is_none()
     }
@@ -119,18 +122,36 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
     // Сайдбар (shell.rs): поля состояния расходятся на отдельные ссылки, ничего не копируется;
     // из них сайдбар меняет только `chrome`.
     {
-        let Lobby { server_name, room, participants, user_name, chrome, .. } = state;
+        let Lobby {
+            server_name,
+            room,
+            participants,
+            user_name,
+            chrome,
+            ..
+        } = state;
         let occupants: Vec<shell::Occupant<'_>> = participants.iter().map(shell::Occupant::from).collect();
         // Индикатор показа на строке комнаты в лобби даёт список участников сервиса (как в шаге 2).
-        let flags = shell::RoomFlags { active: false, screen_on: participants.iter().any(|participant| participant.screen_on), recording: false };
+        let flags = shell::RoomFlags {
+            active: false,
+            screen_on: participants.iter().any(|participant| participant.screen_on),
+            recording: false,
+        };
         egui::Panel::left(shell::SIDEBAR_ID)
             .resizable(false)
             .exact_size(shell::SIDEBAR_WIDTH)
-            .frame(egui::Frame::new().fill(crate::ui::theme::SIDEBAR).inner_margin(egui::Margin::same(8)))
+            .frame(
+                egui::Frame::new()
+                    .fill(crate::ui::theme::SIDEBAR)
+                    .inner_margin(egui::Margin::same(8)),
+            )
             .show(ui, |ui| {
                 let shown = shell::show_sidebar(
                     ui,
-                    shell::Server { name: server_name.as_str(), room: &*room },
+                    shell::Server {
+                        name: server_name.as_str(),
+                        room: &*room,
+                    },
                     &occupants,
                     flags,
                     shell::StatusLine::NotInRoom,
@@ -161,12 +182,20 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
                     count,
                     crate::ui::widgets::plural(count, "человек", "человека", "человек"),
                 );
-                ui.label(egui::RichText::new(caption).small().color(crate::ui::theme::TEXT_SECONDARY));
+                ui.label(
+                    egui::RichText::new(caption)
+                        .small()
+                        .color(crate::ui::theme::TEXT_SECONDARY),
+                );
             });
         });
 
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(crate::ui::theme::MAIN).inner_margin(egui::Margin::same(24)))
+        .frame(
+            egui::Frame::new()
+                .fill(crate::ui::theme::MAIN)
+                .inner_margin(egui::Margin::same(24)),
+        )
         .show(ui, |ui| main_area(ui, state, &mut actions));
 
     actions
@@ -183,8 +212,10 @@ const COLUMN_HEIGHT_GUESS: f32 = 240.0;
 /// кадра — первый кадр рисует оценку, дальше выравнивание точное.
 fn main_area(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyAction>) {
     let height_id = egui::Id::unique("lobby-column-height");
-    let previous_height =
-        ui.ctx().data(|d| d.get_temp::<f32>(height_id)).unwrap_or(COLUMN_HEIGHT_GUESS);
+    let previous_height = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(height_id))
+        .unwrap_or(COLUMN_HEIGHT_GUESS);
     let available = ui.available_rect_before_wrap();
     let top_offset = ((available.height() - previous_height) * 0.5).max(0.0);
     let mut column = ui.new_child(
@@ -238,7 +269,11 @@ fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyA
 
     // Сообщение после конца встречи (8: «Запись не закрылась при выходе») — в лобби под кнопкой.
     if let Some(notice) = &state.exit_notice {
-        ui.label(egui::RichText::new(notice.as_str()).small().color(crate::ui::theme::RED));
+        ui.label(
+            egui::RichText::new(notice.as_str())
+                .small()
+                .color(crate::ui::theme::RED),
+        );
     }
 
     ui.add_space(16.0);
@@ -251,11 +286,17 @@ fn people_line(ui: &mut egui::Ui, state: &Lobby) {
     ui.horizontal(|ui| {
         // Части строки рисуются вплотную: запятая и показ экрана продолжают счёт.
         ui.spacing_mut().item_spacing.x = 0.0;
-        let secondary = egui::RichText::new(count_line(count)).small().color(crate::ui::theme::TEXT_SECONDARY);
+        let secondary = egui::RichText::new(count_line(count))
+            .small()
+            .color(crate::ui::theme::TEXT_SECONDARY);
         match state.participants.iter().find(|participant| participant.screen_on) {
             Some(sharer) => {
                 ui.label(secondary);
-                ui.label(egui::RichText::new(", ").small().color(crate::ui::theme::TEXT_SECONDARY));
+                ui.label(
+                    egui::RichText::new(", ")
+                        .small()
+                        .color(crate::ui::theme::TEXT_SECONDARY),
+                );
                 ui.label(
                     egui::RichText::new(format!("{} показывает экран", sharer.name))
                         .small()
@@ -285,9 +326,15 @@ fn count_line(count: usize) -> String {
 /// Ряд устройств под кнопкой (7.3): микрофон (решение 6), «Выход» и индикатор уровня.
 fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyAction>) {
     // Списки устройств и уровень живут только с трактом; в тестах (`audio: None`) их нет.
-    let (microphones, outputs) = state.audio.as_mut().map_or_else(|| (Vec::new(), Vec::new()), |audio| audio.devices());
+    let (microphones, outputs) = state
+        .audio
+        .as_mut()
+        .map_or_else(|| (Vec::new(), Vec::new()), |audio| audio.devices());
     let level = state.audio.as_mut().map_or(0.0, |audio| audio.poll_level());
-    let microphone_on = state.audio.as_ref().is_some_and(crate::audio::devices::LobbyAudio::microphone_on);
+    let microphone_on = state
+        .audio
+        .as_ref()
+        .is_some_and(crate::audio::devices::LobbyAudio::microphone_on);
     let choice = state
         .audio
         .as_ref()
@@ -306,7 +353,11 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
                 actions,
             );
         } else {
-            ui.label(egui::RichText::new(MICROPHONE_OFF).small().color(crate::ui::theme::TEXT_TERTIARY));
+            ui.label(
+                egui::RichText::new(MICROPHONE_OFF)
+                    .small()
+                    .color(crate::ui::theme::TEXT_TERTIARY),
+            );
         }
         device_select(
             ui,
@@ -361,7 +412,12 @@ mod tests {
     use crate::session::JoinError;
 
     fn anna() -> ApiParticipant {
-        ApiParticipant { identity: "a".into(), name: "Анна".into(), microphone_on: true, screen_on: true }
+        ApiParticipant {
+            identity: "a".into(),
+            name: "Анна".into(),
+            microphone_on: true,
+            screen_on: true,
+        }
     }
 
     /// Лобби для тестов: без тракта (`audio: None`) — уровень 0, селекты пусты.
@@ -369,7 +425,10 @@ mod tests {
         let _ = microphone_on; // в тестах тракта нет; живое лобби строит App через LobbyAudio::start
         Lobby {
             server_name: "Штаб".into(),
-            room: RoomInfo { id: "default".into(), name: "Default".into() },
+            room: RoomInfo {
+                id: "default".into(),
+                name: "Default".into(),
+            },
             user_name: "Дима".into(),
             participants,
             poll: Poll::start(Instant::now()),
@@ -496,13 +555,20 @@ mod tests {
         let mut state = lobby(vec![], true);
         state.exit_notice = Some("Запись остановлена с ошибкой: тик".to_string());
         let (_, texts) = show_offscreen(&ctx, &mut state);
-        let button = texts.iter().find(|(t, _)| t == "Присоединиться").map(|(_, pos)| *pos).expect("кнопка нарисована");
+        let button = texts
+            .iter()
+            .find(|(t, _)| t == "Присоединиться")
+            .map(|(_, pos)| *pos)
+            .expect("кнопка нарисована");
         let notice = texts
             .iter()
             .find(|(t, _)| t == "Запись остановлена с ошибкой: тик")
             .map(|(_, pos)| *pos)
             .expect("сообщение нарисовано");
-        assert!(notice.y > button.y, "сообщение под кнопкой: {notice:?} против {button:?}");
+        assert!(
+            notice.y > button.y,
+            "сообщение под кнопкой: {notice:?} против {button:?}"
+        );
     }
 
     #[test]

@@ -151,12 +151,7 @@ impl DfnFilter {
     /// Обрабатывает входной кадр; возвращает кадры для эфира в порядке ухода с
     /// вероятностью речи каждого. Эффективный фильтр — DFN, только если включена галочка
     /// «Улучшенное шумоподавление»; RNNoise работает всегда.
-    pub(crate) fn process(
-        &mut self,
-        frame: &[i16; FRAME],
-        rn_out: &[i16],
-        prob: f32,
-    ) -> Vec<(Vec<i16>, f32)> {
+    pub(crate) fn process(&mut self, frame: &[i16; FRAME], rn_out: &[i16], prob: f32) -> Vec<(Vec<i16>, f32)> {
         let effective = self.requested;
         // Включение: нить создаётся с приходом тумблера, модель — в ней.
         if effective && self.stage.is_none() {
@@ -180,8 +175,11 @@ impl DfnFilter {
                             // не теряет кадр на RNNoise-пути, а оракулы тестов сходятся по индексам.
                             let stage = self.stage.as_mut().expect("стадия при создании есть");
                             stage.feed(frame);
-                            self.phase =
-                                if WARMUP_FRAMES > 1 { Phase::Warmup(1) } else { Phase::Holding(0) };
+                            self.phase = if WARMUP_FRAMES > 1 {
+                                Phase::Warmup(1)
+                            } else {
+                                Phase::Holding(0)
+                            };
                             return vec![(rn_out.to_vec(), prob)];
                         }
                         StagePoll::Building => {}
@@ -218,8 +216,7 @@ impl DfnFilter {
                         // История может быть пустой после смены устройства: нить продолжает работу,
                         // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
                         // заменяет пара текущей подачи.
-                        let (rn_old, prob_old) =
-                            self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
+                        let (rn_old, prob_old) = self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
                         self.history.push_back((rn_out.to_vec(), prob));
                         if mixed + 1 >= LAG_FRAMES {
                             self.phase = Phase::On;
@@ -240,8 +237,7 @@ impl DfnFilter {
                         // История может быть пустой после смены устройства: нить продолжает работу,
                         // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
                         // заменяет пара текущей подачи.
-                        let (_rn_old, prob_old) =
-                            self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
+                        let (_rn_old, prob_old) = self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
                         self.history.push_back((rn_out.to_vec(), prob));
                         if !effective {
                             // Выключение вступает в силу после DFN: три кадра смеси назад
@@ -261,17 +257,14 @@ impl DfnFilter {
                         // История может быть пустой после смены устройства: нить продолжает работу,
                         // её состояние сходится за секунду (спека A9, раздел 4) — недостающую пару
                         // заменяет пара текущей подачи.
-                        let (rn_old, prob_old) =
-                            self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
+                        let (rn_old, prob_old) = self.history.pop_front().unwrap_or_else(|| (rn_out.to_vec(), prob));
                         self.history.push_back((rn_out.to_vec(), prob));
-                        let mut aired =
-                            vec![(mix(&rn_old, &enhanced, dfn_weight(mixed, false)), prob_old)];
+                        let mut aired = vec![(mix(&rn_old, &enhanced, dfn_weight(mixed, false)), prob_old)];
                         if mixed + 1 >= LAG_FRAMES {
                             // Нить больше не нужна: после трёх смешанных накопленные
                             // выходы RNNoise уходят подряд (спека A9, раздел 4).
                             // `shutdown` владеет нитью — забираем её из машины.
-                            let stage =
-                                self.stage.take().expect("стадия при переходе на RNNoise есть");
+                            let stage = self.stage.take().expect("стадия при переходе на RNNoise есть");
                             stage.shutdown();
                             self.phase = Phase::Off;
                             aired.extend(self.history.drain(..));

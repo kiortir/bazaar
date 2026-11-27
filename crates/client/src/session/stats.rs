@@ -117,8 +117,7 @@ impl Journal {
                 };
                 // Статистики может не быть (у трека нет transceiver), и она может не собраться
                 // вовремя: строки нет, ошибка не журналируется, точка отсчёта не тронута.
-                let Ok(Ok(stats)) = tokio::time::timeout(STATS_TIMEOUT, track.get_stats()).await
-                else {
+                let Ok(Ok(stats)) = tokio::time::timeout(STATS_TIMEOUT, track.get_stats()).await else {
                     continue;
                 };
                 let Some(snapshot) = snapshot(&stats) else { continue };
@@ -139,8 +138,20 @@ impl Journal {
 mod tests {
     use super::*;
 
-    fn counters(packets_received: u64, bytes_received: u64, packets_lost: i64, concealed_samples: u64, concealment_events: u64) -> Counters {
-        Counters { packets_received, bytes_received, packets_lost, concealed_samples, concealment_events }
+    fn counters(
+        packets_received: u64,
+        bytes_received: u64,
+        packets_lost: i64,
+        concealed_samples: u64,
+        concealment_events: u64,
+    ) -> Counters {
+        Counters {
+            packets_received,
+            bytes_received,
+            packets_lost,
+            concealed_samples,
+            concealment_events,
+        }
     }
 
     /// Статистика трека в том виде, в каком её отдаёт WebRTC: кодек и входящий поток.
@@ -167,14 +178,29 @@ mod tests {
         let current = counters(250, 42_000, 3, 960, 2);
         assert_eq!(
             growth(Counters::default(), current),
-            Some(Growth { packets: 250, bytes: 42_000, lost: 3, concealed_samples: 960, concealment_events: 2 })
+            Some(Growth {
+                packets: 250,
+                bytes: 42_000,
+                lost: 3,
+                concealed_samples: 960,
+                concealment_events: 2
+            })
         );
     }
 
     #[test]
     fn unchanged_counters_give_zero_growth() {
         let current = counters(250, 42_000, 3, 960, 2);
-        assert_eq!(growth(current, current), Some(Growth { packets: 0, bytes: 0, lost: 0, concealed_samples: 0, concealment_events: 0 }));
+        assert_eq!(
+            growth(current, current),
+            Some(Growth {
+                packets: 0,
+                bytes: 0,
+                lost: 0,
+                concealed_samples: 0,
+                concealment_events: 0
+            })
+        );
     }
 
     #[test]
@@ -194,27 +220,55 @@ mod tests {
         let current = counters(501, 84_500, 7, 1920, 4);
         assert_eq!(
             growth(previous, current),
-            Some(Growth { packets: 251, bytes: 42_500, lost: 4, concealed_samples: 960, concealment_events: 2 })
+            Some(Growth {
+                packets: 251,
+                bytes: 42_500,
+                lost: 4,
+                concealed_samples: 960,
+                concealment_events: 2
+            })
         );
     }
 
     #[test]
     fn snapshot_takes_the_audio_stream_with_its_current_jitter() {
         let current = counters(250, 42_000, 3, 960, 2);
-        assert_eq!(snapshot(&stats("audio", current, 0.003)), Some(Snapshot { counters: current, jitter: 0.003 }));
-        assert_eq!(snapshot(&stats("video", current, 0.003)), None, "экран журналом не считается");
+        assert_eq!(
+            snapshot(&stats("audio", current, 0.003)),
+            Some(Snapshot {
+                counters: current,
+                jitter: 0.003
+            })
+        );
+        assert_eq!(
+            snapshot(&stats("video", current, 0.003)),
+            None,
+            "экран журналом не считается"
+        );
         assert_eq!(snapshot(&[]), None, "пустой отчёт");
     }
 
     #[test]
     fn line_reports_the_interval_and_the_current_jitter() {
-        let growth = Growth { packets: 250, bytes: 42_000, lost: 0, concealed_samples: 0, concealment_events: 0 };
+        let growth = Growth {
+            packets: 250,
+            bytes: 42_000,
+            lost: 0,
+            concealed_samples: 0,
+            concealment_events: 0,
+        };
         assert_eq!(
             line("Анна", growth, 0.0031),
             "звук Анна: за 5 с принято 250 пакетов (41 КБ), потеряно 0, джиттер 3 мс, сокрыто 0 отсчётов за 0 событий"
         );
         // Прирост нулевой, а джиттер — какой есть сейчас.
-        let still = Growth { packets: 0, bytes: 0, lost: 0, concealed_samples: 0, concealment_events: 0 };
+        let still = Growth {
+            packets: 0,
+            bytes: 0,
+            lost: 0,
+            concealed_samples: 0,
+            concealment_events: 0,
+        };
         assert_eq!(
             line("Анна", still, 0.0176),
             "звук Анна: за 5 с принято 0 пакетов (0 КБ), потеряно 0, джиттер 18 мс, сокрыто 0 отсчётов за 0 событий"

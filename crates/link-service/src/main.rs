@@ -2,8 +2,8 @@ use std::{path::Path, sync::Arc};
 
 use kiotalk_link_service::{
     config::Config,
-    http::{AppState, router},
     http::gate::{LiveKitGate, RoomGate},
+    http::{AppState, router},
     sqlite::SqliteStore,
     store::Store,
 };
@@ -32,10 +32,18 @@ async fn main() {
         }
     };
     let gate: Arc<dyn RoomGate> = Arc::new(LiveKitGate {
-        api: Arc::new(LiveKitApi::with_api_key(&cfg.livekit_api, &cfg.livekit_key, &cfg.livekit_secret)),
+        api: Arc::new(LiveKitApi::with_api_key(
+            &cfg.livekit_api,
+            &cfg.livekit_key,
+            &cfg.livekit_secret,
+        )),
     });
     let listen = cfg.listen.clone();
-    let app = router(AppState { cfg: Arc::new(cfg), gate, store });
+    let app = router(AppState {
+        cfg: Arc::new(cfg),
+        gate,
+        store,
+    });
 
     let listener = tokio::net::TcpListener::bind(&listen)
         .await

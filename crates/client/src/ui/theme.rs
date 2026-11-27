@@ -97,8 +97,16 @@ fn font_definitions() -> FontDefinitions {
         fonts.font_data.insert(name.to_string(), data.into());
     }
     // Основной — 400, системные — запасные (Segoe UI добавляет eframe).
-    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "golos-500".into());
-    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "golos-400".into());
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "golos-500".into());
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "golos-400".into());
     fonts
         .families
         .entry(heavy_family())
@@ -184,9 +192,17 @@ mod tests {
             assert!(fonts.font_data.contains_key(name), "{name} не загружен");
         }
         let proportional = &fonts.families[&FontFamily::Proportional];
-        assert_eq!(proportional.first().map(String::as_str), Some("golos-400"), "основной — 400");
+        assert_eq!(
+            proportional.first().map(String::as_str),
+            Some("golos-400"),
+            "основной — 400"
+        );
         let heavy = &fonts.families[&heavy_family()];
-        assert_eq!(heavy.first().map(String::as_str), Some("golos-600"), "тяжёлое семейство — 600");
+        assert_eq!(
+            heavy.first().map(String::as_str),
+            Some("golos-600"),
+            "тяжёлое семейство — 600"
+        );
     }
 
     #[test]

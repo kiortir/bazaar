@@ -43,11 +43,21 @@ impl Link {
         if !path.ends_with("/j") {
             return Err(LinkError::NotServerLink);
         }
-        let secret = fragment.split('&').find_map(|pair| pair.strip_prefix("s=")).ok_or(LinkError::MissingSecret)?;
-        if secret.len() != SECRET_LEN || !secret.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') {
+        let secret = fragment
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("s="))
+            .ok_or(LinkError::MissingSecret)?;
+        if secret.len() != SECRET_LEN
+            || !secret
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
             return Err(LinkError::InvalidSecret);
         }
-        Ok(Self { base, secret: secret.to_string() })
+        Ok(Self {
+            base,
+            secret: secret.to_string(),
+        })
     }
 
     /// Собирает ссылку: её сервис показывает один раз — в ответе на создание сервера.
@@ -77,7 +87,10 @@ mod tests {
     fn full_link_is_split_into_address_and_secret() {
         assert_eq!(
             Link::parse(URL).unwrap(),
-            Link { base: "https://<service-domain>".to_string(), secret: SECRET.to_string() }
+            Link {
+                base: "https://<service-domain>".to_string(),
+                secret: SECRET.to_string()
+            }
         );
         // Схема и порт остаются в адресе сервиса: так выглядит разработка.
         let dev = Link::parse("http://127.0.0.1:8080/j#s=Ab3xYzQwEr12Cd5LmNo9Pq").unwrap();
@@ -89,7 +102,10 @@ mod tests {
     fn link_without_fragment_has_no_secret() {
         assert_eq!(Link::parse("https://<service-domain>/j"), Err(LinkError::MissingSecret));
         assert_eq!(Link::parse("https://<service-domain>/j#"), Err(LinkError::MissingSecret));
-        assert_eq!(Link::parse("https://<service-domain>/j#r=1&e=2"), Err(LinkError::MissingSecret));
+        assert_eq!(
+            Link::parse("https://<service-domain>/j#r=1&e=2"),
+            Err(LinkError::MissingSecret)
+        );
     }
 
     #[test]
@@ -112,7 +128,13 @@ mod tests {
     #[test]
     fn secret_must_be_22_base64url_characters() {
         // Короче 22, длиннее 22, знак равенства и восклицательный вне алфавита base64url, пустой.
-        for secret in ["short", "Ab3xYzQwEr12Cd5LmNo9PqX", "Ab3xYzQwEr12Cd5LmNo9P!", "Ab3xYzQwEr12Cd5LmNo9Pq=", ""] {
+        for secret in [
+            "short",
+            "Ab3xYzQwEr12Cd5LmNo9PqX",
+            "Ab3xYzQwEr12Cd5LmNo9P!",
+            "Ab3xYzQwEr12Cd5LmNo9Pq=",
+            "",
+        ] {
             assert_eq!(
                 Link::parse(&format!("https://<service-domain>/j#s={secret}")),
                 Err(LinkError::InvalidSecret),
@@ -121,7 +143,12 @@ mod tests {
         }
         // `_` и `-` — тоже символы base64url.
         let dashed = format!("_-{}", &SECRET[2..]);
-        assert_eq!(Link::parse(&format!("https://<service-domain>/j#s={dashed}")).unwrap().secret, dashed);
+        assert_eq!(
+            Link::parse(&format!("https://<service-domain>/j#s={dashed}"))
+                .unwrap()
+                .secret,
+            dashed
+        );
     }
 
     #[test]
@@ -141,10 +168,16 @@ mod tests {
 
     #[test]
     fn url_is_built_from_address_and_secret() {
-        let link = Link { base: "https://<service-domain>".to_string(), secret: SECRET.to_string() };
+        let link = Link {
+            base: "https://<service-domain>".to_string(),
+            secret: SECRET.to_string(),
+        };
         assert_eq!(link.url(), URL);
         // Завершающий слэш в адресе сервиса не даёт двойного слэша в пути.
-        let slashed = Link { base: "https://<service-domain>/".to_string(), secret: SECRET.to_string() };
+        let slashed = Link {
+            base: "https://<service-domain>/".to_string(),
+            secret: SECRET.to_string(),
+        };
         assert_eq!(slashed.url(), URL);
     }
 
@@ -156,8 +189,14 @@ mod tests {
     #[test]
     fn service_base_is_scheme_and_authority() {
         assert_eq!(service_base(URL).as_deref(), Some("https://<service-domain>"));
-        assert_eq!(service_base(" http://127.0.0.1:8080 ").as_deref(), Some("http://127.0.0.1:8080"));
-        assert_eq!(service_base("http://127.0.0.1:8080/j#s=x").as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(
+            service_base(" http://127.0.0.1:8080 ").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            service_base("http://127.0.0.1:8080/j#s=x").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
         assert_eq!(service_base("ftp://<service-domain>"), None);
         assert_eq!(service_base("<service-domain>"), None);
         assert_eq!(service_base("http://"), None);

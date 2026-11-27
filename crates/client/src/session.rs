@@ -7,11 +7,11 @@ pub(crate) mod devices;
 pub(crate) mod indicator;
 pub(crate) mod microphone;
 pub(crate) mod participants;
-pub(crate) mod recording;
 pub(crate) mod recorder;
-pub(crate) mod stats;
+pub(crate) mod recording;
 pub(crate) mod run;
 pub(crate) mod screens;
+pub(crate) mod stats;
 
 #[cfg(test)]
 mod tests;
@@ -210,7 +210,9 @@ impl JoinError {
 #[derive(Debug)]
 pub enum UiEvent {
     /// Комната открыта; `room` — её имя, каким его знает пользователь.
-    Connected { room: String },
+    Connected {
+        room: String,
+    },
     ConnectionChanged(String),
     /// Весь список участников: окно заменяет свой целиком.
     Participants(Vec<ParticipantRow>),
@@ -235,16 +237,26 @@ pub enum UiEvent {
     /// Уровень сигнала своего микрофона 0…1; шлётся, когда изменился.
     MicLevel(f32),
     /// Показ не начался не из-за связи; окно открывает «Что показать» снова с причиной.
-    ShareFailed { reason: String },
+    ShareFailed {
+        reason: String,
+    },
     /// Экран выбранного участника не принимается; основная область сообщает имя и причину.
-    ScreenFailed { name: String, reason: String },
+    ScreenFailed {
+        name: String,
+        reason: String,
+    },
     /// Тост с кнопкой «Перейти»: запись остановлена, `folder` — папка с файлами.
-    NoticeFolder { text: String, folder: PathBuf },
+    NoticeFolder {
+        text: String,
+        folder: PathBuf,
+    },
     /// Фактическое состояние улучшенного шумоподавления от тракта: недоступно — галочка
     /// в окне выключается (спека A9, раздел 4).
     EnhancedNoiseSuppression(bool),
     /// Встреча закончилась: участник вышел сам (`notice` пуста) или соединение оборвалось.
-    Left { notice: String },
+    Left {
+        notice: String,
+    },
     /// Войти не удалось: отказ называет причину и решает, показывать ли «Повторить».
     JoinFailed(JoinError),
 }
@@ -260,7 +272,15 @@ pub fn spawn(
     rt: &tokio::runtime::Handle,
 ) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
-        let SessionSink { events, repaint, frame, screen, cursor, preview, preview_target } = sink;
+        let SessionSink {
+            events,
+            repaint,
+            frame,
+            screen,
+            cursor,
+            preview,
+            preview_target,
+        } = sink;
         let tx = events.clone();
         let failed = |error: JoinError| {
             let _ = tx.send(UiEvent::JoinFailed(error));
@@ -280,13 +300,31 @@ pub fn spawn(
         };
 
         // Ключ шифрования берётся из ответа и живёт, пока живёт сессия.
-        let params = JoinParams { url: fetched.url, token: fetched.token, key: fetched.key.to_vec() };
-        let sink = SessionSink { events, repaint, frame, screen, cursor, preview, preview_target };
-        if let Err(error) =
-            run::run(params, &target, microphone_on, enhanced_noise_suppression_on, sink, commands).await
+        let params = JoinParams {
+            url: fetched.url,
+            token: fetched.token,
+            key: fetched.key.to_vec(),
+        };
+        let sink = SessionSink {
+            events,
+            repaint,
+            frame,
+            screen,
+            cursor,
+            preview,
+            preview_target,
+        };
+        if let Err(error) = run::run(
+            params,
+            &target,
+            microphone_on,
+            enhanced_noise_suppression_on,
+            sink,
+            commands,
+        )
+        .await
         {
             failed(JoinError::Handshake(format!("{error:#}")));
         }
     })
 }
-

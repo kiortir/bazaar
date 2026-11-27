@@ -9,16 +9,14 @@ pub(crate) mod dialogs;
 use std::sync::Arc;
 use std::time::Instant;
 
-
-
 use crate::api::RoomInfo;
-use crate::ui::screens::room::dialogs::DialogAction;
-use crate::ui::screens::room::pickers::SourcePicker;
-use crate::ui::screens::room::texture::{paint_cursor, ScreenTexture};
+use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingState, Sharing};
 use crate::share::capture::CaptureTarget;
 use crate::share::cursor::{CursorState, CursorView};
 use crate::share::view::{LatestFrame, ScreenTarget};
-use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingState, Sharing};
+use crate::ui::screens::room::dialogs::DialogAction;
+use crate::ui::screens::room::pickers::SourcePicker;
+use crate::ui::screens::room::texture::{ScreenTexture, paint_cursor};
 use crate::ui::screens::shell::{self, Occupant, ShellAction};
 use crate::ui::theme;
 use crate::ui::widgets::{self, Icon, Tone};
@@ -153,7 +151,6 @@ impl Room {
         }
     }
 
-
     /// Своё превью показывается, когда не смотрится чужой экран и свой показ идёт (5.4).
     fn shows_preview(&self) -> bool {
         self.watching.is_none() && matches!(self.sharing, Sharing::Active(_))
@@ -186,7 +183,11 @@ impl Room {
         self.screen.clear();
         self.media.screen.set(None);
         self.screen_error = None;
-        if let Some(row) = self.participants.iter().find(|row| Some(row.identity.as_str()) == identity.as_deref()) {
+        if let Some(row) = self
+            .participants
+            .iter()
+            .find(|row| Some(row.identity.as_str()) == identity.as_deref())
+        {
             self.watched_name = Some(row.name.clone());
         }
     }
@@ -279,7 +280,11 @@ fn tiles(participants: &[ParticipantRow], sharing: &Sharing, own_recording: bool
         microphone_on: row.microphone_on,
         status: tile_status(
             row.screen_on || (row.is_self && matches!(sharing, Sharing::Active(_))),
-            if row.is_self { own_recording } else { recorders.contains(&row.name) },
+            if row.is_self {
+                own_recording
+            } else {
+                recorders.contains(&row.name)
+            },
             row.microphone_on,
         ),
     };
@@ -311,7 +316,10 @@ fn tile_rects(area: egui::Rect, count: usize) -> Vec<egui::Rect> {
             let row_width = in_row as f32 * TILE_WIDTH + in_row.saturating_sub(1) as f32 * TILE_GAP_X;
             let left = inner.left() + (inner.width() - row_width) * 0.5;
             egui::Rect::from_min_size(
-                egui::pos2(left + column as f32 * step_x, top + row as f32 * (TILE_HEIGHT + TILE_GAP_Y)),
+                egui::pos2(
+                    left + column as f32 * step_x,
+                    top + row as f32 * (TILE_HEIGHT + TILE_GAP_Y),
+                ),
                 egui::vec2(TILE_WIDTH, TILE_HEIGHT),
             )
         })
@@ -320,7 +328,11 @@ fn tile_rects(area: egui::Rect, count: usize) -> Vec<egui::Rect> {
 
 /// «N человек в комнате» для шапки (5.4).
 fn count_line(count: usize) -> String {
-    format!("{} {} в комнате", count, widgets::plural(count, "человек", "человека", "человек"))
+    format!(
+        "{} {} в комнате",
+        count,
+        widgets::plural(count, "человек", "человека", "человек")
+    )
 }
 
 /// Метка чужой записи в шапке (6.3): одна — «Запись ведёт <имя>», несколько — «Запись ведут <имя> и <имя>».
@@ -335,7 +347,11 @@ fn recorders_line(recorders: &[String]) -> Option<String> {
 /// Подсказка левой части шапки при просмотре: «<ширина>×<высота> · <кодек>» (5.4).
 fn screen_hint(size: Option<(usize, usize)>, codec: &str) -> Option<String> {
     let (width, height) = size?;
-    if codec.is_empty() { Some(format!("{width}×{height}")) } else { Some(format!("{width}×{height} · {codec}")) }
+    if codec.is_empty() {
+        Some(format!("{width}×{height}"))
+    } else {
+        Some(format!("{width}×{height} · {codec}"))
+    }
 }
 
 /// Кого смотрят: имя (остаётся, когда показывающего нет в списке), кодек и живой ли показ.
@@ -349,7 +365,10 @@ fn watched(state: &Room) -> Option<Watched> {
     let identity = state.watching.as_deref()?;
     let row = state.participants.iter().find(|row| row.identity == identity);
     Some(Watched {
-        name: row.map_or_else(|| state.watched_name.clone().unwrap_or_default(), |row| row.name.clone()),
+        name: row.map_or_else(
+            || state.watched_name.clone().unwrap_or_default(),
+            |row| row.name.clone(),
+        ),
         codec: row.map(|row| row.screen_codec.clone()).unwrap_or_default(),
         live: row.is_some_and(|row| row.screen_on),
     })
@@ -406,10 +425,20 @@ impl ShareToasts {
     /// Новый список участников; возвращает имена тех, чей показ кончился — перестал
     /// показывать или вышел. Не при живой связи — строки исчезают и возвращаются сами.
     fn update(&mut self, current: &[ParticipantRow], connected: bool) -> Vec<String> {
-        let now: Vec<(String, String)> =
-            current.iter().filter(|row| row.screen_on).map(|row| (row.identity.clone(), row.name.clone())).collect();
-        let ended =
-            if connected { self.showing.iter().filter(|(identity, _)| !now.iter().any(|(known, _)| known == identity)).map(|(_, name)| name.clone()).collect() } else { Vec::new() };
+        let now: Vec<(String, String)> = current
+            .iter()
+            .filter(|row| row.screen_on)
+            .map(|row| (row.identity.clone(), row.name.clone()))
+            .collect();
+        let ended = if connected {
+            self.showing
+                .iter()
+                .filter(|(identity, _)| !now.iter().any(|(known, _)| known == identity))
+                .map(|(_, name)| name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.showing = now;
         ended
     }
@@ -418,20 +447,30 @@ impl ShareToasts {
 /// Рисует комнату и возвращает действия пользователя за этот кадр.
 pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Room) -> Vec<RoomAction> {
     let mut actions = Vec::new();
-    let people_open = state.people.unwrap_or_else(|| people_default(ui.ctx().content_rect().width()));
+    let people_open = state
+        .people
+        .unwrap_or_else(|| people_default(ui.ctx().content_rect().width()));
     state.refresh_textures(ctx);
 
     if people_open {
         egui::Panel::right(shell::PARTICIPANTS_ID)
             .resizable(false)
             .exact_size(shell::PARTICIPANTS_WIDTH)
-            .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(egui::Margin::same(8)))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SIDEBAR)
+                    .inner_margin(egui::Margin::same(8)),
+            )
             .show(ui, |ui| actions.extend(people_panel(ui, state)));
     }
     egui::Panel::left(shell::SIDEBAR_ID)
         .resizable(false)
         .exact_size(shell::SIDEBAR_WIDTH)
-        .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(egui::Margin::same(8)))
+        .frame(
+            egui::Frame::new()
+                .fill(theme::SIDEBAR)
+                .inner_margin(egui::Margin::same(8)),
+        )
         .show(ui, |ui| actions.extend(sidebar(ui, state)));
     egui::Panel::top(shell::HEADER_ID)
         .resizable(false)
@@ -441,11 +480,20 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Room) -> Vec<Roo
     // Панель управления возвращает «▾» — якорь поповера устройств.
     let caret = egui::Panel::bottom(DOCK_ID)
         .resizable(false)
-        .frame(egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 12, bottom: 18 }))
+        .frame(egui::Frame::new().inner_margin(egui::Margin {
+            left: 16,
+            right: 16,
+            top: 12,
+            bottom: 18,
+        }))
         .show(ui, |ui| dock(ui, state, &mut actions))
         .inner;
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(theme::MAIN).inner_margin(egui::Margin::same(16)))
+        .frame(
+            egui::Frame::new()
+                .fill(theme::MAIN)
+                .inner_margin(egui::Margin::same(16)),
+        )
         .show(ui, |ui| main_area(ui, state, &mut actions));
     devices(ui, state, &caret, &mut actions);
     actions
@@ -454,7 +502,17 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Room) -> Vec<Roo
 /// Сайдбар в состоянии «в комнате» (5.3): строка комнаты активна, индикаторы комнаты, все,
 /// кто в ней, включая пользователя.
 fn sidebar(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
-    let Room { server_name, room, participants, sharing, recording, recorders, user_name, chrome, .. } = state;
+    let Room {
+        server_name,
+        room,
+        participants,
+        sharing,
+        recording,
+        recorders,
+        user_name,
+        chrome,
+        ..
+    } = state;
     let occupants: Vec<Occupant<'_>> = participants.iter().map(Occupant::from).collect();
     let flags = shell::RoomFlags {
         active: true,
@@ -462,17 +520,28 @@ fn sidebar(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
         recording: recording_active(recording) || !recorders.is_empty(),
     };
     let status = shell::StatusLine::in_room(participants.iter().any(|row| row.is_self && row.microphone_on));
-    shell::show_sidebar(ui, shell::Server { name: server_name.as_str(), room: &*room }, &occupants, flags, status, user_name, chrome)
-        .into_iter()
-        .filter_map(|action| match action {
-            // Пользователь уже в комнате: клик по её строке ничего не меняет.
-            ShellAction::RoomRow => None,
-            ShellAction::CopyLink => Some(RoomAction::CopyLink),
-            ShellAction::ExitServer => Some(RoomAction::ExitServer),
-            ShellAction::SaveName(name) => Some(RoomAction::SaveName(name)),
-            ShellAction::CancelName => Some(RoomAction::CancelName),
-        })
-        .collect()
+    shell::show_sidebar(
+        ui,
+        shell::Server {
+            name: server_name.as_str(),
+            room: &*room,
+        },
+        &occupants,
+        flags,
+        status,
+        user_name,
+        chrome,
+    )
+    .into_iter()
+    .filter_map(|action| match action {
+        // Пользователь уже в комнате: клик по её строке ничего не меняет.
+        ShellAction::RoomRow => None,
+        ShellAction::CopyLink => Some(RoomAction::CopyLink),
+        ShellAction::ExitServer => Some(RoomAction::ExitServer),
+        ShellAction::SaveName(name) => Some(RoomAction::SaveName(name)),
+        ShellAction::CancelName => Some(RoomAction::CancelName),
+    })
+    .collect()
 }
 
 /// Панель участников (5.3): «Участники N» и строки — аватар со значками, имя, «Смотреть».
@@ -514,8 +583,13 @@ fn person_row(
 ) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
     // Подсветка наведения с прошлого кадра: рисуется до содержимого, чтобы не закрыть его.
-    if ui.ctx().read_response(egui::Id::unique(("person-hover", &row.identity))).is_some_and(|previous| previous.hovered()) {
-        ui.painter().rect_filled(rect, 8.0, egui::Color32::from_white_alpha(0x0D));
+    if ui
+        .ctx()
+        .read_response(egui::Id::unique(("person-hover", &row.identity)))
+        .is_some_and(|previous| previous.hovered())
+    {
+        ui.painter()
+            .rect_filled(rect, 8.0, egui::Color32::from_white_alpha(0x0D));
     }
     let mut line = ui.new_child(
         egui::UiBuilder::new()
@@ -523,7 +597,12 @@ fn person_row(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     // У выключенного микрофона кольца не бывает (6.1).
-    let ring = widgets::speaking_ring(line.ctx(), "people-speaking", &row.identity, row.speaking && row.microphone_on);
+    let ring = widgets::speaking_ring(
+        line.ctx(),
+        "people-speaking",
+        &row.identity,
+        row.speaking && row.microphone_on,
+    );
     let avatar = widgets::avatar_ring(&mut line, &row.name, &row.identity, 32.0, ring, theme::SIDEBAR).rect;
     // Значки на аватаре: перечёркнутый микрофон справа снизу, точка записи слева снизу.
     if !row.microphone_on {
@@ -545,7 +624,11 @@ fn person_row(
                 widgets::icon(ui.painter(), Icon::MonitorUp, rect, theme::BLUE);
             } else if widgets::watch_button(ui, watching).clicked() {
                 // «Смотреть»; активная — «Смотрю», повторное нажатие возвращает плитки (6.2).
-                actions.push(RoomAction::Watch(if watching { None } else { Some(row.identity.clone()) }));
+                actions.push(RoomAction::Watch(if watching {
+                    None
+                } else {
+                    Some(row.identity.clone())
+                }));
             }
         }
     });
@@ -559,17 +642,22 @@ fn header(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
     let sharing_active = matches!(state.sharing, Sharing::Active(_));
     // Подпись слева: «Экран <имя>» и размер, `Вы показываете «<источник>»` или комната со счётом.
     let (title, detail) = match (&watched, &state.sharing) {
-        (Some(watched), _) => {
-            (format!("Экран {}", watched.name), state.screen.size().map(|(width, height)| format!("{width}×{height}")))
-        }
+        (Some(watched), _) => (
+            format!("Экран {}", watched.name),
+            state.screen.size().map(|(width, height)| format!("{width}×{height}")),
+        ),
         (None, Sharing::Active(source)) => (format!("Вы показываете «{source}»"), None),
         (None, _) => (state.room.name.clone(), Some(count_line(state.participants.len()))),
     };
     let last_frame = watched.as_ref().is_some_and(|watched| !watched.live);
-    let hint = watched.as_ref().and_then(|watched| screen_hint(state.screen.size(), &watched.codec));
+    let hint = watched
+        .as_ref()
+        .and_then(|watched| screen_hint(state.screen.size(), &watched.codec));
     let recorders = recorders_line(&state.recorders);
     let live = watched.is_some() || sharing_active;
-    let people_open = state.people.unwrap_or_else(|| people_default(ui.ctx().content_rect().width()));
+    let people_open = state
+        .people
+        .unwrap_or_else(|| people_default(ui.ctx().content_rect().width()));
     ui.horizontal(|ui| {
         // Слева: значок и подпись состояния основной области.
         let (symbol, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
@@ -581,13 +669,21 @@ fn header(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
         widgets::icon(ui.painter(), icon, symbol, color);
         let left = ui
             .horizontal(|ui| {
-                ui.label(egui::RichText::new(title).font(egui::FontId::new(15.0, theme::heavy_family())).color(if live { theme::BLUE } else { theme::TEXT }));
+                ui.label(
+                    egui::RichText::new(title)
+                        .font(egui::FontId::new(15.0, theme::heavy_family()))
+                        .color(if live { theme::BLUE } else { theme::TEXT }),
+                );
                 if let Some(detail) = detail {
                     ui.label(egui::RichText::new(detail).size(13.0).color(theme::TEXT_TERTIARY));
                 }
                 if last_frame {
                     // Показывающий закончил показ или ушёл: в области последний кадр (6.2).
-                    ui.label(egui::RichText::new("последний кадр").size(13.0).color(theme::TEXT_TERTIARY));
+                    ui.label(
+                        egui::RichText::new("последний кадр")
+                            .size(13.0)
+                            .color(theme::TEXT_TERTIARY),
+                    );
                 }
             })
             .response;
@@ -628,12 +724,19 @@ fn small_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 /// Метка чужой записи: красная точка и текст на красной подложке, пилюля (7.4).
 fn pill(ui: &mut egui::Ui, text: &str) {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(13.0), theme::RED_TEXT);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), egui::FontId::proportional(13.0), theme::RED_TEXT);
     let width = 10.0 + 9.0 + 8.0 + galley.size().x + 10.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 14.0, theme::red_tint());
-    ui.painter().circle_filled(egui::pos2(rect.left() + 14.5, rect.center().y), 4.5, theme::RED);
-    ui.painter().galley(egui::pos2(rect.left() + 27.0, rect.center().y - galley.size().y * 0.5), galley, theme::RED_TEXT);
+    ui.painter()
+        .circle_filled(egui::pos2(rect.left() + 14.5, rect.center().y), 4.5, theme::RED);
+    ui.painter().galley(
+        egui::pos2(rect.left() + 27.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme::RED_TEXT,
+    );
 }
 
 fn main_area(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>) {
@@ -641,11 +744,27 @@ fn main_area(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>)
     let watched = watched(state);
     let has_frame = state.screen.size().is_some();
     let failed = state.screen_error.is_some();
-    match content(state.watching.is_some(), has_frame, failed, matches!(state.sharing, Sharing::Active(_)), state.preview.size().is_some()) {
+    match content(
+        state.watching.is_some(),
+        has_frame,
+        failed,
+        matches!(state.sharing, Sharing::Active(_)),
+        state.preview.size().is_some(),
+    ) {
         Content::Screen => show_screen(ui, state, area),
         Content::ScreenFailed => {
-            let reason = state.screen_error.as_ref().map_or_else(String::new, |(_, reason)| reason.clone());
-            message(ui, area, format!("Не удалось показать экран {}: {reason}", watched.map_or_else(String::new, |watched| watched.name)));
+            let reason = state
+                .screen_error
+                .as_ref()
+                .map_or_else(String::new, |(_, reason)| reason.clone());
+            message(
+                ui,
+                area,
+                format!(
+                    "Не удалось показать экран {}: {reason}",
+                    watched.map_or_else(String::new, |watched| watched.name)
+                ),
+            );
         }
         Content::OwnPreview => {
             let _ = state.preview.show(ui, area, &state.media.preview_target);
@@ -658,25 +777,51 @@ fn main_area(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>)
 /// Чужой экран (V1, V2): кадр по пиксельной сетке и курсор отдельным слоем поверх него.
 fn show_screen(ui: &mut egui::Ui, state: &mut Room, area: egui::Rect) {
     if let Some(rect) = state.screen.show(ui, area, &state.media.screen) {
-        state.cursor_view.observe(state.watching.as_deref(), &state.media.cursor);
+        state
+            .cursor_view
+            .observe(state.watching.as_deref(), &state.media.cursor);
         if let Some((x, y)) = state.cursor_view.tick(Instant::now()) {
             let pp = ui.ctx().pixels_per_point();
-            paint_cursor(ui, egui::pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height()), pp);
+            paint_cursor(
+                ui,
+                egui::pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height()),
+                pp,
+            );
         }
     }
 }
 
 /// Сообщение вместо содержимого основной области (раздел 8).
 fn message(ui: &mut egui::Ui, area: egui::Rect, text: String) {
-    ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(15.0), theme::RED_TEXT);
+    ui.painter().text(
+        area.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(15.0),
+        theme::RED_TEXT,
+    );
 }
 
 /// Плитки участников (5.3): ряды по ширине области, по центру.
 fn tiles_area(ui: &mut egui::Ui, state: &Room, area: egui::Rect, actions: &mut Vec<RoomAction>) {
-    let tiles = tiles(&state.participants, &state.sharing, recording_active(&state.recording), &state.recorders);
+    let tiles = tiles(
+        &state.participants,
+        &state.sharing,
+        recording_active(&state.recording),
+        &state.recorders,
+    );
     for (rect, tile) in tile_rects(area, tiles.len()).into_iter().zip(tiles) {
-        let mut column = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Center)));
-        let ring = widgets::speaking_ring(column.ctx(), "tile-speaking", &tile.identity, tile.speaking && tile.microphone_on);
+        let mut column = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+        );
+        let ring = widgets::speaking_ring(
+            column.ctx(),
+            "tile-speaking",
+            &tile.identity,
+            tile.speaking && tile.microphone_on,
+        );
         widgets::avatar_ring(&mut column, &tile.name, &tile.identity, 96.0, ring, theme::MAIN);
         column.add_space(10.0);
         column.horizontal(|ui| {
@@ -694,31 +839,44 @@ fn tiles_area(ui: &mut egui::Ui, state: &Room, area: egui::Rect, actions: &mut V
 /// Строка состояния плитки: 13 px со значком; у чужого показа это кнопка — клик начинает
 /// смотреть (решение P4).
 fn status_line(ui: &mut egui::Ui, tile: &Tile, actions: &mut Vec<RoomAction>) {
-    let Some(text) = tile.status.text(tile.is_self) else { return };
+    let Some(text) = tile.status.text(tile.is_self) else {
+        return;
+    };
     let (color, symbol) = match tile.status {
         TileStatus::Showing => (theme::BLUE, Some((Icon::MonitorUp, 14.0))),
         TileStatus::Recording => (theme::RED, Some((Icon::Record, 12.0))),
         TileStatus::MicrophoneOff => (theme::TEXT_TERTIARY, None),
         TileStatus::None => return,
     };
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(13.0), color);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), egui::FontId::proportional(13.0), color);
     let icon_width = symbol.map_or(0.0, |(_, side)| side + 5.0);
     let width = icon_width + galley.size().x;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
     if let Some((symbol, side)) = symbol {
         let center = egui::pos2(rect.left() + side * 0.5, rect.center().y);
-        widgets::icon(ui.painter(), symbol, egui::Rect::from_center_size(center, egui::vec2(side, side)), color);
+        widgets::icon(
+            ui.painter(),
+            symbol,
+            egui::Rect::from_center_size(center, egui::vec2(side, side)),
+            color,
+        );
     }
     let text_left = rect.left() + icon_width;
     let text_top = rect.center().y - galley.size().y * 0.5;
-    ui.painter().galley(egui::pos2(text_left, text_top), galley.clone(), color);
+    ui.painter()
+        .galley(egui::pos2(text_left, text_top), galley.clone(), color);
     if tile.status == TileStatus::Showing && !tile.is_self {
         let id = egui::Id::unique(("tile-status", &tile.identity));
         // Наведение подчёркивает строку; регистрация после рисования — хит-тест egui отдаёт
         // клик нарисованному позже.
         if ui.ctx().read_response(id).is_some_and(|previous| previous.hovered()) {
             ui.painter().line_segment(
-                [egui::pos2(text_left, text_top + galley.size().y), egui::pos2(text_left + galley.size().x, text_top + galley.size().y)],
+                [
+                    egui::pos2(text_left, text_top + galley.size().y),
+                    egui::pos2(text_left + galley.size().x, text_top + galley.size().y),
+                ],
                 egui::Stroke::new(1.0, color),
             );
         }
@@ -740,7 +898,12 @@ fn dock(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>) -> e
     let recording = recording_active(&state.recording);
     let (record_symbol, record_text, detail, record_tone) = match &state.recording {
         // Таймер «мм:сс» от старта записи (6.3).
-        RecordingState::Active { started_at, .. } => (Icon::Stop, "Остановить запись", Some(widgets::clock(started_at.elapsed())), Tone::Record),
+        RecordingState::Active { started_at, .. } => (
+            Icon::Stop,
+            "Остановить запись",
+            Some(widgets::clock(started_at.elapsed())),
+            Tone::Record,
+        ),
         RecordingState::Idle | RecordingState::Finished(_) => (Icon::Record, "Запись", None, Tone::Plain),
     };
     // Путь к папке записи — в подсказке кнопки (6.3).
@@ -753,48 +916,91 @@ fn dock(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>) -> e
         .stroke(egui::Stroke::new(1.0, theme::LINE))
         .corner_radius(16.0)
         .inner_margin(egui::Margin::same(8))
-        .shadow(egui::epaint::Shadow { offset: [0, 14], blur: 36, spread: 0, color: egui::Color32::from_black_alpha(0x8C) });
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 14],
+            blur: 36,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(0x8C),
+        });
     ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
         container.show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // Микрофон: кнопка и ▾ в одной группе; выключенный — красная группа.
                 let group = egui::Frame::new()
-                    .fill(if microphone_on { egui::Color32::from_white_alpha(0x0D) } else { theme::red_tint() })
+                    .fill(if microphone_on {
+                        egui::Color32::from_white_alpha(0x0D)
+                    } else {
+                        theme::red_tint()
+                    })
                     .corner_radius(10.0)
                     .inner_margin(egui::Margin::symmetric(2, 0));
-                let caret = group.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let (symbol, tone) = if microphone_on { (Icon::Mic, Tone::Ghost) } else { (Icon::MicOff, Tone::GhostOff) };
-                        if widgets::status_button(ui, symbol, "Микрофон", None, tone).clicked() {
-                            actions.push(RoomAction::ToggleMicrophone);
-                        }
-                        // ▾ — устройства: поповер открывается над ним.
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, widgets::DOCK_BUTTON), egui::Sense::hover());
-                        let caret = ui.interact(rect, egui::Id::unique("room-devices-caret"), egui::Sense::click());
-                        if ui.ctx().read_response(caret.id).is_some_and(|previous| previous.hovered()) {
-                            ui.painter().rect_filled(rect, 8.0, egui::Color32::from_black_alpha(0x38));
-                        }
-                        widgets::icon(ui.painter(), Icon::ChevronDown, egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)), if microphone_on { theme::TEXT_SECONDARY } else { theme::RED_TEXT });
-                        caret
+                let caret = group
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let (symbol, tone) = if microphone_on {
+                                (Icon::Mic, Tone::Ghost)
+                            } else {
+                                (Icon::MicOff, Tone::GhostOff)
+                            };
+                            if widgets::status_button(ui, symbol, "Микрофон", None, tone).clicked() {
+                                actions.push(RoomAction::ToggleMicrophone);
+                            }
+                            // ▾ — устройства: поповер открывается над ним.
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(26.0, widgets::DOCK_BUTTON), egui::Sense::hover());
+                            let caret = ui.interact(rect, egui::Id::unique("room-devices-caret"), egui::Sense::click());
+                            if ui
+                                .ctx()
+                                .read_response(caret.id)
+                                .is_some_and(|previous| previous.hovered())
+                            {
+                                ui.painter()
+                                    .rect_filled(rect, 8.0, egui::Color32::from_black_alpha(0x38));
+                            }
+                            widgets::icon(
+                                ui.painter(),
+                                Icon::ChevronDown,
+                                egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
+                                if microphone_on {
+                                    theme::TEXT_SECONDARY
+                                } else {
+                                    theme::RED_TEXT
+                                },
+                            );
+                            caret
+                        })
                     })
-                }).inner.inner;
+                    .inner
+                    .inner;
                 if caret.clicked() {
                     state.devices_open = !state.devices_open;
                 }
                 let _ = caret.clone().on_hover_text(DEVICES_HINT);
                 // Показ экрана: пока запускается, кнопка недоступна с подсказкой (6.2).
-                let share = ui.add_enabled_ui(!starting, |ui| widgets::status_button(ui, share_symbol, share_text, None, share_tone)).inner;
+                let share = ui
+                    .add_enabled_ui(!starting, |ui| {
+                        widgets::status_button(ui, share_symbol, share_text, None, share_tone)
+                    })
+                    .inner;
                 if share.clicked() {
-                    actions.push(if matches!(state.sharing, Sharing::Active(_)) { RoomAction::StopScreenShare } else { RoomAction::PickScreenSource });
+                    actions.push(if matches!(state.sharing, Sharing::Active(_)) {
+                        RoomAction::StopScreenShare
+                    } else {
+                        RoomAction::PickScreenSource
+                    });
                 }
                 if starting {
                     let _ = share.on_disabled_hover_text(STARTING_HINT);
                 }
                 let record = widgets::status_button(ui, record_symbol, record_text, detail.as_deref(), record_tone);
                 if record.clicked() {
-                    actions.push(if recording { RoomAction::StopRecording } else { RoomAction::StartRecording });
+                    actions.push(if recording {
+                        RoomAction::StopRecording
+                    } else {
+                        RoomAction::StartRecording
+                    });
                 }
                 if let Some(folder) = folder {
                     let _ = record.on_hover_text(folder);
@@ -810,7 +1016,10 @@ fn dock(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>) -> e
                 caret
             })
         })
-    }).inner.inner.inner
+    })
+    .inner
+    .inner
+    .inner
 }
 
 /// Плашка переподключения (6.6): сверху по центру основной области, пока SDK переподключается.
@@ -820,14 +1029,26 @@ fn banner(ui: &mut egui::Ui, state: &Room, area: egui::Rect) {
     }
     // Спиннер живой: окно перерисовывается чаще, пока плашка стоит.
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-    let galley = ui.painter().layout_no_wrap(RECONNECTING.to_owned(), egui::FontId::proportional(13.0), theme::TEXT);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(RECONNECTING.to_owned(), egui::FontId::proportional(13.0), theme::TEXT);
     let width = 14.0 + 14.0 + 10.0 + galley.size().x + 14.0;
-    let rect = egui::Rect::from_min_size(egui::pos2(area.center().x - width * 0.5, area.top() + 12.0), egui::vec2(width, 36.0));
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(area.center().x - width * 0.5, area.top() + 12.0),
+        egui::vec2(width, 36.0),
+    );
     let painter = ui.painter();
     painter.rect_filled(rect, 18.0, theme::RAISED);
-    painter.rect_stroke(rect, 18.0, egui::Stroke::new(1.0, theme::LINE_STRONG), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        18.0,
+        egui::Stroke::new(1.0, theme::LINE_STRONG),
+        egui::StrokeKind::Inside,
+    );
     let mut row = ui.new_child(
-        egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(14.0, 11.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(14.0, 11.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     row.add(egui::Spinner::new().size(14.0));
     row.add_space(10.0);
@@ -840,7 +1061,16 @@ fn devices(ui: &mut egui::Ui, state: &mut Room, caret: &egui::Response, actions:
         return;
     }
     let microphone_on = microphone_on(state);
-    let Room { devices_open, microphones, outputs, microphone, output, enhanced, mic_level, .. } = state;
+    let Room {
+        devices_open,
+        microphones,
+        outputs,
+        microphone,
+        output,
+        enhanced,
+        mic_level,
+        ..
+    } = state;
     let shown = dialogs::show_devices(
         caret,
         devices_open,
@@ -858,7 +1088,6 @@ fn devices(ui: &mut egui::Ui, state: &mut Room, caret: &egui::Response, actions:
     // Индикатор живой: пока поповер открыт, окно перерисовывается чаще.
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
 }
-
 
 pub(crate) mod pickers;
 pub(crate) mod texture;

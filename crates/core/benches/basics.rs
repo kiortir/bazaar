@@ -1,7 +1,7 @@
 //! Бенчи доступного из-за границы крейта. Горячие пути клиента (DFN, RNNoise, ресемплер)
 //! недостижимы для бенчей, пока у client нет lib-цели, — они лягут сюда после шага 3
 //! миграции (см. OPEN_WORK.md).
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 
 use kiotalk_core::recording::folder::safe_file_name;
 use kiotalk_core::screen::{fitted, frame_size};

@@ -14,7 +14,10 @@ fn preset_is_two_stages_up_to_30_db() {
     let params = a9_runtime_params();
     assert_eq!(params.min_db_thresh, -10.0);
     assert_eq!(params.max_db_erb_thresh, 30.0);
-    assert_eq!(params.max_db_df_thresh, 30.0, "порог второй ступени приравнен к первому");
+    assert_eq!(
+        params.max_db_df_thresh, 30.0,
+        "порог второй ступени приравнен к первому"
+    );
     assert_eq!(params.atten_lim_db, 100.0, "потолка ослабления быть не должно");
     assert!(!params.post_filter, "пост-фильтр выключен");
 }
@@ -105,7 +108,11 @@ fn air_is_ordered_and_each_frame_once() {
         let (frame, prob) = &aired[100 + step];
         let expected = pcm_i16(700.0 * (1.0 - share) + (100 + step) as f32 * share);
         assert_eq!(frame[0], expected, "смесь {step}: вес DFN {share}");
-        assert!((prob - (100 + step) as f32 / 1000.0).abs() < 1e-6, "вероятность входа {}", 100 + step);
+        assert!(
+            (prob - (100 + step) as f32 / 1000.0).abs() < 1e-6,
+            "вероятность входа {}",
+            100 + step
+        );
     }
     // DFN: выход FakeStage — отложенный вход, маркеры идут по порядку, каждый один раз.
     for (slot, (frame, prob)) in aired[103..].iter().enumerate() {
@@ -125,7 +132,9 @@ fn gate_probability_lags_three_frames_in_dfn() {
         let input_index = 103 + slot;
         assert!(
             (prob - input_index as f32 / 1000.0).abs() < 1e-6,
-            "слот {slot}: prob {} против входа {}", prob * 1000.0, input_index
+            "слот {slot}: prob {} против входа {}",
+            prob * 1000.0,
+            input_index
         );
     }
 }
@@ -171,7 +180,11 @@ fn turning_off_from_dfn_mixes_back_and_flushes_rnnoise() {
     assert_eq!(aired[118].0[0], expected_mix(118.0, 0.75));
     assert_eq!(aired[119].0[0], expected_mix(119.0, 0.5));
     // Последний вызов перехода: смесь 1/4 и три накопленных выхода RNNoise подряд.
-    assert_eq!(flushed.len(), 4, "смесь и накопленные RNNoise — в одном кадре обработки");
+    assert_eq!(
+        flushed.len(),
+        4,
+        "смесь и накопленные RNNoise — в одном кадре обработки"
+    );
     assert_eq!(flushed[0].0[0], expected_mix(120.0, 0.25));
     for (step, (frame, prob)) in flushed[1..].iter().enumerate() {
         assert_eq!(frame[0], 700, "накопленный RNNoise {step}");
@@ -214,7 +227,10 @@ fn device_switch_in_dfn_does_not_break_the_machine() {
         let expected = slot as f32 / 1000.0;
         assert!(
             (prob - expected).abs() < 1e-6,
-            "слот {}: prob {} против {}", slot + 1, prob * 1000.0, expected * 1000.0
+            "слот {}: prob {} против {}",
+            slot + 1,
+            prob * 1000.0,
+            expected * 1000.0
         );
     }
 }
@@ -250,7 +266,11 @@ fn thread_failure_returns_to_rnnoise() {
     }
     assert!(machine.take_failure().is_none(), "ошибка забирается один раз");
     assert!(!machine.is_active(), "нить остановлена");
-    assert_eq!(aired.last().map(|(frame, _)| frame[0]), Some(700), "кадр ошибки ушёл как RNNoise");
+    assert_eq!(
+        aired.last().map(|(frame, _)| frame[0]),
+        Some(700),
+        "кадр ошибки ушёл как RNNoise"
+    );
     // Тумблер считается выключенным: нить не создаётся заново.
     let aired = run(&mut machine, 5);
     assert!(!machine.is_active());

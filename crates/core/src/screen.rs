@@ -23,8 +23,14 @@ pub struct FitRect {
 /// вниз: рисование по дробному хвосту пикселя всё равно не целочисленно.
 pub fn area_in_pixels(origin: (f32, f32), size: (f32, f32), pixels_per_point: f32) -> ((i32, i32), (u32, u32)) {
     (
-        ((origin.0 * pixels_per_point).round() as i32, (origin.1 * pixels_per_point).round() as i32),
-        ((size.0 * pixels_per_point).max(0.0) as u32, (size.1 * pixels_per_point).max(0.0) as u32),
+        (
+            (origin.0 * pixels_per_point).round() as i32,
+            (origin.1 * pixels_per_point).round() as i32,
+        ),
+        (
+            (size.0 * pixels_per_point).max(0.0) as u32,
+            (size.1 * pixels_per_point).max(0.0) as u32,
+        ),
     )
 }
 
@@ -36,7 +42,11 @@ pub fn frame_size(width: u32, height: u32) -> (u32, u32) {
     let long = width.max(height);
     // Считается в 64 битах: произведение стороны на потолок не помещается в 32.
     let scaled = |side: u64| (side * u64::from(MAX_EDGE) / long) as u32;
-    let (width, height) = if long > u64::from(MAX_EDGE) { (scaled(width), scaled(height)) } else { (width as u32, height as u32) };
+    let (width, height) = if long > u64::from(MAX_EDGE) {
+        (scaled(width), scaled(height))
+    } else {
+        (width as u32, height as u32)
+    };
     // Сторона не меньше двух, нечётная уменьшается на пиксель: у очень вытянутого кадра меньшая
     // сторона после масштабирования округлилась бы до нуля.
     (width.max(2) & !1, height.max(2) & !1)
@@ -104,7 +114,11 @@ mod tests {
 
     #[test]
     fn small_frames_keep_their_size() {
-        assert_eq!(frame_size(2560, 1440), (2560, 1440), "натив 1440p уходит без ресемплинга");
+        assert_eq!(
+            frame_size(2560, 1440),
+            (2560, 1440),
+            "натив 1440p уходит без ресемплинга"
+        );
         assert_eq!(frame_size(2560, 1600), (2560, 1600));
         assert_eq!(frame_size(1920, 1080), (1920, 1080));
         assert_eq!(frame_size(1036, 818), (1036, 818));
@@ -133,46 +147,110 @@ mod tests {
 
     #[test]
     fn fitting_frame_is_shown_at_natural_size_centred() {
-        assert_eq!(fitted((100, 50), (400, 200)), FitRect { left: 150, top: 75, width: 100, height: 50 });
+        assert_eq!(
+            fitted((100, 50), (400, 200)),
+            FitRect {
+                left: 150,
+                top: 75,
+                width: 100,
+                height: 50
+            }
+        );
         assert_eq!(
             fitted((400, 200), (800, 800)),
-            FitRect { left: 200, top: 300, width: 400, height: 200 },
+            FitRect {
+                left: 200,
+                top: 300,
+                width: 400,
+                height: 200
+            },
             "помещающийся кадр не растягивается"
         );
     }
 
     #[test]
     fn wide_frame_shrinks_to_the_tighter_width() {
-        assert_eq!(fitted((1920, 1080), (800, 800)), FitRect { left: 0, top: 175, width: 800, height: 450 });
+        assert_eq!(
+            fitted((1920, 1080), (800, 800)),
+            FitRect {
+                left: 0,
+                top: 175,
+                width: 800,
+                height: 450
+            }
+        );
     }
 
     #[test]
     fn tall_frame_shrinks_to_the_tighter_height_and_floors_to_even() {
         // 1080 × 400 / 1920 = 225 → 224 вниз до чётного; отступ — деление нацело.
-        assert_eq!(fitted((1080, 1920), (800, 400)), FitRect { left: 288, top: 0, width: 224, height: 400 });
+        assert_eq!(
+            fitted((1080, 1920), (800, 400)),
+            FitRect {
+                left: 288,
+                top: 0,
+                width: 224,
+                height: 400
+            }
+        );
     }
 
     #[test]
     fn fractional_scaled_side_floors_to_even() {
         // 1080 × 1000 / 1920 = 562,5 → 562.
-        assert_eq!(fitted((1920, 1080), (1000, 700)), FitRect { left: 0, top: 69, width: 1000, height: 562 });
+        assert_eq!(
+            fitted((1920, 1080), (1000, 700)),
+            FitRect {
+                left: 0,
+                top: 69,
+                width: 1000,
+                height: 562
+            }
+        );
     }
 
     #[test]
     fn thin_frame_sides_stay_at_least_two() {
         // Вытянутый кадр: сторона после пропорции 0 и не может стать меньше двух.
-        assert_eq!(fitted((1920, 2), (800, 800)), FitRect { left: 0, top: 399, width: 800, height: 2 });
+        assert_eq!(
+            fitted((1920, 2), (800, 800)),
+            FitRect {
+                left: 0,
+                top: 399,
+                width: 800,
+                height: 2
+            }
+        );
     }
 
     #[test]
     fn area_without_size_gives_an_empty_rect() {
-        assert_eq!(fitted((1920, 1080), (0, 600)), FitRect { left: 0, top: 300, width: 0, height: 0 });
-        assert_eq!(fitted((1920, 1080), (800, 0)), FitRect { left: 400, top: 0, width: 0, height: 0 });
+        assert_eq!(
+            fitted((1920, 1080), (0, 600)),
+            FitRect {
+                left: 0,
+                top: 300,
+                width: 0,
+                height: 0
+            }
+        );
+        assert_eq!(
+            fitted((1920, 1080), (800, 0)),
+            FitRect {
+                left: 400,
+                top: 0,
+                width: 0,
+                height: 0
+            }
+        );
     }
 
     #[test]
     fn points_map_to_device_pixels() {
-        assert_eq!(area_in_pixels((100.0, 50.0), (800.0, 600.0), 1.5), ((150, 75), (1200, 900)));
+        assert_eq!(
+            area_in_pixels((100.0, 50.0), (800.0, 600.0), 1.5),
+            ((150, 75), (1200, 900))
+        );
         assert_eq!(
             area_in_pixels((100.33, 50.2), (800.0, 600.0), 1.5),
             ((150, 75), (1200, 900)),
@@ -182,10 +260,26 @@ mod tests {
 
     #[test]
     fn scaled_size_only_shrinks_to_the_target() {
-        assert_eq!(scaled_size((2560, 1440), Some((1000, 562))), (1000, 562), "больше цели — цель");
-        assert_eq!(scaled_size((1000, 562), Some((1000, 562))), (1000, 562), "равен цели — как есть");
-        assert_eq!(scaled_size((800, 450), Some((1000, 562))), (800, 450), "меньше цели — как есть");
+        assert_eq!(
+            scaled_size((2560, 1440), Some((1000, 562))),
+            (1000, 562),
+            "больше цели — цель"
+        );
+        assert_eq!(
+            scaled_size((1000, 562), Some((1000, 562))),
+            (1000, 562),
+            "равен цели — как есть"
+        );
+        assert_eq!(
+            scaled_size((800, 450), Some((1000, 562))),
+            (800, 450),
+            "меньше цели — как есть"
+        );
         assert_eq!(scaled_size((2560, 1440), None), (2560, 1440), "цели нет — как есть");
-        assert_eq!(scaled_size((2000, 100), Some((1000, 562))), (1000, 562), "вытянутый кадр — цель");
+        assert_eq!(
+            scaled_size((2000, 100), Some((1000, 562))),
+            (1000, 562),
+            "вытянутый кадр — цель"
+        );
     }
 }

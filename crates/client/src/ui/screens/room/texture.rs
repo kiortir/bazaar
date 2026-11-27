@@ -16,7 +16,8 @@ impl Room {
             self.screen_error = None;
         }
         if self.shows_preview() {
-            self.preview.refresh(ctx, &self.media.preview, &self.media.preview_target);
+            self.preview
+                .refresh(ctx, &self.media.preview, &self.media.preview_target);
         } else {
             // Превью не показывается: текстура не нужна, и поток захвата не переводит кадры зря.
             self.preview.clear();
@@ -45,7 +46,12 @@ impl Default for ScreenTexture {
 
 impl ScreenTexture {
     pub fn new(name: &'static str) -> Self {
-        Self { name, texture: None, loaded: None, source: None }
+        Self {
+            name,
+            texture: None,
+            loaded: None,
+            source: None,
+        }
     }
 
     /// Загружает новейший кадр, если он ещё не загружен.
@@ -93,8 +99,7 @@ impl ScreenTexture {
             return None;
         };
         let source = self.source?;
-        let (rect, target_size) =
-            screen_rect(area, (source.0 as u32, source.1 as u32), ui.ctx().pixels_per_point());
+        let (rect, target_size) = screen_rect(area, (source.0 as u32, source.1 as u32), ui.ctx().pixels_per_point());
         target.set(Some(target_size));
         let size = texture.size_vec2();
         egui::Image::from_texture(egui::load::SizedTexture::new(texture, size)).paint_at(ui, rect);
@@ -108,15 +113,21 @@ impl ScreenTexture {
 /// пиксельную сетку. Цель — размер прямоугольника: он же ждёт кадр от задачи приёма, тогда
 /// текстура встанет в прямоугольник без пересэмплирования.
 pub(crate) fn screen_rect(area: egui::Rect, source: (u32, u32), pixels_per_point: f32) -> (egui::Rect, (u32, u32)) {
-    let ((origin_x, origin_y), (area_width, area_height)) =
-        screen::area_in_pixels((area.left(), area.top()), (area.width(), area.height()), pixels_per_point);
+    let ((origin_x, origin_y), (area_width, area_height)) = screen::area_in_pixels(
+        (area.left(), area.top()),
+        (area.width(), area.height()),
+        pixels_per_point,
+    );
     let fit = screen::fitted(source, (area_width, area_height));
     let rect = egui::Rect::from_min_size(
         egui::pos2(
             (origin_x + fit.left as i32) as f32 / pixels_per_point,
             (origin_y + fit.top as i32) as f32 / pixels_per_point,
         ),
-        egui::vec2(fit.width as f32 / pixels_per_point, fit.height as f32 / pixels_per_point),
+        egui::vec2(
+            fit.width as f32 / pixels_per_point,
+            fit.height as f32 / pixels_per_point,
+        ),
     );
     (rect, (fit.width, fit.height))
 }

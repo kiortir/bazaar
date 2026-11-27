@@ -29,8 +29,10 @@ impl DeviceChoice {
     /// Оставляет в выборе только устройства из списков: выбранного, которого в списках
     /// больше нет, не бывает — выбор сбрасывается на системное. Пустой выбор не меняется.
     pub fn retain(&mut self, microphones: &[Device], outputs: &[Device]) {
-        let listed =
-            |devices: &[Device], id: &Option<String>| id.as_deref().is_some_and(|id| devices.iter().any(|device| device.id == id));
+        let listed = |devices: &[Device], id: &Option<String>| {
+            id.as_deref()
+                .is_some_and(|id| devices.iter().any(|device| device.id == id))
+        };
         if !listed(microphones, &self.microphone) {
             self.microphone = None;
         }
@@ -55,7 +57,11 @@ impl LevelMeter {
     /// тишина (и пустой срез — когда кадров не было) даёт линейное затухание.
     pub fn push(&mut self, samples: &[i16]) -> f32 {
         let fresh = frame_level(samples);
-        self.level = if fresh >= self.level { fresh } else { (self.level - LEVEL_DECAY).max(fresh) };
+        self.level = if fresh >= self.level {
+            fresh
+        } else {
+            (self.level - LEVEL_DECAY).max(fresh)
+        };
         self.level
     }
 
@@ -136,11 +142,17 @@ impl LobbyAudio {
             Some(audio) => (
                 audio
                     .recording_devices()
-                    .map(|device| Device { id: device.id.as_str().to_string(), name: device.name })
+                    .map(|device| Device {
+                        id: device.id.as_str().to_string(),
+                        name: device.name,
+                    })
                     .collect(),
                 audio
                     .playout_devices()
-                    .map(|device| Device { id: device.id.as_str().to_string(), name: device.name })
+                    .map(|device| Device {
+                        id: device.id.as_str().to_string(),
+                        name: device.name,
+                    })
                     .collect(),
             ),
             None => (Vec::new(), Vec::new()),
@@ -208,7 +220,11 @@ impl LobbyAudio {
 /// Пишет отказы тракта в журнал и сбрасывает флаг живого тракта: после отказа тракт считается
 /// остановленным, лобби показывает «Микрофон выключен». Отказ улучшенного шумоподавления тракт
 /// не останавливает. Каналы закрываются, когда тракт брошен, — задача завершается.
-fn log_failures(mut failures: UnboundedReceiver<String>, mut enhanced_failures: UnboundedReceiver<String>, alive: Arc<AtomicBool>) {
+fn log_failures(
+    mut failures: UnboundedReceiver<String>,
+    mut enhanced_failures: UnboundedReceiver<String>,
+    alive: Arc<AtomicBool>,
+) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -235,14 +251,21 @@ mod tests {
     #[test]
     fn choice_keeps_only_devices_that_are_listed() {
         let mut choice = DeviceChoice::default();
-        let microphones = vec![Device { id: "m1".into(), name: "Микрофон".into() }];
+        let microphones = vec![Device {
+            id: "m1".into(),
+            name: "Микрофон".into(),
+        }];
         choice.retain(&microphones, &[]);
         assert_eq!(choice.microphone.as_deref(), None, "пустой выбор не меняется");
         choice.microphone = Some("m1".into());
         choice.output = Some("gone".into());
         choice.retain(&microphones, &[]);
         assert_eq!(choice.microphone.as_deref(), Some("m1"));
-        assert_eq!(choice.output.as_deref(), None, "исчезнувшее устройство сброшено на системное");
+        assert_eq!(
+            choice.output.as_deref(),
+            None,
+            "исчезнувшее устройство сброшено на системное"
+        );
     }
 
     #[test]

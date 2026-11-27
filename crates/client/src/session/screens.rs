@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use crate::share::capture::ScreenShare;
 use crate::share::view::Watch;
 
-use super::{Sharing, SUBSCRIPTION_SPACING, UiEvent};
+use super::{SUBSCRIPTION_SPACING, Sharing, UiEvent};
 
 /// Можно ли слать разворот подписки: с прошлого сигнала прошло не меньше `spacing`.
 pub(crate) fn subscription_signal_allowed(last_signal: Option<Duration>, spacing: Duration) -> bool {
@@ -19,7 +19,11 @@ pub(crate) fn subscription_signal_allowed(last_signal: Option<Duration>, spacing
 /// отписываются. Повторная подписка после отписки не восстанавливает приём (2026-11-24:
 /// offer и answer здоровы, трек в клиент не приходит; лечат только переподключение или
 /// републикация), поэтому надёжность показа дороже экономии канала.
-pub(crate) fn sync_subscriptions(room: &Room, watch: &Watch, last_signal: &mut Option<Instant>) -> Option<RemoteVideoTrack> {
+pub(crate) fn sync_subscriptions(
+    room: &Room,
+    watch: &Watch,
+    last_signal: &mut Option<Instant>,
+) -> Option<RemoteVideoTrack> {
     let mut watched_track = None;
     for participant in room.remote_participants().values() {
         let watched = watch.identity() == Some(participant.identity().as_str());
@@ -56,7 +60,10 @@ pub(crate) fn frames_stalled(idle: Option<Duration>, watching_live: bool, stall:
 
 /// Публикует ли сам участник экран прямо сейчас.
 pub(crate) fn local_shares_screen(local: &LocalParticipant) -> bool {
-    local.track_publications().values().any(|publication| publication.source() == TrackSource::Screenshare)
+    local
+        .track_publications()
+        .values()
+        .any(|publication| publication.source() == TrackSource::Screenshare)
 }
 
 /// Заканчивает показ и сообщает окну.
@@ -66,4 +73,3 @@ pub(crate) async fn stop_share(room: &Room, share: ScreenShare, tx: &mpsc::Unbou
     }
     let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
 }
-

@@ -7,7 +7,6 @@ use livekit_api::services::room::CreateRoomOptions;
 use livekit_api::services::{LiveKitApi, ServerError, ServerErrorCode, ServiceError};
 use livekit_protocol as proto;
 
-
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug)]
@@ -23,7 +22,6 @@ pub trait RoomGate: Send + Sync {
 
 #[derive(Clone)]
 
-
 /// Создаёт комнаты и читает участников через Server API LiveKit.
 pub struct LiveKitGate {
     pub api: Arc<LiveKitApi>,
@@ -32,11 +30,16 @@ pub struct LiveKitGate {
 /// Настройки комнаты LiveKit: закрывается через 5 минут пустой, предела участников нет.
 /// Следующая выдача токена создаёт закрывшуюся комнату заново.
 pub(crate) fn room_options() -> CreateRoomOptions {
-    CreateRoomOptions { empty_timeout: 300, ..Default::default() }
+    CreateRoomOptions {
+        empty_timeout: 300,
+        ..Default::default()
+    }
 }
 
 /// Комнаты LiveKit ещё нет — пустой список, а не ошибка: первое подключение создаст её.
-pub(crate) fn listed(result: Result<Vec<proto::ParticipantInfo>, ServiceError>) -> Result<Vec<proto::ParticipantInfo>, RoomError> {
+pub(crate) fn listed(
+    result: Result<Vec<proto::ParticipantInfo>, ServiceError>,
+) -> Result<Vec<proto::ParticipantInfo>, RoomError> {
     match result {
         Ok(participants) => Ok(participants),
         Err(ServiceError::Twirp(ServerError::Twirp(code))) if code.code == ServerErrorCode::NOT_FOUND => Ok(Vec::new()),
@@ -64,4 +67,3 @@ impl RoomGate for LiveKitGate {
         Box::pin(async move { listed(api.room().list_participants(&room).await) })
     }
 }
-

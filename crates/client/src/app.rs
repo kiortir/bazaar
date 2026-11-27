@@ -11,13 +11,13 @@ use kiotalk_core::{
 use tokio::sync::mpsc;
 
 use crate::api::{ApiError, Created, ServerInfo};
-use crate::ui::screens::connect::Connect;
 use crate::audio::devices::{DeviceChoice, LobbyAudio};
-use crate::ui::screens::room::dialogs::ExitQuestion;
+use crate::session::{RecordingState, SessionCommand, UiEvent};
+use crate::ui::screens::connect::Connect;
 use crate::ui::screens::lobby::Lobby;
+use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::{Room, RoomMedia};
 use crate::ui::screens::servers::{Servers, Status};
-use crate::session::{RecordingState, SessionCommand, UiEvent};
 use crate::ui::toasts::Toasts;
 
 pub(crate) mod actions;
@@ -214,9 +214,15 @@ impl App {
     /// ссылки нет, поэтому в строке состояния заглушка с пустым секретом: «Повторить»
     /// повторит проверку и снова честно покажет отказ.
     fn dead_link(&mut self, url: &str) {
-        let link = Link { base: service_base(url).unwrap_or_default(), secret: String::new() };
+        let link = Link {
+            base: service_base(url).unwrap_or_default(),
+            secret: String::new(),
+        };
         if let Screen::Servers(servers) = &mut self.screen {
-            servers.status = Status::Failed { link, error: ApiError::InvalidLink };
+            servers.status = Status::Failed {
+                link,
+                error: ApiError::InvalidLink,
+            };
         }
     }
 

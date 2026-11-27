@@ -10,7 +10,10 @@ use tokio::sync::mpsc::UnboundedSender;
 pub struct Capture {
     /// Держит захват живым: остановка — в `Drop` внутреннего имплемента. На Windows
     /// имплемент читается только при остановке, поэтому поле «никогда не читается».
-    #[expect(dead_code, reason = "поле держит захват живым, читается только в `Drop` при остановке")]
+    #[expect(
+        dead_code,
+        reason = "поле держит захват живым, читается только в `Drop` при остановке"
+    )]
     inner: Imp,
 }
 
@@ -194,8 +197,8 @@ mod imp {
         ffi::c_void,
         ptr,
         sync::{
-            atomic::{AtomicBool, Ordering},
             Arc,
+            atomic::{AtomicBool, Ordering},
         },
         thread,
     };
@@ -203,26 +206,21 @@ mod imp {
     use tokio::sync::mpsc::UnboundedSender;
 
     use windows_sys::{
-        core::{GUID, HRESULT, PCWSTR, PWSTR},
         Win32::{
             Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
             Media::Audio::{
-                WAVEFORMATEX,
-                WAVEFORMATEXTENSIBLE,
-                AUDCLNT_BUFFERFLAGS_SILENT,
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                eCapture,
-                eConsole,
+                AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WAVEFORMATEX,
+                WAVEFORMATEXTENSIBLE, eCapture, eConsole,
             },
             System::{
-                Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED},
+                Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree},
                 Threading::{CreateEventW, WaitForSingleObject},
             },
         },
+        core::{GUID, HRESULT, PCWSTR, PWSTR},
     };
 
-    use super::{packet_samples, Resampler};
+    use super::{Resampler, packet_samples};
 
     // Роль устройства: захват, консольная роль.
     const DEVICE_FLOW: i32 = eCapture;
@@ -323,15 +321,8 @@ mod imp {
         query_interface: VtblSlot,
         add_ref: VtblSlot,
         release: unsafe extern "system" fn(this: *mut IAudioClient) -> u32,
-        initialize: unsafe extern "system" fn(
-            *mut IAudioClient,
-            i32,
-            u32,
-            i64,
-            i64,
-            *const WAVEFORMATEX,
-            PCWSTR,
-        ) -> HRESULT,
+        initialize:
+            unsafe extern "system" fn(*mut IAudioClient, i32, u32, i64, i64, *const WAVEFORMATEX, PCWSTR) -> HRESULT,
         get_buffer_size: VtblSlot,
         get_stream_latency: VtblSlot,
         get_current_padding: VtblSlot,
@@ -408,7 +399,10 @@ mod imp {
                 })
                 .map_err(|error| format!("нить захвата: {error}"))?;
             match result.recv() {
-                Ok(Outcome::Started) => Ok(Self { stop, thread: Some(thread) }),
+                Ok(Outcome::Started) => Ok(Self {
+                    stop,
+                    thread: Some(thread),
+                }),
                 Ok(Outcome::Failed(error)) => {
                     stop.store(true, Ordering::Relaxed);
                     let _ = thread.join();
@@ -433,11 +427,7 @@ mod imp {
     }
 
     fn try_hr(hr: HRESULT, context: &str) -> Result<(), String> {
-        if hr < 0 {
-            Err(failed(context, hr))
-        } else {
-            Ok(())
-        }
+        if hr < 0 { Err(failed(context, hr)) } else { Ok(()) }
     }
 
     /// Нить захвата: COM, устройство, клиент WASAPI; результат старта уходит в `ready`,
@@ -479,126 +469,141 @@ mod imp {
     ) -> Result<(), String> {
         // Издание 2024 требует явных unsafe-блоков и внутри unsafe-функций.
         unsafe {
-        let mut enumerator: *mut IMMDeviceEnumerator = ptr::null_mut();
-        if let Err(error) = try_hr(
-            CoCreateInstance(
-                &CLSID_MM_DEVICE_ENUMERATOR,
-                ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_MM_DEVICE_ENUMERATOR,
-                (&mut enumerator as *mut _) as *mut *mut c_void,
-            ),
-            "перечислитель устройств",
-        ) {
-            return Err(error);
-        }
-
-        let mut endpoint: *mut IMMDevice = ptr::null_mut();
-        let opened = match device {
-            Some(id) => {
-                let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
-                ((*enumerator).vtable.read().get_device)(enumerator, wide.as_ptr(), &mut endpoint)
-            }
-            None => ((*enumerator).vtable.read().get_default_audio_endpoint)(enumerator, DEVICE_FLOW, DEVICE_ROLE, &mut endpoint),
-        };
-        let _ = ((*enumerator).vtable.read().release)(enumerator);
-        if let Err(error) = try_hr(opened, "устройство ввода") {
-            return Err(error);
-        }
-
-        let mut client: *mut IAudioClient = ptr::null_mut();
-        let activated = ((*endpoint).vtable.read().activate)(
-            endpoint,
-            &IID_IAUDIO_CLIENT,
-            CLSCTX_INPROC_SERVER,
-            ptr::null_mut(),
-            (&mut client as *mut _) as *mut *mut c_void,
-        );
-        let _ = ((*endpoint).vtable.read().release)(endpoint);
-        if let Err(error) = try_hr(activated, "активация аудиоклиента") {
-            return Err(error);
-        }
-
-        // Формат микширования — то, с чем разделяемый режим принимает кадры.
-        let mut format: *mut WAVEFORMATEX = ptr::null_mut();
-        if let Err(error) = try_hr(((*client).vtable.read().get_mix_format)(client, &mut format), "формат микширования") {
-            let _ = ((*client).vtable.read().release)(client);
-            return Err(error);
-        }
-        let mix = match mix_format(&*format) {
-            Some(mix) => mix,
-            None => {
-                CoTaskMemFree(format.cast());
-                let _ = ((*client).vtable.read().release)(client);
-                return Err("формат микширования не распознан (не PCM и не float)".to_string());
-            }
-        };
-        CoTaskMemFree(format.cast());
-
-        // Разделяемый режим инициализируется копией формата с тегом без расширения.
-        let request = request_format(&mix);
-        let initialized = ((*client).vtable.read().initialize)(
-            client,
-            SHARE_MODE,
-            STREAM_FLAGS,
-            BUFFER_100NS,
-            0,
-            &request,
-            ptr::null(),
-        );
-        if let Err(error) = try_hr(initialized, "инициализация захвата") {
-            let _ = ((*client).vtable.read().release)(client);
-            return Err(error);
-        }
-
-        let event: HANDLE = CreateEventW(ptr::null(), 0, 0, ptr::null());
-        if event.is_null() {
-            let _ = ((*client).vtable.read().release)(client);
-            return Err("событие захвата не создано".to_string());
-        }
-
-        let mut failure: Option<String> = None;
-        if let Err(error) = try_hr(((*client).vtable.read().set_event_handle)(client, event), "обработчик события") {
-            failure = Some(error);
-        }
-
-        let mut capture: *mut IAudioCaptureClient = ptr::null_mut();
-        if failure.is_none() {
+            let mut enumerator: *mut IMMDeviceEnumerator = ptr::null_mut();
             if let Err(error) = try_hr(
-                ((*client).vtable.read().get_service)(client, &IID_IAUDIO_CAPTURE_CLIENT, (&mut capture as *mut _) as *mut *mut c_void),
-                "клиент захвата",
+                CoCreateInstance(
+                    &CLSID_MM_DEVICE_ENUMERATOR,
+                    ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_MM_DEVICE_ENUMERATOR,
+                    (&mut enumerator as *mut _) as *mut *mut c_void,
+                ),
+                "перечислитель устройств",
+            ) {
+                return Err(error);
+            }
+
+            let mut endpoint: *mut IMMDevice = ptr::null_mut();
+            let opened = match device {
+                Some(id) => {
+                    let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+                    ((*enumerator).vtable.read().get_device)(enumerator, wide.as_ptr(), &mut endpoint)
+                }
+                None => ((*enumerator).vtable.read().get_default_audio_endpoint)(
+                    enumerator,
+                    DEVICE_FLOW,
+                    DEVICE_ROLE,
+                    &mut endpoint,
+                ),
+            };
+            let _ = ((*enumerator).vtable.read().release)(enumerator);
+            if let Err(error) = try_hr(opened, "устройство ввода") {
+                return Err(error);
+            }
+
+            let mut client: *mut IAudioClient = ptr::null_mut();
+            let activated = ((*endpoint).vtable.read().activate)(
+                endpoint,
+                &IID_IAUDIO_CLIENT,
+                CLSCTX_INPROC_SERVER,
+                ptr::null_mut(),
+                (&mut client as *mut _) as *mut *mut c_void,
+            );
+            let _ = ((*endpoint).vtable.read().release)(endpoint);
+            if let Err(error) = try_hr(activated, "активация аудиоклиента") {
+                return Err(error);
+            }
+
+            // Формат микширования — то, с чем разделяемый режим принимает кадры.
+            let mut format: *mut WAVEFORMATEX = ptr::null_mut();
+            if let Err(error) = try_hr(
+                ((*client).vtable.read().get_mix_format)(client, &mut format),
+                "формат микширования",
+            ) {
+                let _ = ((*client).vtable.read().release)(client);
+                return Err(error);
+            }
+            let mix = match mix_format(&*format) {
+                Some(mix) => mix,
+                None => {
+                    CoTaskMemFree(format.cast());
+                    let _ = ((*client).vtable.read().release)(client);
+                    return Err("формат микширования не распознан (не PCM и не float)".to_string());
+                }
+            };
+            CoTaskMemFree(format.cast());
+
+            // Разделяемый режим инициализируется копией формата с тегом без расширения.
+            let request = request_format(&mix);
+            let initialized = ((*client).vtable.read().initialize)(
+                client,
+                SHARE_MODE,
+                STREAM_FLAGS,
+                BUFFER_100NS,
+                0,
+                &request,
+                ptr::null(),
+            );
+            if let Err(error) = try_hr(initialized, "инициализация захвата") {
+                let _ = ((*client).vtable.read().release)(client);
+                return Err(error);
+            }
+
+            let event: HANDLE = CreateEventW(ptr::null(), 0, 0, ptr::null());
+            if event.is_null() {
+                let _ = ((*client).vtable.read().release)(client);
+                return Err("событие захвата не создано".to_string());
+            }
+
+            let mut failure: Option<String> = None;
+            if let Err(error) = try_hr(
+                ((*client).vtable.read().set_event_handle)(client, event),
+                "обработчик события",
             ) {
                 failure = Some(error);
             }
-        }
 
-        if failure.is_none() {
-            if let Err(error) = try_hr(((*client).vtable.read().start)(client), "старт захвата") {
-                failure = Some(error);
+            let mut capture: *mut IAudioCaptureClient = ptr::null_mut();
+            if failure.is_none() {
+                if let Err(error) = try_hr(
+                    ((*client).vtable.read().get_service)(
+                        client,
+                        &IID_IAUDIO_CAPTURE_CLIENT,
+                        (&mut capture as *mut _) as *mut *mut c_void,
+                    ),
+                    "клиент захвата",
+                ) {
+                    failure = Some(error);
+                }
             }
-        }
 
-        if let Some(error) = failure {
+            if failure.is_none() {
+                if let Err(error) = try_hr(((*client).vtable.read().start)(client), "старт захвата") {
+                    failure = Some(error);
+                }
+            }
+
+            if let Some(error) = failure {
+                let _ = ((*client).vtable.read().stop)(client);
+                if !capture.is_null() {
+                    let _ = ((*capture).vtable.read().release)(capture);
+                }
+                let _ = ((*client).vtable.read().release)(client);
+                CloseHandle(event);
+                return Err(error);
+            }
+
+            // Захват пошёл: стартер отпускаем, дальше нить читает кадры до флага остановки.
+            let _ = ready.send(Outcome::Started);
+            let reading = read_packets(capture, event, frames, stop, mix);
+            if let Err(error) = &reading {
+                // Захват умер сам (не по флагу остановки): причина уходит в канал смерти тракта.
+                let _ = ended.send(error.clone());
+            }
+
             let _ = ((*client).vtable.read().stop)(client);
-            if !capture.is_null() {
-                let _ = ((*capture).vtable.read().release)(capture);
-            }
+            let _ = ((*capture).vtable.read().release)(capture);
             let _ = ((*client).vtable.read().release)(client);
-            CloseHandle(event);
-            return Err(error);
-        }
-
-        // Захват пошёл: стартер отпускаем, дальше нить читает кадры до флага остановки.
-        let _ = ready.send(Outcome::Started);
-        let reading = read_packets(capture, event, frames, stop, mix);
-        if let Err(error) = &reading {
-            // Захват умер сам (не по флагу остановки): причина уходит в канал смерти тракта.
-            let _ = ended.send(error.clone());
-        }
-
-        let _ = ((*client).vtable.read().stop)(client);
-        let _ = ((*capture).vtable.read().release)(capture);
-        let _ = ((*client).vtable.read().release)(client);
             CloseHandle(event);
             reading
         }
@@ -609,23 +614,40 @@ mod imp {
         a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
     }
 
-    fn mix_format(format: &WAVEFORMATEX) -> Option<MixFormat> {        let channels = u32::from(format.nChannels);
+    fn mix_format(format: &WAVEFORMATEX) -> Option<MixFormat> {
+        let channels = u32::from(format.nChannels);
         let rate = format.nSamplesPerSec;
         if channels == 0 || rate == 0 {
             return None;
         }
         match format.wFormatTag {
-            WAVE_FORMAT_IEEE_FLOAT => Some(MixFormat { rate, channels, float: true }),
-            WAVE_FORMAT_PCM => Some(MixFormat { rate, channels, float: false }),
+            WAVE_FORMAT_IEEE_FLOAT => Some(MixFormat {
+                rate,
+                channels,
+                float: true,
+            }),
+            WAVE_FORMAT_PCM => Some(MixFormat {
+                rate,
+                channels,
+                float: false,
+            }),
             WAVE_FORMAT_EXTENSIBLE => {
                 // Расширение лежит сразу после базового формата; сам он packed(1), поэтому
                 // SubFormat копируется по байтам: ссылка на поле была бы не выровнена.
                 let ext = format as *const WAVEFORMATEX as *const WAVEFORMATEXTENSIBLE;
                 let sub: GUID = unsafe { ptr::addr_of!((*ext).SubFormat).read_unaligned() };
                 if guid_eq(&sub, &SUBTYPE_IEEE_FLOAT) {
-                    Some(MixFormat { rate, channels, float: true })
+                    Some(MixFormat {
+                        rate,
+                        channels,
+                        float: true,
+                    })
                 } else if guid_eq(&sub, &SUBTYPE_PCM) {
-                    Some(MixFormat { rate, channels, float: false })
+                    Some(MixFormat {
+                        rate,
+                        channels,
+                        float: false,
+                    })
                 } else {
                     None
                 }
@@ -640,7 +662,11 @@ mod imp {
         let channels = u16::try_from(mix.channels).unwrap_or(2);
         let bytes_per_sample: u16 = if mix.float { 4 } else { 2 };
         WAVEFORMATEX {
-            wFormatTag: if mix.float { WAVE_FORMAT_IEEE_FLOAT } else { WAVE_FORMAT_PCM },
+            wFormatTag: if mix.float {
+                WAVE_FORMAT_IEEE_FLOAT
+            } else {
+                WAVE_FORMAT_PCM
+            },
             nChannels: channels,
             nSamplesPerSec: mix.rate,
             nAvgBytesPerSec: mix.rate * u32::from(channels) * u32::from(bytes_per_sample),
@@ -671,7 +697,10 @@ mod imp {
                 }
                 loop {
                     let mut packet = 0u32;
-                    if let Err(error) = try_hr(((*capture).vtable.read().get_next_packet_size)(capture, &mut packet), "размер пакета") {
+                    if let Err(error) = try_hr(
+                        ((*capture).vtable.read().get_next_packet_size)(capture, &mut packet),
+                        "размер пакета",
+                    ) {
                         return Err(error);
                     }
                     if packet == 0 {
@@ -683,7 +712,14 @@ mod imp {
                     let mut position = 0u64;
                     let mut qpc = 0u64;
                     if let Err(error) = try_hr(
-                        ((*capture).vtable.read().get_buffer)(capture, &mut data, &mut count, &mut flags, &mut position, &mut qpc),
+                        ((*capture).vtable.read().get_buffer)(
+                            capture,
+                            &mut data,
+                            &mut count,
+                            &mut flags,
+                            &mut position,
+                            &mut qpc,
+                        ),
                         "чтение пакета",
                     ) {
                         return Err(error);
@@ -694,7 +730,10 @@ mod imp {
                     } else {
                         std::slice::from_raw_parts(data, frame_bytes).to_vec()
                     };
-                    if let Err(error) = try_hr(((*capture).vtable.read().release_buffer)(capture, count), "освобождение пакета") {
+                    if let Err(error) = try_hr(
+                        ((*capture).vtable.read().release_buffer)(capture, count),
+                        "освобождение пакета",
+                    ) {
                         return Err(error);
                     }
                     let samples = packet_samples(&bytes, mix.channels, mix.float);

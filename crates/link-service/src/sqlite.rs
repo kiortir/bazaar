@@ -8,7 +8,7 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::store::{StoredRoom, StoredServer, Store, StoreError};
+use crate::store::{Store, StoreError, StoredRoom, StoredServer};
 
 /// Версия схемы в `PRAGMA user_version`: проверяется при старте, пока одна.
 const SCHEMA_VERSION: i64 = 1;
@@ -78,21 +78,35 @@ impl Store for SqliteStore {
             .query_row(
                 "SELECT id, name, key FROM servers WHERE link_hash = ?1",
                 params![link_hash.as_slice()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Vec<u8>>(2)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
             )
             .optional()
             .map_err(error)?;
         let Some((id, name, key)) = found else {
             return Ok(None);
         };
-        let mut statement =
-            conn.prepare("SELECT id, name FROM rooms WHERE server_id = ?1 ORDER BY id").map_err(error)?;
+        let mut statement = conn
+            .prepare("SELECT id, name FROM rooms WHERE server_id = ?1 ORDER BY id")
+            .map_err(error)?;
         let rooms = statement
-            .query_map(params![id], |row| Ok(StoredRoom { id: row.get(0)?, name: row.get(1)? }))
+            .query_map(params![id], |row| {
+                Ok(StoredRoom {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                })
+            })
             .map_err(error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(error)?;
-        let key: [u8; 32] = key.try_into().map_err(|_| StoreError(format!("ключ сервера {id} не из 32 байтов")))?;
+        let key: [u8; 32] = key
+            .try_into()
+            .map_err(|_| StoreError(format!("ключ сервера {id} не из 32 байтов")))?;
         Ok(Some(StoredServer { id, name, key, rooms }))
     }
 
@@ -102,12 +116,21 @@ impl Store for SqliteStore {
         transaction
             .execute(
                 "INSERT INTO servers (id, name, key, link_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![server.id, server.name, server.key.as_slice(), link_hash.as_slice(), created_at as i64],
+                params![
+                    server.id,
+                    server.name,
+                    server.key.as_slice(),
+                    link_hash.as_slice(),
+                    created_at as i64
+                ],
             )
             .map_err(error)?;
         for room in &server.rooms {
             transaction
-                .execute("INSERT INTO rooms (server_id, id, name) VALUES (?1, ?2, ?3)", params![server.id, room.id, room.name])
+                .execute(
+                    "INSERT INTO rooms (server_id, id, name) VALUES (?1, ?2, ?3)",
+                    params![server.id, room.id, room.name],
+                )
                 .map_err(error)?;
         }
         transaction.commit().map_err(error)
@@ -128,7 +151,11 @@ mod tests {
 
     /// Свой файл на тест: тесты идут параллельно.
     fn temp_path() -> PathBuf {
-        let unique = format!("kiotalk-sqlite-{}-{}.db", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let unique = format!(
+            "kiotalk-sqlite-{}-{}.db",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         std::env::temp_dir().join(unique)
     }
 
@@ -153,40 +180,69 @@ mod tests {
             id: id.to_string(),
             name: name.to_string(),
             key: [7; 32],
-            rooms: vec![StoredRoom { id: DEFAULT_ROOM_ID.to_string(), name: DEFAULT_ROOM_NAME.to_string() }],
+            rooms: vec![StoredRoom {
+                id: DEFAULT_ROOM_ID.to_string(),
+                name: DEFAULT_ROOM_NAME.to_string(),
+            }],
         }
     }
 
     #[test]
     fn created_server_is_found_by_link_hash_with_its_room() {
         let store = SqliteStore::open_in_memory().unwrap();
-        store.create_server(&server("Ab3xYzQwEr12", "Штаб"), &hash(1), 1_700_000_000).unwrap();
-        assert_eq!(store.server_by_link(&hash(1)).unwrap(), Some(server("Ab3xYzQwEr12", "Штаб")));
+        store
+            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &hash(1), 1_700_000_000)
+            .unwrap();
+        assert_eq!(
+            store.server_by_link(&hash(1)).unwrap(),
+            Some(server("Ab3xYzQwEr12", "Штаб"))
+        );
         assert_eq!(store.server_by_link(&hash(2)).unwrap(), None, "чужой хеш");
     }
 
     #[test]
     fn creation_is_one_operation() {
         let store = SqliteStore::open_in_memory().unwrap();
-        store.create_server(&server("Ab3xYzQwEr12", "Штаб"), &hash(1), 0).unwrap();
+        store
+            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &hash(1), 0)
+            .unwrap();
         // Тот же идентификатор снова: сервер не создан — и его комната тоже.
         let mut clashing = server("Ab3xYzQwEr12", "Другой");
-        clashing.rooms.push(StoredRoom { id: "extra".to_string(), name: "Лишняя".to_string() });
+        clashing.rooms.push(StoredRoom {
+            id: "extra".to_string(),
+            name: "Лишняя".to_string(),
+        });
         assert!(store.create_server(&clashing, &hash(3), 0).is_err());
         assert_eq!(store.server_by_link(&hash(3)).unwrap(), None, "сервер не создан");
         let first = store.server_by_link(&hash(1)).unwrap().unwrap();
         assert_eq!(first.name, "Штаб");
         assert_eq!(first.rooms.len(), 1, "лишняя комната не попала в базу");
         // Хеш ссылки уникален: две ссылки на один хеш не заводятся.
-        assert!(store.create_server(&server("Kl9mNopQrSt8", "Кладовка"), &hash(1), 0).is_err());
+        assert!(
+            store
+                .create_server(&server("Kl9mNopQrSt8", "Кладовка"), &hash(1), 0)
+                .is_err()
+        );
     }
 
     #[test]
     fn link_hash_matches_the_service_function() {
         let store = SqliteStore::open_in_memory().unwrap();
-        store.create_server(&server("Ab3xYzQwEr12", "Штаб"), &link_hash("Ab3xYzQwEr12Cd5LmNo9Pq"), 0).unwrap();
-        assert!(store.server_by_link(&link_hash("Ab3xYzQwEr12Cd5LmNo9Pq")).unwrap().is_some());
-        assert!(store.server_by_link(&link_hash("Kl9mNopQrSt8Uv7Wx6Yz5Q")).unwrap().is_none());
+        store
+            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &link_hash("Ab3xYzQwEr12Cd5LmNo9Pq"), 0)
+            .unwrap();
+        assert!(
+            store
+                .server_by_link(&link_hash("Ab3xYzQwEr12Cd5LmNo9Pq"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .server_by_link(&link_hash("Kl9mNopQrSt8Uv7Wx6Yz5Q"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -194,10 +250,16 @@ mod tests {
         let path = temp_path();
         {
             let store = SqliteStore::open(&path).unwrap();
-            store.create_server(&server("Ab3xYzQwEr12", "Штаб"), &hash(1), 0).unwrap();
+            store
+                .create_server(&server("Ab3xYzQwEr12", "Штаб"), &hash(1), 0)
+                .unwrap();
         }
         let reopened = SqliteStore::open(&path).unwrap();
-        assert_eq!(reopened.server_by_link(&hash(1)).unwrap().unwrap().name, "Штаб", "данные пережили перезапуск");
+        assert_eq!(
+            reopened.server_by_link(&hash(1)).unwrap().unwrap().name,
+            "Штаб",
+            "данные пережили перезапуск"
+        );
         // Соединение закрывается до удаления: Windows не даёт удалить открытый файл.
         drop(reopened);
         remove_file_wait(&path);

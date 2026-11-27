@@ -4,10 +4,7 @@
 use std::time::SystemTime;
 
 use serde::Serialize;
-use std::{
-    io,
-
-};
+use std::io;
 
 /// Состояние записи в манифесте.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -34,11 +31,7 @@ impl InterruptReason {
         let disk_full = matches!(error.raw_os_error(), Some(39 | 112));
         #[cfg(not(windows))]
         let disk_full = error.raw_os_error() == Some(28);
-        if disk_full {
-            Self::DiskFull
-        } else {
-            Self::WriteError
-        }
+        if disk_full { Self::DiskFull } else { Self::WriteError }
     }
 }
 
@@ -76,7 +69,6 @@ pub struct Manifest {
     pub audio: AudioFormat,
     pub participants: Vec<Participant>,
 }
-
 
 /// Текст `manifest.json` с отступами.
 pub(crate) fn manifest_text(manifest: &Manifest) -> io::Result<Vec<u8>> {
