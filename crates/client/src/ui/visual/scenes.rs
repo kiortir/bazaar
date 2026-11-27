@@ -49,6 +49,7 @@ pub(crate) fn run_scene(scene: &Scene) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     /// Имена сцен уникальны и с нужным префиксом (спека, раздел 12).
     #[test]
@@ -106,6 +107,64 @@ mod tests {
     fn visual_shell_scenes() {
         for scene in inventory().iter().filter(|s| s.name.starts_with("shell_")) {
             run_scene(scene);
+        }
+    }
+
+    /// Галерея: PNG всех сцен + index.html в temp (спека, раздел 9). Прогон
+    /// без правил и снапшота — тот же устоявшийся кадр, что видят тесты.
+    #[test]
+    fn visual_gallery_renders_every_scene_to_temp_album() {
+        let scenes = inventory();
+        let dir = std::env::temp_dir().join("kiotalk-visual").join("gallery");
+        let created = std::fs::create_dir_all(&dir);
+        assert!(created.is_ok(), "каталог альбома не создан: {created:?}");
+        let mut html = String::from(
+            "<!doctype html><meta charset=\"utf-8\"><title>kiotalk — галерея сцен</title>\
+             <body style=\"background:#111214;color:#F2F0EB;font-family:sans-serif\">",
+        );
+        for scene in &scenes {
+            let mut harness = VisualHarness::scene(scene.name, (scene.ui)());
+            harness.run();
+            let pixels = harness.inner().render();
+            assert!(pixels.is_ok(), "сцена `{}` не отрендерилась: {pixels:?}", scene.name);
+            let mut path = dir.clone();
+            path.push(format!("{}.png", scene.name));
+            // `map` оставил бы Result в Result и `is_ok` не заметил бы неудачу
+            // записи; `and_then` схлопывает слои, ошибка — текстом.
+            let saved = pixels.and_then(|img| img.save(&path).map_err(|error| error.to_string()));
+            assert!(saved.is_ok(), "PNG сцены `{}` не записан: {saved:?}", scene.name);
+            let size = std::fs::metadata(&path).map(|meta| meta.len());
+            assert!(
+                matches!(size, Ok(len) if len > 0),
+                "PNG сцены `{}` пуст или отсутствует: {size:?}",
+                scene.name
+            );
+            // Запись в String не может не удаться — `let _ =` законно (conventions, §11).
+            let _ = write!(
+                html,
+                "<figure><figcaption>{}</figcaption><img src=\"{}.png\" \
+                 style=\"max-width:100%;image-rendering:pixelated;border:1px solid #333\"></figure>",
+                scene.name, scene.name
+            );
+        }
+        html.push_str("</body>");
+        let mut index = dir.clone();
+        index.push("index.html");
+        let write = std::fs::write(&index, html);
+        assert!(write.is_ok(), "index.html не записан: {write:?}");
+        let text = std::fs::read_to_string(&index);
+        assert!(text.is_ok(), "index.html не прочитан: {text:?}");
+        for scene in &scenes {
+            assert!(
+                text.as_deref().is_ok_and(|page| page.contains(scene.name)),
+                "index.html без сцены `{}`",
+                scene.name
+            );
+            assert!(
+                dir.join(format!("{}.png", scene.name)).exists(),
+                "PNG сцены `{}` отсутствует",
+                scene.name
+            );
         }
     }
 }
