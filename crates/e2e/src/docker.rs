@@ -57,6 +57,10 @@ impl Container {
             IMAGE,
             "--dev",
             "--node-ip=127.0.0.1",
+            // `--node-ip` в v1.13 задаёт и адрес слушателя: без `--bind` сервер слушает
+            // контейнерный loopback, до которого проброс портов не достаёт (первый живой
+            // прогон 2026-11-27).
+            "--bind=0.0.0.0",
         ])
         .map_err(|error| format!("не удалось запустить {IMAGE}: {error}"))?;
         let container = Self {
@@ -107,7 +111,19 @@ impl Drop for Container {
 
 /// Один вызов `docker`; stdout при успехе, текст ошибки — при отказе.
 fn docker(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("docker")
+    let mut command = Command::new(docker_cli());
+    // Credential-helper'ы CLI живут рядом с ним; PATH процесса может быть старее
+    // установки Docker — дочернему процессу путь CLI добавляется к наследуемому.
+    if let Some(bin_dir) = std::path::Path::new(&docker_cli()).parent()
+        && let Ok(inherited) = std::env::var("PATH")
+    {
+        let augmented =
+            std::env::join_paths(std::iter::once(bin_dir.to_path_buf()).chain(std::env::split_paths(&inherited)));
+        if let Ok(augmented) = augmented {
+            command.env("PATH", augmented);
+        }
+    }
+    let output = command
         .args(args)
         .output()
         .map_err(|error| format!("запуск docker: {error}"))?;
@@ -116,4 +132,34 @@ fn docker(args: &[&str]) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
+}
+
+/// Путь к CLI `docker`. Окружение `KIOTALK_DOCKER` перекрывает всё; дальше — PATH;
+/// известные пути установки на случай, когда PATH процесса старее установки
+/// (Docker Desktop кладёт CLI туда, где его видят только свежие оболочки).
+const KNOWN_DOCKER_LOCATIONS: [(&str, &str); 2] = [
+    // Per-user установка Docker Desktop 4.35+.
+    ("LOCALAPPDATA", r"Programs\DockerDesktop\resources\bin\docker.exe"),
+    // Классическая установка «для всех».
+    ("ProgramFiles", r"Docker\Docker\resources\bin\docker.exe"),
+];
+
+fn docker_cli() -> String {
+    if let Ok(overridden) = std::env::var("KIOTALK_DOCKER") {
+        return overridden;
+    }
+    if let Ok(path) = std::env::var("PATH")
+        && std::env::split_paths(&path).any(|dir| dir.join("docker.exe").is_file())
+    {
+        return "docker".to_string();
+    }
+    for (variable, relative) in KNOWN_DOCKER_LOCATIONS {
+        if let Ok(base) = std::env::var(variable) {
+            let candidate = std::path::Path::new(&base).join(relative);
+            if candidate.is_file() {
+                return candidate.display().to_string();
+            }
+        }
+    }
+    "docker".to_string()
 }

@@ -86,9 +86,13 @@ impl Member {
         };
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let waited = tokio::time::timeout(left, self.events.recv());
+            // Таймер конструируется ВНУТРИ block_on: таймеры tokio требуют контекста
+            // runtime, а вычисление аргументов до `block_on` идёт вне его.
             // Тайм-аут и закрытый канал означают одно: ожидаемого не будет.
-            let Some(event) = self.rt.block_on(waited).unwrap_or(None) else {
+            let waited = self
+                .rt
+                .block_on(async { tokio::time::timeout(left, self.events.recv()).await });
+            let Some(event) = waited.unwrap_or(None) else {
                 panic!("{}", panic_message(&ignored));
             };
             if let Some(value) = parse(&event) {

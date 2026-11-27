@@ -48,18 +48,25 @@ fn screen_share_visible_to_remote() {
     let label = sharer.sharing_active();
     assert!(!label.is_empty(), "у показа есть подпись источника");
 
-    // Автопереключение зрителя: новая демонстрация включается сама.
+    // Автопереключение зрителя: новая демонстрация включается сама. Событие Watching
+    // несёт identity участника — сверяем со строкой списка, а не с именем.
     let watched = viewer.watching();
+    let rows = viewer.participants();
+    let sharer_row = rows
+        .iter()
+        .find(|row| row.name == "Демонстрирующий")
+        .expect("в списке зрителя есть строка демонстрирующего");
     assert_eq!(
         watched.as_deref(),
-        Some("Демонстрирующий"),
+        Some(sharer_row.identity.as_str()),
         "зритель смотрит показ автоматически"
     );
     // У зрителя экран виден: флаг и кодек в строке участника.
-    viewer.participants_where("экран виден зрителю", SCREEN_TIMEOUT, |rows| {
-        rows.iter()
-            .any(|row| row.name == "Демонстрирующий" && row.screen_on && !row.screen_codec.is_empty())
-    });
+    assert!(sharer_row.screen_on, "флаг экрана у демонстрирующего: {sharer_row:?}");
+    assert!(
+        !sharer_row.screen_codec.is_empty(),
+        "кодек экрана назван: {sharer_row:?}"
+    );
 
     // Показ снимается: у показывающего Idle, у зрителя флаг снялся.
     sharer.cmd(SessionCommand::StopScreenShare);
