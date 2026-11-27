@@ -219,7 +219,7 @@ fn show_server_menu(anchor: &egui::Response, chrome: &mut Chrome) -> Vec<ShellAc
         .open_bool(&mut open)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_min_width(250.0);
+            ui.set_min_width(180.0);
             if ui.selectable_label(false, INVITE_LINK).clicked() {
                 actions.push(ShellAction::CopyLink);
             }
