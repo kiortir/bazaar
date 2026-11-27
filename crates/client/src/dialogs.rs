@@ -4,7 +4,7 @@
 //! Каждый диалог — чистая машина состояния плюс рисование: состояние хранит экран
 //! (`room_screen::Room`), машину двигают события сессии и действия пользователя.
 
-use crate::screen_capture::{CaptureKind, CaptureTarget};
+use crate::share::capture::{CaptureKind, CaptureTarget};
 use crate::session::Device;
 use crate::theme;
 use crate::widgets::{self, check_mark, checkbox, level_bar, primary_button_on};

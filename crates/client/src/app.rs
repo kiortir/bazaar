@@ -17,7 +17,7 @@ use crate::dialogs::{self, ExitQuestion};
 use crate::link_check::LinkCheck;
 use crate::lobby_screen::{Lobby, LobbyAction, Poll};
 use crate::room_screen::{Room, RoomAction, RoomMedia};
-use crate::screen_capture::CaptureTarget;
+use crate::share::capture::CaptureTarget;
 use crate::servers_screen::{Servers, ServersAction, Status};
 use crate::session::{self, CONNECTION_CONNECTED, JoinError, RecordingState, SessionCommand, SessionSink, Sharing, Target, UiEvent};
 use crate::toasts::{self, Toasts};
@@ -1189,7 +1189,7 @@ mod tests {
     use crate::link_check::LinkCheck;
     use crate::lobby_screen::{Lobby, LobbyAction};
     use crate::room_screen::RoomAction;
-    use crate::screen_capture::{CaptureKind, CaptureTarget};
+    use crate::share::capture::{CaptureKind, CaptureTarget};
     use crate::servers_screen::{Servers, ServersAction, Status};
     use crate::session::{JoinError, ParticipantRow};
     use kiotalk_core::settings::RememberedServer;

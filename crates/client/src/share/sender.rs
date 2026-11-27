@@ -9,8 +9,8 @@ use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}
 
 use livekit::{DataPacket, prelude::LocalParticipant};
 
-use crate::screen_capture::CaptureTarget;
-use crate::screen_cursor::{TOPIC, encode};
+use crate::share::capture::CaptureTarget;
+use crate::share::cursor::{TOPIC, encode};
 
 /// Шаг опроса: 60 пакетов в секунду при движении.
 const POLL: Duration = Duration::from_millis(16);
@@ -181,7 +181,7 @@ mod imp {
     };
 
     use super::{monitor_visible, normalize, window_visible};
-    use crate::screen_capture::{CaptureKind, CaptureTarget};
+    use crate::share::capture::{CaptureKind, CaptureTarget};
 
     /// Опознанный источник координат: адрес HMONITOR или HWND (как `isize`), или неизвестен.
     pub(crate) enum SourceRef {
@@ -321,7 +321,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use crate::screen_capture::CaptureTarget;
+    use crate::share::capture::CaptureTarget;
 
     pub(crate) enum SourceRef {
         Unknown,

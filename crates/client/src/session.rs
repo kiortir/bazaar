@@ -24,9 +24,9 @@ use crate::{
     api,
     mic_tract::MicTract,
     devices::LevelMeter,
-    screen_capture::{self, CaptureTarget, NOT_CONNECTED, ScreenShare},
-    screen_cursor::{self, CursorState},
-    screen_view::{LatestFrame, PreviewSink, ScreenTarget, Viewer, Watch},
+    share::capture::{self, CaptureTarget, NOT_CONNECTED, ScreenShare},
+    share::cursor::{self, CursorState},
+    share::view::{LatestFrame, PreviewSink, ScreenTarget, Viewer, Watch},
     session::indicator::{Recorders, Signal},
     session::recorder::Recorder,
     session::stats::{Journal, INTERVAL},
@@ -698,8 +698,8 @@ async fn run(
                     RoomEvent::DataReceived { payload, topic, participant: Some(participant), .. } => {
                         let identity = participant.identity().to_string();
                         // Курсор показа: Lossy-пакет, устаревшие отбрасываются по seq.
-                        if topic.as_deref() == Some(screen_cursor::TOPIC) {
-                            if let Some(sample) = screen_cursor::parse(&payload) {
+                        if topic.as_deref() == Some(cursor::TOPIC) {
+                            if let Some(sample) = cursor::parse(&payload) {
                                 if cursor.update(&identity, sample, Instant::now())
                                     && watch.identity() == Some(identity.as_str())
                                 {
@@ -816,7 +816,7 @@ async fn run(
                         // Перечисление окон может занять время: оно идёт в стороне от цикла сессии.
                         let tx = tx.clone();
                         tokio::spawn(async move {
-                            let sources = tokio::task::spawn_blocking(screen_capture::list_sources)
+                            let sources = tokio::task::spawn_blocking(capture::list_sources)
                                 .await
                                 .unwrap_or_else(|error| Err(error.to_string()));
                             let _ = tx.send(UiEvent::CaptureSources(sources));

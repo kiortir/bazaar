@@ -28,8 +28,8 @@ use livekit::{
 };
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
-use crate::cursor_sender::CursorSender;
-use crate::screen_view::PreviewSink;
+use crate::share::sender::CursorSender;
+use crate::share::view::PreviewSink;
 
 const UNAVAILABLE: &str = "захват экрана недоступен на этой системе";
 const NO_FRAME: &str = "захват не отдал ни одного кадра";

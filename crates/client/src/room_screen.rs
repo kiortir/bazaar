@@ -11,9 +11,9 @@ use kiotalk_core::screen;
 
 use crate::api::RoomInfo;
 use crate::dialogs::{self, DialogAction, SourcePicker};
-use crate::screen_capture::CaptureTarget;
-use crate::screen_cursor::{CursorState, CursorView};
-use crate::screen_view::{LatestFrame, ScreenTarget};
+use crate::share::capture::CaptureTarget;
+use crate::share::cursor::{CursorState, CursorView};
+use crate::share::view::{LatestFrame, ScreenTarget};
 use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingState, Sharing};
 use crate::shell::{self, Occupant, ShellAction};
 use crate::theme;
@@ -1001,7 +1001,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::screen_cursor;
+    use crate::share::cursor;
 
     const WINDOW: egui::Vec2 = egui::vec2(1280.0, 800.0);
 
@@ -1550,7 +1550,7 @@ mod tests {
         state.participants = vec![me(), anna()];
         state.watching = Some("a".into());
         state.watched_name = Some("Анна".into());
-        state.media.cursor.update("a", screen_cursor::Sample { seq: 1, visible: true, x: 0.5, y: 0.5 }, Instant::now());
+        state.media.cursor.update("a", cursor::Sample { seq: 1, visible: true, x: 0.5, y: 0.5 }, Instant::now());
         load_screen(&ctx, &mut state);
         let (_, _, shapes) = show_offscreen(&ctx, &mut state);
         let arrow = shapes.iter().find_map(|clipped| match &clipped.shape {
