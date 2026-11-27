@@ -95,38 +95,17 @@ pub struct Manifest {
     pub participants: Vec<Participant>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum RecordingError {
     /// На диске свободно меньше `MIN_FREE_BYTES`; в значении — сколько свободно, байт.
+    #[error("на диске свободно {} МБ, нужно не меньше {} МБ", .0 / MEGABYTE, MIN_FREE_BYTES / MEGABYTE)]
     NotEnoughSpace(u64),
     /// Папку записи не удалось создать или узнать свободное место.
-    Folder(PathBuf, io::Error),
+    #[error("не удалось создать папку {0}: {1}")]
+    Folder(PathBuf, #[source] io::Error),
     /// Файл дорожки или манифест не открылся, не записался или не закрылся.
-    File(PathBuf, io::Error),
-}
-
-impl std::fmt::Display for RecordingError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotEnoughSpace(free) => write!(
-                f,
-                "на диске свободно {} МБ, нужно не меньше {} МБ",
-                free / MEGABYTE,
-                MIN_FREE_BYTES / MEGABYTE
-            ),
-            Self::Folder(path, error) => write!(f, "не удалось создать папку {}: {error}", path.display()),
-            Self::File(path, error) => write!(f, "ошибка записи в {}: {error}", path.display()),
-        }
-    }
-}
-
-impl std::error::Error for RecordingError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::NotEnoughSpace(_) => None,
-            Self::Folder(_, error) | Self::File(_, error) => Some(error),
-        }
-    }
+    #[error("ошибка записи в {0}: {1}")]
+    File(PathBuf, #[source] io::Error),
 }
 
 /// Куда пишется дорожка: обычный файл или, в тестах, писатель, который отказывает.
@@ -1079,5 +1058,57 @@ mod tests {
         let second = Recording::start(dir.path(), "Штаб", "room1", started()).unwrap();
         let name = |recording: &Recording| recording.folder().file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(name(&second), format!("{} (2)", name(&first)));
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// Заголовок WAV читается в то же, что в него записано: магия, PCM, моно, размеры.
+        #[test]
+        fn wav_header_roundtrips_fields(rate in 1u32..=u32::MAX / 2, data_bytes in 0u32..=u32::MAX - 36) {
+            let header = wav_header(rate, data_bytes);
+            prop_assert_eq!(&header[0..4], b"RIFF");
+            prop_assert_eq!(&header[8..12], b"WAVE");
+            prop_assert_eq!(&header[12..16], b"fmt ");
+            prop_assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 16);
+            prop_assert_eq!(u16::from_le_bytes(header[20..22].try_into().unwrap()), 1, "PCM");
+            prop_assert_eq!(u16::from_le_bytes(header[22..24].try_into().unwrap()), 1, "моно");
+            prop_assert_eq!(u32::from_le_bytes(header[24..28].try_into().unwrap()), rate);
+            prop_assert_eq!(u32::from_le_bytes(header[28..32].try_into().unwrap()), rate * 2);
+            prop_assert_eq!(u16::from_le_bytes(header[32..34].try_into().unwrap()), 2, "block align");
+            prop_assert_eq!(u16::from_le_bytes(header[34..36].try_into().unwrap()), 16, "бит на отсчёт");
+            prop_assert_eq!(&header[36..40], b"data");
+            prop_assert_eq!(u32::from_le_bytes(header[40..44].try_into().unwrap()), data_bytes);
+            prop_assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), data_bytes + 36);
+        }
+
+        /// Имя файла безопасно при любом входе: непустое, без запрещённых символов
+        /// и управляющих, без хвостовых точек.
+        #[test]
+        fn safe_file_name_is_always_a_valid_file_name(name in any::<String>()) {
+            let safe = safe_file_name(&name);
+            prop_assert!(!safe.is_empty(), "пустое имя заменяется на «Участник»");
+            prop_assert!(
+                !safe.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()),
+                "запрещённые символы не остались: {safe:?}"
+            );
+            prop_assert!(!safe.ends_with('.'), "хвостовые точки Windows не сохраняет: {safe:?}");
+        }
+
+        /// Зарезервированные имена Windows экранируются подчёркиванием в начале.
+        #[test]
+        fn reserved_names_are_escaped(reserved in proptest::sample::subsequence(
+            vec!["CON", "PRN", "AUX", "NUL", "COM1", "COM4", "LPT1", "LPT7"],
+            1..=4,
+        )) {
+            for name in reserved {
+                prop_assert!(safe_file_name(name).starts_with('_'), "{name} экранируется");
+            }
+        }
     }
 }

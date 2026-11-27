@@ -58,23 +58,16 @@ impl Default for Settings {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
-    Read(PathBuf, std::io::Error),
+    #[error("не удалось прочитать {0}: {1}")]
+    Read(PathBuf, #[source] std::io::Error),
+    #[error("{0}")]
     Parse(String),
+    #[error("{0}")]
     Serialize(String),
-    Write(PathBuf, std::io::Error),
-}
-
-impl std::fmt::Display for SettingsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Read(path, error) => write!(f, "не удалось прочитать {}: {error}", path.display()),
-            Self::Parse(error) => f.write_str(error),
-            Self::Serialize(error) => f.write_str(error),
-            Self::Write(path, error) => write!(f, "не удалось сохранить {}: {error}", path.display()),
-        }
-    }
+    #[error("не удалось сохранить {0}: {1}")]
+    Write(PathBuf, #[source] std::io::Error),
 }
 
 impl Settings {

@@ -23,14 +23,10 @@ pub struct StoredServer {
     pub rooms: Vec<StoredRoom>,
 }
 
-#[derive(Debug)]
+/// Ошибка хранилища: сообщение уже готово для журнала и пользователя.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub struct StoreError(pub String);
-
-impl std::fmt::Display for StoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
 
 pub trait Store: Send + Sync {
     /// Сервер с комнатами по SHA-256 секрета ссылки. `None` — секрета в базе нет.

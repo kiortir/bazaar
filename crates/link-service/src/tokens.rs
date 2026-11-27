@@ -14,8 +14,9 @@ pub struct TokenConfig {
     pub token_ttl_secs: u64,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TokenError {
+    #[error("токен LiveKit не удалось подписать")]
     TokenSigning,
 }
 
