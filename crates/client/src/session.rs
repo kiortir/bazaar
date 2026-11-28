@@ -24,7 +24,7 @@ use kiotalk_core::link::Link;
 use tokio::sync::mpsc;
 
 use crate::api;
-use crate::share::capture::CaptureTarget;
+use crate::share::capture::{CaptureKind, CaptureTarget};
 use crate::share::cursor::CursorState;
 use crate::share::view::{LatestFrame, ScreenTarget};
 
@@ -264,6 +264,13 @@ pub enum UiEvent {
     Recorders(Vec<String>),
     /// Мониторы и окна, которые можно показать; ошибка — если захват недоступен.
     CaptureSources(Result<Vec<CaptureTarget>, String>),
+    /// Миниатюра источника для «Что показать» (OW-7): приходят фоном после списка,
+    /// по одному на источник; источник без миниатюры остаётся в диалоге именем.
+    CaptureThumbnail {
+        kind: CaptureKind,
+        id: u64,
+        image: egui::ColorImage,
+    },
     Sharing(Sharing),
     /// Чей экран смотрят в «Смотрю»; `None` — «Ничего».
     Watching(Option<String>),

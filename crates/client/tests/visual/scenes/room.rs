@@ -165,6 +165,18 @@ fn room_source_picker_open_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     let mut picker = SourcePicker::default();
     picker.open();
     picker.listed(Ok(vec![monitor(), window()]));
+    // Миниатюры доехали (OW-7): однотонные заглушки вместо живых кадров (§5) —
+    // плитки с картинками и подписями, обе секции.
+    picker.thumbnail(
+        CaptureKind::Screen,
+        1,
+        egui::ColorImage::filled([200, 112], egui::Color32::from_rgb(0x2E, 0x5E, 0x8A)),
+    );
+    picker.thumbnail(
+        CaptureKind::Window,
+        7,
+        egui::ColorImage::filled([64, 116], egui::Color32::from_rgb(0x3D, 0x6E, 0x3A)),
+    );
     Box::new(move |ui| {
         let ctx = ui.ctx().clone();
         let _ = pickers::show_what_to_show(&ctx, &mut picker);

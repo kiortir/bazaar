@@ -2,11 +2,11 @@
 //! Список источников и последний выбор переживают закрытие: после неудачного запуска
 //! диалог открывается снова с ними же (раздел 8).
 
-use crate::share::capture::{CaptureKind, CaptureTarget};
+use crate::share::capture::{CaptureKind, CaptureTarget, THUMB_HEIGHT, THUMB_MAX_WIDTH};
 use crate::ui::theme;
 use crate::ui::widgets::{self, primary_button_on};
 
-use super::dialogs::{CANCEL, item, section};
+use super::dialogs::{CANCEL, section};
 
 const LOADING: &str = "Собираем список мониторов и окон…";
 const SHOW: &str = "Показывать";
@@ -24,6 +24,11 @@ mod tests;
 pub struct SourcePicker {
     pub state: Picker,
     remembered: Option<(Vec<CaptureTarget>, CaptureTarget)>,
+    /// Готовые миниатюры источников (OW-7): приходят фоном после списка. Живут на
+    /// пикере, а не в `Listed`, чтобы пережить закрытие диалога и переоткрытие после
+    /// неудачного показа — список тот же. Источник без миниатюры остаётся плиткой-
+    /// подложкой с именем — диалог не ждёт картинок.
+    thumbs: Vec<(CaptureKind, u64, egui::ColorImage)>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -48,9 +53,33 @@ impl SourcePicker {
         self.state == Picker::Closed
     }
 
-    /// «Показать экран»: диалог открывается и ждёт список.
+    /// «Показать экран»: диалог открывается и ждёт список. Миниатюры сбрасываются —
+    /// каждое открытие генерирует их заново.
     pub fn open(&mut self) {
         self.state = Picker::Loading;
+        self.thumbs.clear();
+    }
+
+    /// Миниатюра источника доехала. Применяется, если источник в текущем списке:
+    /// устаревшая (список сменился, диалог закрыт) молча отбрасывается — содержимое
+    /// миниатюры того же источника между открытиями различается несущественно,
+    /// отдельного поколения, как у кадров показа, не заводим.
+    pub fn thumbnail(&mut self, kind: CaptureKind, id: u64, image: egui::ColorImage) {
+        let Picker::Listed { sources, .. } = &self.state else {
+            return;
+        };
+        if !sources.iter().any(|source| source.kind == kind && source.id == id) {
+            return;
+        }
+        if let Some(slot) = self
+            .thumbs
+            .iter_mut()
+            .find(|(thumb_kind, thumb_id, _)| *thumb_kind == kind && *thumb_id == id)
+        {
+            slot.2 = image;
+        } else {
+            self.thumbs.push((kind, id, image));
+        }
     }
 
     /// Список мониторов и окон пришёл. Его ждёт только открытый диалог: после «Отмена»
@@ -102,7 +131,8 @@ impl SourcePicker {
     }
 
     /// Показ не начался: диалог открывается снова с причиной, прежним списком и прежним
-    /// выбором — предложить выбрать другой источник (раздел 8).
+    /// выбором — предложить выбрать другой источник (раздел 8). Миниатюры сохраняются
+    /// сами: они живут на пикере, а список тот же.
     pub fn failed(&mut self, reason: String) {
         let Some((sources, chosen)) = self.remembered.clone() else {
             return;
@@ -158,27 +188,13 @@ pub fn show_what_to_show(ctx: &egui::Context, picker: &mut SourcePicker) -> Opti
                             .color(theme::TEXT_SECONDARY),
                     );
                 } else {
+                    // Миниатюры — отдельное поле пикера: заиммированы с `state` одновременно
+                    // только по полям, без пересечения.
+                    let thumbs = &picker.thumbs;
                     egui::ScrollArea::vertical()
                         .max_height(320.0)
                         .id_salt("what-to-show-list")
-                        .show(ui, |ui| {
-                            let mut kind = None;
-                            for source in &*sources {
-                                if kind != Some(source.kind) {
-                                    kind = Some(source.kind);
-                                    section(ui, kind_heading(source.kind));
-                                }
-                                let chosen_here = chosen.as_ref() == Some(source);
-                                if item(
-                                    ui,
-                                    egui::Id::unique(("source", source.kind as usize, source.id)),
-                                    &source.label,
-                                    chosen_here,
-                                ) {
-                                    *chosen = Some(source.clone());
-                                }
-                            }
-                        });
+                        .show(ui, |ui| draw_source_list(ui, sources, chosen, thumbs));
                 }
                 // Показ с одного из этих источников не начался: причина остаётся в диалоге.
                 if let Some(error) = error {
@@ -223,4 +239,107 @@ fn kind_heading(kind: CaptureKind) -> &'static str {
         CaptureKind::Screen => "Мониторы",
         CaptureKind::Window => "Окна",
     }
+}
+
+/// Список источников: разделы по виду, внутри — плитки по две в ряд (прототип
+/// `#room,meShare,picker`).
+fn draw_source_list(
+    ui: &mut egui::Ui,
+    sources: &[CaptureTarget],
+    chosen: &mut Option<CaptureTarget>,
+    thumbs: &[(CaptureKind, u64, egui::ColorImage)],
+) {
+    let mut groups: Vec<(CaptureKind, Vec<&CaptureTarget>)> = Vec::new();
+    for source in sources {
+        match groups.last_mut() {
+            Some((kind, group)) if *kind == source.kind => group.push(source),
+            _ => groups.push((source.kind, vec![source])),
+        }
+    }
+    for (kind, group) in &groups {
+        section(ui, kind_heading(*kind));
+        for pair in group.chunks(2) {
+            ui.horizontal(|ui| {
+                for source in pair {
+                    let thumb = thumbs
+                        .iter()
+                        .find(|(thumb_kind, thumb_id, _)| *thumb_kind == source.kind && *thumb_id == source.id)
+                        .map(|(.., image)| image);
+                    let chosen_here = chosen.as_ref() == Some(*source);
+                    if tile(ui, source, thumb, chosen_here) {
+                        *chosen = Some((*source).clone());
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Плитка источника (OW-7): картинка высотой 117 px (пока миниатюра не доехала —
+/// подложка), подпись 13 px под ней; выбранная — синяя рамка. Подпись — доступное
+/// имя плитки: сценарии приёмки выбирают источник по имени. `true` — плитка кликнута.
+fn tile(ui: &mut egui::Ui, source: &CaptureTarget, thumb: Option<&egui::ColorImage>, chosen: bool) -> bool {
+    // «почему»: модульная математика плитки — размеры кадров и области в диапазоне
+    // макета, переводы размеров картинки в f32 намеренны.
+    #![expect(
+        clippy::cast_precision_loss,
+        reason = "стороны миниатюры в f32: значения крошечные, точность не теряется"
+    )]
+    let (image_w, image_h) = match thumb {
+        Some(image) => (image.width() as f32, image.height() as f32),
+        None => (THUMB_MAX_WIDTH as f32, THUMB_HEIGHT as f32),
+    };
+    let tile_h = image_h + 4.0 + 16.0;
+    let (rect, hover) = ui.allocate_exact_size(egui::vec2(image_w, tile_h), egui::Sense::hover());
+    if hover.hovered() {
+        ui.painter()
+            .rect_filled(rect, 10.0, egui::Color32::from_white_alpha(0x0F));
+    }
+    let image_area = egui::Rect::from_min_size(rect.left_top(), egui::vec2(image_w, image_h));
+    match thumb {
+        Some(image) => {
+            // Кэш egui: картинка грузится один раз и обновляется только при смене;
+            // вне открытого диалога кэш выгружается сам. Картинка — текстурированный
+            // прямоугольник, как у показа экрана (`ScreenTexture::show`).
+            let texture = ui.ctx().load_texture_cached(
+                "picker-thumb",
+                egui::Id::unique(("picker-thumb", source.kind as usize, source.id)),
+                image.clone(),
+                egui::TextureOptions::LINEAR,
+            );
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            ui.painter().add(
+                egui::epaint::RectShape::filled(image_area, egui::CornerRadius::ZERO, egui::Color32::WHITE)
+                    .with_texture(texture.id(), uv),
+            );
+        }
+        None => {
+            ui.painter().rect_filled(image_area, 10.0, theme::SURFACE);
+        }
+    }
+    ui.painter().text(
+        egui::pos2(rect.center().x, image_area.bottom() + 4.0),
+        egui::Align2::CENTER_TOP,
+        &source.label,
+        egui::FontId::proportional(13.0),
+        if chosen { theme::TEXT } else { theme::TEXT_SECONDARY },
+    );
+    if chosen {
+        // Синяя рамка выбранной плитки (прототип).
+        ui.painter().rect_stroke(
+            rect,
+            10.0,
+            egui::Stroke::new(2.0, theme::BLUE),
+            egui::StrokeKind::Inside,
+        );
+    }
+    // Плитка регистрируется последней: хит-тест egui отдаёт клик нарисованному позже,
+    // и клик по любому месту плитки, включая подпись, доходит до неё (как в `item`).
+    let response = ui.interact(
+        rect,
+        egui::Id::unique(("source", source.kind as usize, source.id)),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &source.label));
+    response.clicked()
 }

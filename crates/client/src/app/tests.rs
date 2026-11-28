@@ -1182,7 +1182,7 @@ fn screen_events_update_the_room_view() {
         Picker::Listed {
             sources: vec![target],
             chosen: None,
-            error: None
+            error: None,
         }
     );
 }

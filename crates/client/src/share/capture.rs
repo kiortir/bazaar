@@ -28,10 +28,13 @@ use livekit::{
             CaptureError, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions, DesktopFrame,
         },
         native::yuv_helper,
-        video_frame::{I420Buffer, VideoBuffer as _, VideoFrame, VideoRotation},
+        video_frame::{
+            I420Buffer, VideoBuffer as _, VideoFormatType, VideoFrame, VideoRotation, native::VideoFrameBufferExt as _,
+        },
         video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource},
     },
 };
+
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use crate::share::sender::CursorSender;
@@ -146,6 +149,120 @@ fn enumerate_sources() -> Result<Vec<CaptureTarget>, String> {
         }
     }
     Ok(sources)
+}
+
+/// Высота миниатюры источника в «Что показать» (как в прототипе).
+pub const THUMB_HEIGHT: u32 = 117;
+/// Потолок ширины миниатюры: узкие по аспекту источники не разрывают сетку плиток.
+pub const THUMB_MAX_WIDTH: u32 = 200;
+/// Столько одиночный кадр миниатюры ждёт первого кадра: WGC на старте бывает
+/// молчит, но миниатюра не должна тянуть несколько секунд.
+const THUMBNAIL_FIRST_FRAME: Duration = Duration::from_secs(2);
+
+/// Одиночный кадр источника для миниатюры «Что показать» (OW-7). Блокирующий: зовётся
+/// из собственного потока с COM (как `list_sources`). Несколько попыток — WGC на старте
+/// бывает отдаёт временные ошибки; отказ — `None` без шума, источник остаётся в списке
+/// именем. Курсора в кадре нет — тот же слой захвата, что у показа.
+#[must_use]
+pub fn capture_thumbnail(target: &CaptureTarget) -> Option<egui::ColorImage> {
+    prepare_thread();
+    let mut capturer = capturer(target.kind)?;
+    let source = capturer
+        .get_source_list()
+        .into_iter()
+        .find(|source| source.id() == target.id)?;
+    // Кадр переводится в картинку прямо в потоке захватчика: `DesktopFrame` живёт
+    // только там, наружу уходит готовая картинка из обычных байтов.
+    let frame_in = Arc::new(Mutex::new(None::<egui::ColorImage>));
+    let refused = Arc::new(AtomicBool::new(false));
+    capturer.start_capture(Some(source), {
+        let frame_in = frame_in.clone();
+        let refused = refused.clone();
+        move |result| match result {
+            Ok(frame) => {
+                let (width, height) = frame_size(&frame);
+                if let Some(image) = thumbnail_from_frame(frame.data(), frame.stride(), width, height) {
+                    *frame_in.lock().unwrap_or_else(PoisonError::into_inner) = Some(image);
+                } else {
+                    refused.store(true, Ordering::Relaxed);
+                }
+            }
+            // Источник, который WGC взять не может, — как в показе: быстрый отказ.
+            Err(CaptureError::Permanent) => refused.store(true, Ordering::Relaxed),
+            Err(CaptureError::Temporary) => {}
+        }
+    });
+    let deadline = Instant::now() + THUMBNAIL_FIRST_FRAME;
+    loop {
+        if refused.load(Ordering::Relaxed) {
+            break;
+        }
+        capturer.capture_frame();
+        let frame = frame_in.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(image) = frame {
+            return Some(image);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(SLEEP_STEP);
+    }
+    log::debug!("миниатюра источника «{}» не удалась", target.label);
+    None
+}
+
+/// Кадр захватчика в картинку миниатюры: I420, уменьшение до плитки, RGBA.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "стороны миниатюры идут в i32/u32-аргументы libyuv: размер плитки — считанные десятки-сотни пикселей, усечение недостижимо"
+)]
+fn thumbnail_from_frame(data: &[u8], stride: u32, width: u32, height: u32) -> Option<egui::ColorImage> {
+    let mut buffer = to_i420(data, stride, width, height)?;
+    let target = thumbnail_size((buffer.width(), buffer.height()));
+    let scaled = if target == (buffer.width(), buffer.height()) {
+        buffer
+    } else {
+        buffer.scale(target.0 as i32, target.1 as i32)
+    };
+    let (width, height) = (scaled.width() as usize, scaled.height() as usize);
+    // У libwebrtc формат `ABGR` — байты R, G, B, A в памяти: ровно их ждёт `ColorImage`
+    // (см. перевод чужого экрана в `share/view.rs`).
+    let mut rgba = vec![0u8; width * height * 4];
+    scaled.to_argb(
+        VideoFormatType::ABGR,
+        &mut rgba,
+        (width * 4) as u32,
+        width as i32,
+        height as i32,
+    );
+    Some(egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba))
+}
+
+/// Размер миниатюры: высота `THUMB_HEIGHT`, ширина по аспекту с потолком `THUMB_MAX_WIDTH`.
+/// Стороны чётные — этой чётности ждёт масштабировщик I420; совсем мелкий источник
+/// увеличивается: плитки «Что показать» выглядят одинаково.
+fn thumbnail_size(source: (u32, u32)) -> (u32, u32) {
+    let scale = (f64::from(THUMB_HEIGHT) / f64::from(source.1.max(1)))
+        .min(f64::from(THUMB_MAX_WIDTH) / f64::from(source.0.max(1)));
+    // Считается в 64 битах: произведение стороны на масштаб в диапазоне u32 не выходит.
+    let side = |length: u32| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "сторона миниатюры после max(2.0) положительна и заведомо в пределах u32, дробный хвост пикселя не значим"
+        )]
+        ((f64::from(length) * scale).max(2.0) as u32 & !1)
+    };
+    (side(source.0), side(source.1))
+}
+
+/// Стороны кадра захватчика: u32 с защитой от отрицательных (см. `on_frame`).
+fn frame_size(frame: &DesktopFrame) -> (u32, u32) {
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "стороны кадра после max(0) неотрицательны: отрицательный размер кадра не бывает"
+    )]
+    (frame.width().max(0) as u32, frame.height().max(0) as u32)
 }
 
 /// Готовит поток к работе захватчика. SDK инициализирует COM только в своих потоках,
@@ -619,11 +736,7 @@ fn on_frame(
     seen.errors.store(0, Ordering::Relaxed);
     seen.temporary.store(0, Ordering::Relaxed);
     seen.frames.fetch_add(1, Ordering::Relaxed);
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "стороны кадра после max(0) неотрицательны: отрицательный размер кадра не бывает"
-    )]
-    let (width, height) = (frame.width().max(0) as u32, frame.height().max(0) as u32);
+    let (width, height) = frame_size(&frame);
     if width == 0 || height == 0 {
         return;
     }
@@ -865,5 +978,22 @@ mod tests {
         assert_eq!(codec_from(Some("av1")), VideoCodec::AV1);
         assert_eq!(codec_from(Some("h265")), VideoCodec::VP9);
         assert_eq!(codec_from(Some("vp8")), VideoCodec::VP8);
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_size_keeps_height_and_caps_width() {
+        // Альбомный монитор: ширина упирается в потолок, высота по аспекту вниз.
+        assert_eq!(thumbnail_size((1920, 1080)), (200, 112));
+        // Портретный монитор: ширина по аспекту.
+        assert_eq!(thumbnail_size((1080, 1920)), (64, 116));
+        // Совсем мелкий источник увеличивается: плитки выглядят одинаково.
+        assert_eq!(thumbnail_size((160, 90)), (200, 112));
+        // Дробный масштаб даёт чётные стороны: этой чётности ждёт масштабировщик I420.
+        assert_eq!(thumbnail_size((1234, 777)), (184, 116));
     }
 }
