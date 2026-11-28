@@ -1026,8 +1026,9 @@ fn microphone_group(
                 if widgets::status_button(ui, symbol, "Микрофон", None, tone).clicked() {
                     actions.push(RoomAction::ToggleMicrophone);
                 }
-                // ▾ — устройства: поповер открывается над ним.
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, widgets::DOCK_BUTTON), egui::Sense::hover());
+                // ▾ — устройства: поповер открывается над ним. Каретка 20: панель
+                // сжималась под минимум окна 760 (узкий вьюпорт v2).
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, widgets::DOCK_BUTTON), egui::Sense::hover());
                 let caret = ui.interact(rect, egui::Id::unique("room-devices-caret"), egui::Sense::click());
                 if ui
                     .ctx()
@@ -1098,7 +1099,8 @@ fn dock(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>) -> e
     ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
         container.show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                // Промежутки 4: панель сжималась под минимум окна 760 (узкий вьюпорт v2).
+                ui.spacing_mut().item_spacing.x = 4.0;
                 let caret = microphone_group(ui, state, microphone_on, actions);
                 // Показ экрана: пока запускается, кнопка недоступна с подсказкой (6.2).
                 let share = ui
@@ -1128,10 +1130,10 @@ fn dock(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>) -> e
                     let _ = record.on_hover_text(folder);
                 }
                 // Разделитель перед выходом.
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 24.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 0.0, theme::LINE_STRONG);
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 if widgets::status_button(ui, Icon::LogOut, "Выйти", None, Tone::Leave).clicked() {
                     actions.push(RoomAction::Leave);
                 }

@@ -703,7 +703,9 @@ pub(crate) fn status_button(
     let measure = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT);
     let text_width = measure(text).size().x;
     let detail_width = detail.map_or(0.0, |detail| 8.0 + measure(detail).size().x);
-    let width = 14.0 + 18.0 + 8.0 + text_width + detail_width + 14.0;
+    // Поля 9 и зазор 6: панель управления сжималась под минимум окна 760
+    // (узкий вьюпорт приёмки v2, 2026-11-28) — прежние 14/8 не влезали в центральную колонну.
+    let width = 9.0 + 18.0 + 6.0 + text_width + detail_width + 9.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, DOCK_BUTTON), Sense::click());
     let (fill, color) = tone.colors(response.hovered());
     let painter = ui.painter();
@@ -711,10 +713,10 @@ pub(crate) fn status_button(
     icon(
         painter,
         symbol,
-        egui::Rect::from_min_size(rect.min + egui::vec2(14.0, 11.0), egui::vec2(18.0, 18.0)),
+        egui::Rect::from_min_size(rect.min + egui::vec2(9.0, 11.0), egui::vec2(18.0, 18.0)),
         color,
     );
-    let left = rect.left() + 14.0 + 18.0 + 8.0;
+    let left = rect.left() + 9.0 + 18.0 + 6.0;
     let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
     painter.galley(egui::pos2(left, rect.center().y - galley.size().y * 0.5), galley, color);
     if let Some(detail) = detail {

@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 /// Вьюпорт всех сцен (спека, раздел 6).
 pub const VIEWPORT: egui::Vec2 = egui::vec2(1280.0, 800.0);
+/// Узкий вьюпорт приёмки v2: все сцены дополнительно прогоняются в нём — правила
+/// вёрстки ловят сломанную раскладку на маленьком окне (снапшоты только на 1280×800).
+pub const NARROW_VIEWPORT: egui::Vec2 = egui::vec2(800.0, 600.0);
 
 /// Золотые PNG — от корня крейта (спека, раздел 5).
 fn golden_dir() -> PathBuf {
@@ -45,8 +48,13 @@ impl VisualHarness {
     // после, опаздывала бы — первый кадр рисуется с запасными шрифтами egui, где
     // фирменных семейств нет вовсе (явный `FontId` с ними падает на глифе).
     pub fn scene(scene: &'static str, draw: Box<dyn FnMut(&mut egui::Ui) + 'static>) -> Self {
+        Self::scene_at(scene, draw, VIEWPORT)
+    }
+
+    /// Сцена на заданном вьюпорте: узкий прогон приёмки v2 (800×600) и будущие.
+    pub fn scene_at(scene: &'static str, draw: Box<dyn FnMut(&mut egui::Ui) + 'static>, size: egui::Vec2) -> Self {
         let inner = egui_kittest::Harness::builder()
-            .with_size(VIEWPORT)
+            .with_size(size)
             .with_pixels_per_point(1.0)
             .with_context_setup(kiotalk_client::ui::theme::install)
             .build_ui(draw);
@@ -121,6 +129,11 @@ impl VisualHarness {
 /// Прямоугольник вьюпорта.
 pub fn viewport_rect() -> egui::Rect {
     egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT)
+}
+
+/// Прямоугольник узкого вьюпорта.
+pub fn narrow_viewport_rect() -> egui::Rect {
+    egui::Rect::from_min_size(egui::Pos2::ZERO, NARROW_VIEWPORT)
 }
 
 #[cfg(test)]
