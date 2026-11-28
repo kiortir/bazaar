@@ -60,6 +60,8 @@ pub(crate) struct LevelMeter {
 impl LevelMeter {
     /// Учитывает кадр и возвращает текущий уровень. Громкий кадр поднимает уровень сразу,
     /// тишина (и пустой срез — когда кадров не было) даёт линейное затухание.
+    /// Пустой срез — законный способ продвинуть затухание без кадра: так делает
+    /// `session::drain_level`, когда из тапа за кадр ничего не пришло.
     pub(crate) fn push(&mut self, samples: &[i16]) -> f32 {
         let fresh = frame_level(samples);
         self.level = if fresh >= self.level {

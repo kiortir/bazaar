@@ -36,7 +36,7 @@ impl App {
 
     fn apply_event(&mut self, event: UiEvent) {
         match event {
-            UiEvent::Connected { room } => self.room_connected(room),
+            UiEvent::Connected { .. } => self.room_connected(),
             UiEvent::ConnectionChanged(state) => {
                 if let Some(view) = self.room_view() {
                     view.connection = state;
@@ -150,7 +150,7 @@ impl App {
 
     /// Сессия подключилась: комната сменяет лобби; выбранные в приложении устройства
     /// применяются сразу, не дожидаясь списков (решение 10).
-    fn room_connected(&mut self, _room: String) {
+    fn room_connected(&mut self) {
         // Имя комнаты сессия берёт из цели входа, а цель — из лобби; комнате нужен `RoomInfo`
         // лобби — с идентификатором.
         let (server_name, info, user_name) = match &self.screen {
