@@ -136,6 +136,13 @@ pub struct App {
 }
 
 impl App {
+    /// Собирает приложение: тема, runtime, каналы окна и машина экранов.
+    ///
+    /// # Panics
+    ///
+    /// Паникует, если tokio-runtime не поднялся: без него приложение не живёт
+    /// (conventions.md §11).
+    #[must_use]
     pub fn new(ctx: egui::Context) -> Self {
         crate::ui::theme::install(&ctx);
         #[expect(

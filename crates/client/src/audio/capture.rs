@@ -2,37 +2,148 @@
 //!
 //! Тракт передачи микрофона (`tract.rs`) читает кадры отсюда. Раньше модуль обслуживал
 //! только параллельную запись своего микрофона (с 2026-11-24), шаг 9 сделал его источником
-//! всей передачи.
+//! всей передачи. Приёмка E2E (спека 2026-11-27-e2e) открывает вместо WASAPI
+//! синтетический захват — идентификатор устройства с префиксом `synthetic:`.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::mpsc::UnboundedSender;
+
+/// Префикс идентификатора синтетического устройства приёмки. Безопасно для живого
+/// клиента: идентификаторы из перечисления WASAPI — GUID, префикса в них нет, а выбор
+/// устройства окном идёт только из этого перечисления.
+const SYNTHETIC_PREFIX: &str = "synthetic:";
+
+/// Источник кадров: платформенный WASAPI или синтетика приёмки.
+#[expect(
+    dead_code,
+    reason = "варианты держат источник живым: читается только в `Drop` при остановке"
+)]
+enum Source {
+    Platform(Imp),
+    Synthetic(Synthetic),
+}
 
 /// Идущий захват. Остановка — при `Drop`.
 pub struct Capture {
-    /// Держит захват живым: остановка — в `Drop` внутреннего имплемента. На Windows
-    /// имплемент читается только при остановке, поэтому поле «никогда не читается».
+    /// Держит захват живым: остановка — в `Drop` источника. Источник читается только
+    /// при остановке, поэтому поле «никогда не читается».
     #[expect(
         dead_code,
         reason = "поле держит захват живым, читается только в `Drop` при остановке"
     )]
-    inner: Imp,
+    source: Source,
 }
 
 impl Capture {
     /// Захват устройства ввода; `device` — идентификатор из `UiEvent::Devices`
-    /// (он же идентификатор WASAPI), `None` — системный по умолчанию. Кадры — 48 кГц,
-    /// моно, i16. Ошибка возникает до возврата: захват либо пошёл, либо сообщено, что
-    /// не смог.
+    /// (он же идентификатор WASAPI), `None` — системный по умолчанию. Идентификатор
+    /// с префиксом `synthetic:` (`SYNTHETIC_PREFIX`) открывает генератор кадров
+    /// приёмки вместо WASAPI: `synthetic:sine-<Гц>` — тон, `synthetic:silence` —
+    /// тишина. Кадры — 48 кГц, моно, i16. Ошибка возникает до возврата: захват либо
+    /// пошёл, либо сообщено, что не смог.
     pub fn start(
         device: Option<String>,
         frames: UnboundedSender<Vec<i16>>,
         ended: UnboundedSender<String>,
     ) -> Result<Self, String> {
-        Imp::start(device, frames, ended).map(|inner| Self { inner })
+        if let Some(spec) = device.as_deref().and_then(|id| id.strip_prefix(SYNTHETIC_PREFIX)) {
+            return Synthetic::start(spec, frames).map(|synthetic| Self {
+                source: Source::Synthetic(synthetic),
+            });
+        }
+        Imp::start(device, frames, ended).map(|imp| Self {
+            source: Source::Platform(imp),
+        })
+    }
+}
+
+/// Темп синтетики: кадр раз в 10 мс — 48 кГц, как у настоящего захвата.
+const SYNTHETIC_TICK: std::time::Duration = std::time::Duration::from_millis(10);
+/// Длина кадра синтетики, отсчётов: 480 = 10 мс при 48 кГц, как режет тракт.
+const SYNTHETIC_FRAME: usize = 480;
+/// Амплитуда тона, ≈ −18 dBFS: заметно выше порогов гейта и автогейна тракта,
+/// вдали от клиппинга.
+const SYNTHETIC_AMPLITUDE: f64 = 4_000.0;
+
+/// Синтетический захват приёмки: кадры генератором вместо WASAPI, железо не
+/// открывается. Остановка — при `Drop`.
+struct Synthetic {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Synthetic {
+    /// Запускает нить генератора; вид задаёт `spec` после префикса. Неизвестный вид —
+    /// `Err` до старта нити.
+    fn start(spec: &str, frames: UnboundedSender<Vec<i16>>) -> Result<Self, String> {
+        let tone = if spec == "silence" {
+            None
+        } else {
+            let Some(freq) = spec.strip_prefix("sine-").and_then(|hz| hz.parse::<f64>().ok()) else {
+                return Err(format!(
+                    "неизвестный вид синтетического устройства: {SYNTHETIC_PREFIX}{spec}"
+                ));
+            };
+            // Границы слышимого диапазона: вне их тон бессмыслен, а выше Найквиста — вырожден.
+            if !(1.0..=20_000.0).contains(&freq) {
+                return Err(format!("частота синтетического тона вне 1…20000 Гц: {freq}"));
+            }
+            Some(freq)
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("synthetic-capture".to_string())
+            .spawn(move || synthetic_loop(tone, &frames, &stop_for_thread))
+            .map_err(|error| format!("нить синтетического захвата: {error}"))?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Synthetic {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Нить генератора: кадр 480 отсчётов каждые 10 мс, тон или тишина. Фаза копится
+/// приращением шага — ошибки накопления за минуты приёмки пренебрежимы. Нить
+/// заканчивается флагом остановки (`Drop`) или смертью приёмника кадров (тракт брошен).
+fn synthetic_loop(tone: Option<f64>, frames: &UnboundedSender<Vec<i16>>, stop: &AtomicBool) {
+    let per_sample = std::f64::consts::TAU * tone.unwrap_or(0.0) / f64::from(RATE);
+    let mut phase = 0.0f64;
+    while !stop.load(Ordering::Relaxed) {
+        let chunk: Vec<i16> = match tone {
+            None => vec![0; SYNTHETIC_FRAME],
+            Some(_) => (0..SYNTHETIC_FRAME)
+                .map(|_| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "синтетика PCM: амплитуда 4000 и синус ≤ 1 дают |отсчёт| ≤ 4000 — в i16 заведомо, усечение по замыслу"
+                    )]
+                    let sample = (SYNTHETIC_AMPLITUDE * phase.sin()) as i16;
+                    phase += per_sample;
+                    sample
+                })
+                .collect(),
+        };
+        if frames.send(chunk).is_err() {
+            return;
+        }
+        std::thread::sleep(SYNTHETIC_TICK);
     }
 }
 
 /// Частота кадров записи, Гц — как у писателя (`kiotalk_core::recording::SAMPLE_RATE`).
-#[cfg(any(windows, test))]
 const RATE: u32 = 48_000;
 
 /// Отсчёты пакета в моно [-1.0, 1.0]: каналы усредняются, float32 и int16 распознаются
@@ -200,6 +311,69 @@ mod tests {
         assert_eq!(to_i16(1.0), 32767);
         assert_eq!(to_i16(-2.0), -32767);
         assert_eq!(to_i16(0.00002), 1);
+    }
+
+    /// Собирает из синтетического захвата примерно `seconds` секунд звука.
+    fn collect(device: &str, frames: usize) -> (Capture, Vec<i16>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ended_tx, _ended) = tokio::sync::mpsc::unbounded_channel();
+        let capture = Capture::start(Some(device.to_string()), tx, ended_tx).expect("синтетика открывается");
+        let mut samples = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while samples.len() < frames {
+            assert!(std::time::Instant::now() < deadline, "кадры не пришли");
+            match rx.try_recv() {
+                Ok(chunk) => samples.extend(chunk),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("канал кадров закрылся: нить генератора умерла");
+                }
+            }
+        }
+        (capture, samples)
+    }
+
+    #[test]
+    fn synthetic_sine_carries_frequency_and_level() {
+        let (_capture, samples) = collect("synthetic:sine-440", 48 * SYNTHETIC_FRAME);
+        // Амплитуда 4000: RMS синуса — 4000/√2 ≈ 2828. Запас в обе стороны — на фазу сбора.
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "синтетика PCM: RMS для диапазонной проверки, точность f64 заведомо достаточна"
+        )]
+        let rms = (samples.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64 / samples.len() as f64).sqrt();
+        assert!((2300.0..3300.0).contains(&rms), "RMS {rms} вне 2300…3300");
+        // Частота по переходам через ноль: за интервал длина/частота_дискретизации —
+        // по два перехода на период.
+        let crossings = samples.windows(2).filter(|pair| (pair[0] < 0) != (pair[1] < 0)).count();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "синтетика PCM: частота для диапазонной проверки, точность f64 заведомо достаточна"
+        )]
+        let freq = crossings as f64 * f64::from(RATE) / (2.0 * samples.len() as f64);
+        assert!((400.0..480.0).contains(&freq), "частота {freq} Гц вне 400…480");
+    }
+
+    #[test]
+    fn synthetic_silence_stays_silent() {
+        let (_capture, samples) = collect("synthetic:silence", 10 * SYNTHETIC_FRAME);
+        assert!(samples.iter().all(|&sample| sample == 0), "тишина с нулевыми отсчётами");
+    }
+
+    #[test]
+    fn synthetic_unknown_spec_and_out_of_range_tone_are_refused() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ended_tx, _ended) = tokio::sync::mpsc::unbounded_channel();
+        let Err(error) = Capture::start(Some("synthetic:gong".to_string()), tx.clone(), ended_tx.clone()) else {
+            panic!("synthetic:gong не должен открываться");
+        };
+        assert!(error.contains("synthetic:gong"), "{error}");
+        let Err(error) = Capture::start(Some("synthetic:sine-99000".to_string()), tx, ended_tx) else {
+            panic!("синтетический тон 99000 Гц не должен открываться");
+        };
+        assert!(error.contains("1…20000"), "{error}");
     }
 }
 
