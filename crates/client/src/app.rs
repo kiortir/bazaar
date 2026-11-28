@@ -303,6 +303,7 @@ impl App {
         match livekit::prelude::PlatformAudio::new() {
             Ok(audio) => {
                 log::info!("аудиоподсистема запущена");
+                disable_sdk_audio_processing(&audio);
                 Some(Arc::new(audio))
             }
             Err(error) => {
@@ -345,6 +346,32 @@ impl App {
         if let Err(error) = self.settings.save(&self.settings_path) {
             log::warn!("{error}");
         }
+    }
+}
+
+/// Выключает обработку звука SDK (built-in Windows AEC, AGC, NS): весь тракт микрофона свой
+/// (`audio/tract.rs`), на источнике SDK обработка и так выключена. Порядок `PlatformAudio::new`
+/// стартует запись до конфигурации обработки, а ADM отказывается менять built-in AEC после
+/// инициализации записи (`audio_device_core_win.cc`, `EnableBuiltInAEC`): включённый движком
+/// WebRTC при создании фабрики AEC застревает навсегда, и каждый старт записи при неактивном
+/// playout падает («Playout must be started before recording when using the built-in AEC») —
+/// включение микрофона поднимается со второй попытки. Останавливаем запись, выключаем
+/// обработку, стартуем запись заново — уже чисто.
+fn disable_sdk_audio_processing(audio: &livekit::prelude::PlatformAudio) {
+    if let Err(error) = audio.stop_recording() {
+        log::warn!("аудиоподсистема: останов записи: {error}");
+    }
+    let options = livekit::prelude::AudioProcessingOptions {
+        echo_cancellation: false,
+        noise_suppression: false,
+        auto_gain_control: false,
+        ..Default::default()
+    };
+    if let Err(error) = audio.configure_audio_processing(options) {
+        log::warn!("аудиоподсистема: конфигурация обработки: {error}");
+    }
+    if let Err(error) = audio.start_recording() {
+        log::warn!("аудиоподсистема: старт записи: {error}");
     }
 }
 
