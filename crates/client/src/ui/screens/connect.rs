@@ -107,7 +107,9 @@ impl Connect {
 
 impl CreateServer {
     /// Проверки перед отправкой (решение 13): имя после trim 1…64, адрес — начинается
-    /// с `http://` или `https://`. Секрет не проверяется.
+    /// с `http://` или `https://`, после схемы — непустой адрес без пробелов
+    /// (голый `https://` раньше проходил и давал `base() == "https:"`). Секрет не
+    /// проверяется.
     pub fn validate(&mut self) {
         let name = self.name.trim();
         self.errors.name = if name.is_empty() {
@@ -117,10 +119,13 @@ impl CreateServer {
         } else {
             None
         };
-        self.errors.url = if self.url.starts_with("http://") || self.url.starts_with("https://") {
-            None
-        } else {
-            Some("Адрес сервера должен начинаться с http:// или https://")
+        let url = self.url.trim();
+        self.errors.url = match url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) {
+            None => Some("Адрес сервера должен начинаться с http:// или https://"),
+            Some(rest) if rest.trim().is_empty() || rest.contains(char::is_whitespace) => {
+                Some("После http:// или https:// нужен адрес сервера")
+            }
+            Some(_) => None,
         };
     }
 
@@ -656,6 +661,33 @@ mod tests {
         create.name = "Штаб".into();
         create.validate();
         assert!(create.ready(), "валидная форма даёт Create");
+    }
+
+    #[test]
+    fn create_validate_rejects_bare_scheme_and_spaces() {
+        let _state = connect();
+        let mut create = CreateServer {
+            name: "Штаб".into(),
+            secret: "s".into(),
+            url: "https://".into(),
+            ..Default::default()
+        };
+        create.validate();
+        assert_eq!(
+            create.errors.url,
+            Some("После http:// или https:// нужен адрес сервера"),
+            "голая схема без адреса не проходит"
+        );
+        create.url = " https://<service-domain> ".into();
+        create.validate();
+        assert_eq!(create.errors.url, None, "пробелы по краям не мешают адресу");
+        create.url = "https://talk .<service-domain>".into();
+        create.validate();
+        assert_eq!(
+            create.errors.url,
+            Some("После http:// или https:// нужен адрес сервера"),
+            "пробел внутри адреса — опечатка"
+        );
     }
 
     #[test]

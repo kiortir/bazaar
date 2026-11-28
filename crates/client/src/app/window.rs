@@ -33,13 +33,6 @@ impl App {
         false
     }
 
-    /// Загружает в текстуры комнаты новейшие кадры — чужого экрана и своего превью.
-    pub(crate) fn refresh_room(&mut self, ctx: &egui::Context) {
-        if let Some(view) = self.room_view() {
-            view.refresh_textures(ctx);
-        }
-    }
-
     /// Желаемый вид окна по экрану (P5): вход — 760×600 и меньше не бывает, сервер —
     /// 1280×800 с минимумом 960×600.
     pub(crate) fn desired_window(&self) -> DesiredWindow {
@@ -92,7 +85,6 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events();
         self.poll_lobby();
-        self.refresh_room(ctx);
         self.apply_window(ctx);
         // Встреча не отпустила за отведённое время: закрываемся, запись к этому моменту цела.
         if self.exit_by.is_some_and(|by| Instant::now() >= by) {

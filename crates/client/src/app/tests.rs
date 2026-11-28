@@ -864,7 +864,7 @@ fn screen_failure_is_cleared_by_a_frame_or_a_new_choice() {
         egui::ColorImage::filled([8, 8], egui::Color32::WHITE),
     );
     let ctx = app.ctx.clone();
-    app.refresh_room(&ctx);
+    app.room_view().expect("встреча открыта").refresh_textures(&ctx);
     assert_eq!(app.room_view().unwrap().screen_error, None, "кадр пришёл — отказ снят");
 }
 
@@ -1221,7 +1221,7 @@ fn new_frame_reaches_the_texture_until_the_choice_changes() {
         egui::ColorImage::filled([8, 8], egui::Color32::WHITE),
     );
     let ctx = app.ctx.clone();
-    app.refresh_room(&ctx);
+    app.room_view().expect("встреча открыта").refresh_textures(&ctx);
     let view = app.room_view().expect("встреча открыта");
     assert_eq!(view.screen.size(), Some((8, 8)), "кадр загружен в текстуру");
 

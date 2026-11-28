@@ -34,7 +34,6 @@ const USER_ROW: f32 = 44.0;
 const ROOMS: &str = "Комнаты";
 const ADD_ROOM_HINT: &str = "В первой версии одна комната";
 const NOT_IN_ROOM: &str = "Вы не в комнате";
-const MICROPHONE_OFF: &str = "Микрофон выключен";
 const INVITE_LINK: &str = "Пригласить по ссылке";
 const EXIT_SERVER: &str = "Выйти с сервера";
 const NAME: &str = "Имя";
@@ -120,7 +119,7 @@ impl StatusLine {
         match self {
             Self::NotInRoom => NOT_IN_ROOM.to_string(),
             Self::InRoom => format!("В комнате {}", room.name),
-            Self::MicrophoneOff => MICROPHONE_OFF.to_string(),
+            Self::MicrophoneOff => super::MICROPHONE_OFF.to_string(),
         }
     }
 

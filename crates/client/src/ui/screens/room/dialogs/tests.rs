@@ -106,6 +106,50 @@ fn exit_question_is_drawn_with_its_buttons() {
     assert_eq!(answer, None);
 }
 
+/// Клик по кнопке вопроса о выходе: sizing-pass модала, затем нажатие и
+/// отпускание в центре текста кнопки — вердикт последнего кадра.
+fn click_exit(ctx: &egui::Context, question: ExitQuestion, label: &str) -> Option<bool> {
+    for _ in 0..2 {
+        let _ = draw_frame(ctx, Vec::new(), |ui| {
+            let _ = show_exit_question(ui.ctx(), question);
+        });
+    }
+    let ((), drawn, _) = draw_frame(ctx, Vec::new(), |ui| {
+        let _ = show_exit_question(ui.ctx(), question);
+    });
+    let target = drawn
+        .iter()
+        .find(|d| d.text == label)
+        .map_or_else(|| panic!("«{label}» не нарисован"), |d| d.rect.center());
+    let _ = draw_frame(ctx, vec![press(target, true)], |ui| {
+        show_exit_question(ui.ctx(), question)
+    });
+    let (answer, _, _) = draw_frame(ctx, vec![press(target, false)], |ui| {
+        show_exit_question(ui.ctx(), question)
+    });
+    answer
+}
+
+#[test]
+fn exit_question_confirm_answers_true() {
+    let ctx = egui::Context::default();
+    assert_eq!(
+        click_exit(&ctx, ExitQuestion::LeaveRoom, "Выйти"),
+        Some(true),
+        "«Выйти» подтверждает выход"
+    );
+}
+
+#[test]
+fn exit_question_cancel_answers_false() {
+    let ctx = egui::Context::default();
+    assert_eq!(
+        click_exit(&ctx, ExitQuestion::LeaveRoom, "Отмена"),
+        Some(false),
+        "«Отмена» возвращает в комнату без выхода"
+    );
+}
+
 fn microphones() -> Vec<Device> {
     vec![Device {
         id: "m1".to_string(),

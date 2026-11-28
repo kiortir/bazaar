@@ -897,14 +897,14 @@ mod tests {
             Icon::Volume,
             Icon::ChevronDown,
         ];
-        for icon in icons {
-            let points = outline(icon);
-            assert!(!points.is_empty(), "{icon:?}: контур пуст");
+        for symbol in icons {
+            let points = outline(symbol);
+            assert!(!points.is_empty(), "{symbol:?}: контур пуст");
             assert!(
                 points
                     .iter()
                     .all(|&(x, y)| (0.0..=ICON_BOX).contains(&x) && (0.0..=ICON_BOX).contains(&y)),
-                "{icon:?}: точки вне поля 24×24: {points:?}"
+                "{symbol:?}: точки вне поля 24×24: {points:?}"
             );
         }
     }

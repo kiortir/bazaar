@@ -109,7 +109,6 @@ impl Lobby {
 /// Тексты экрана (спека интерфейса 5.2, P1).
 const JOIN: &str = "Присоединиться";
 const NO_ONE: &str = "В комнате пока никого нет";
-const MICROPHONE_OFF: &str = "Микрофон выключен";
 /// Пустой поповер селекта — не пустой прямоугольник: списки ещё собираются фоновым
 /// запросом (`devices_pending`) или устройств не нашлось вовсе.
 const DEVICES_PENDING: &str = "Список устройств обновляется…";
@@ -367,7 +366,7 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
             );
         } else {
             ui.label(
-                egui::RichText::new(MICROPHONE_OFF)
+                egui::RichText::new(super::MICROPHONE_OFF)
                     .small()
                     .color(crate::ui::theme::TEXT_TERTIARY),
             );

@@ -22,6 +22,26 @@ pub const ABOVE_DOCK: f32 = 98.0;
 /// Кнопка тоста о записи: открывает папку с файлами (решение 23).
 const JUMP: &str = "Перейти";
 
+/// Прозрачность появления тоста: 0 → 1 за `FADE_SECS`; выключенная анимация
+/// (reduced motion) — сразу единица. Первый кадр тоста сеет анимацию нулём:
+/// egui при первом обращении вставляет `from = to = цель` и возвращает цель
+/// сразу, без посева затухание не начиналось бы вовсе (egui 0.37,
+/// `AnimationManager::animate_value`). id по тексту и моменту появления —
+/// стопка не перемешивает анимации.
+fn appearance_alpha(ctx: &egui::Context, text: &str, at: Instant, animate: bool) -> f32 {
+    if !animate {
+        return 1.0;
+    }
+    let seen = egui::Id::unique(("toast-seen", text, at));
+    let first_frame = ctx.data(|d| d.get_temp::<bool>(seen)).is_none();
+    if first_frame {
+        ctx.data_mut(|d| d.insert_temp(seen, true));
+    }
+    let id = egui::Id::unique(("toast", text, at));
+    let target = if first_frame { 0.0 } else { 1.0 };
+    ctx.animate_value_with_time(id, target, FADE_SECS)
+}
+
 #[derive(Debug, Default)]
 pub struct Toasts {
     /// Текст, момент появления и папка, в которую ведёт «Перейти», старейший первым.
@@ -101,14 +121,8 @@ impl Toasts {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     for (text, at, folder) in &self.entries {
-                        // Прозрачность поднимается от нуля к единице за время появления;
-                        // id по тексту и моменту появления — стопка не перемешивает анимации.
-                        let alpha = if animate {
-                            let id = egui::Id::unique(("toast", text.as_str(), *at));
-                            ctx.animate_value_with_time(id, 1.0, FADE_SECS)
-                        } else {
-                            1.0
-                        };
+                        // Прозрачность поднимается от нуля к единице за время появления.
+                        let alpha = appearance_alpha(ctx, text.as_str(), *at, animate);
                         let mut jump = None;
                         egui::Frame::new()
                             .fill(theme::RAISED.gamma_multiply(alpha))
@@ -141,6 +155,43 @@ impl Toasts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Затухание тоста: первый кадр прозрачный, дальше анимация ведёт к единице,
+    /// 160 мс — полная непрозрачность. Время кадров задано явно: анимация egui
+    /// идёт по `RawInput::time`, прогон детерминирован. Функция зовётся внутри
+    /// каждого кадра — как в реальном `show_at`.
+    #[test]
+    fn toast_fades_in_from_zero_on_its_first_frame() {
+        let ctx = egui::Context::default();
+        let at = Instant::now();
+        let frame = |t: f64| {
+            let mut alpha = 1.0;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |_| {
+                    alpha = appearance_alpha(&ctx, "тост", at, true);
+                },
+            );
+            output.drop_without_applying_deltas();
+            alpha
+        };
+        assert_eq!(frame(0.0), 0.0, "первый кадр — тост прозрачный");
+        // Со второго кадра (t = 0,38) анимация стартует; на кадре переключения
+        // egui возвращает старую позицию, прогресс виден с третьего.
+        assert_eq!(frame(0.38), 0.0, "кадр старта анимации");
+        let mid = frame(0.5);
+        assert!(mid > 0.0 && mid < 1.0, "анимация между нулем и единицей: {mid}");
+        assert_eq!(frame(0.6), 1.0, "160 мс — тост непрозрачный");
+        // С выключенной анимацией (reduced motion) прозрачность полная сразу.
+        assert_eq!(
+            appearance_alpha(&ctx, "тост", at, false),
+            1.0,
+            "reduced motion — без анимации"
+        );
+    }
 
     #[test]
     fn toasts_with_a_folder_remember_it_and_expire_with_the_toast() {

@@ -41,7 +41,7 @@ pub fn level_caption(microphone_on: bool) -> &'static str {
     if microphone_on {
         "Уровень сигнала"
     } else {
-        "Микрофон выключен"
+        crate::ui::screens::MICROPHONE_OFF
     }
 }
 
