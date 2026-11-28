@@ -99,19 +99,49 @@ impl ScreenTexture {
         self.source = None;
     }
 
-    /// Рисует кадр по пиксельной сетке и возвращает его прямоугольник в поинтах —
+    /// Рисует кадр в выбранном режиме и возвращает его прямоугольник в поинтах —
     /// по нему ложится курсор отдельным слоем. `None` — текстуры нет.
-    pub(crate) fn show(&self, ui: &egui::Ui, area: egui::Rect, target: &ScreenTarget) -> Option<egui::Rect> {
+    pub(crate) fn show(
+        &self,
+        ui: &egui::Ui,
+        area: egui::Rect,
+        target: &ScreenTarget,
+        view: ScreenView<'_>,
+    ) -> Option<egui::Rect> {
         let Some(texture) = &self.texture else {
             return None;
         };
         let source = self.source?;
-        let (rect, target_size) = screen_rect(area, (source.0 as u32, source.1 as u32), ui.ctx().pixels_per_point());
-        target.set(Some(target_size));
-        let size = texture.size_vec2();
-        egui::Image::from_texture(egui::load::SizedTexture::new(texture, size)).paint_at(ui, rect);
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let (rect, clip) = match view {
+            ScreenView::Fitted => {
+                let (rect, target_size) = screen_rect(area, (source.0 as u32, source.1 as u32), pixels_per_point);
+                target.set(Some(target_size));
+                (rect, area)
+            }
+            // Режим 100 %: цель уменьшения снимается — кадр приходит целиком, без
+            // пересэмплирования (спека V4); рисуется в клипе области.
+            ScreenView::Actual(offset) => {
+                target.set(None);
+                let rect = actual_rect(area, source, pixels_per_point, *offset);
+                (rect, area)
+            }
+        };
+        // Кадр в клипе области: во «Вписать» он и так внутри, в 100 % — срезается краем.
+        let painter = ui.painter().clone().with_clip_rect(clip);
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        painter.add(
+            egui::epaint::RectShape::filled(rect, egui::CornerRadius::ZERO, egui::Color32::WHITE)
+                .with_texture(texture.id(), uv),
+        );
         Some(rect)
     }
+}
+
+/// Как рисовать кадр: «Вписать» или «100 %» со смещением прокрутки (режим — `super::Zoom`).
+pub(crate) enum ScreenView<'a> {
+    Fitted,
+    Actual(&'a mut egui::Vec2),
 }
 
 /// Прямоугольник показа в поинтах и цель уменьшения в пикселях устройства: область
@@ -139,6 +169,37 @@ pub(crate) fn screen_rect(area: egui::Rect, source: (u32, u32), pixels_per_point
     (rect, (fit.width, fit.height))
 }
 
+/// Прямоугольник кадра в режиме 100 %: натуральный размер кадра (один тексель — один
+/// пиксель устройства), начало — угол области плюс смещение прокрутки (V4).
+pub(crate) fn actual_rect(
+    area: egui::Rect,
+    source: (usize, usize),
+    pixels_per_point: f32,
+    offset: egui::Vec2,
+) -> egui::Rect {
+    egui::Rect::from_min_size(area.left_top() + offset, frame_points(source, pixels_per_point))
+}
+
+/// Стороны кадра в поинтах: натуральный размер, один тексель — один пиксель устройства.
+fn frame_points(source: (usize, usize), pixels_per_point: f32) -> egui::Vec2 {
+    egui::vec2(source.0 as f32 / pixels_per_point, source.1 as f32 / pixels_per_point)
+}
+
+/// Пережимает смещение прокрутки (V4): кадр меньше области встаёт по центру и не
+/// двигается, больший не отрывается от краёв — смещение между краем области и краем кадра.
+pub(crate) fn clamp_offset(offset: &mut egui::Vec2, area: egui::Rect, frame: egui::Vec2) {
+    offset.x = if frame.x <= area.width() {
+        (area.width() - frame.x) * 0.5
+    } else {
+        offset.x.clamp(area.width() - frame.x, 0.0)
+    };
+    offset.y = if frame.y <= area.height() {
+        (area.height() - frame.y) * 0.5
+    } else {
+        offset.y.clamp(area.height() - frame.y, 0.0)
+    };
+}
+
 /// Классический указатель: белый с чёрной обводкой, кончик — точка курсора.
 /// Координаты контура — в физических пикселях устройства, как у системного курсора.
 /// Порядок точек — по часовой на экране (ось y вниз): тесселлятор epaint требует
@@ -154,17 +215,59 @@ pub(crate) const ARROW_OUTLINE: &[(f32, f32)] = &[
     (0.0, 16.0),
 ];
 
-pub(crate) fn paint_cursor(ui: &egui::Ui, tip: egui::Pos2, pixels_per_point: f32) {
+pub(crate) fn paint_cursor(painter: &egui::Painter, tip: egui::Pos2, pixels_per_point: f32) {
     let points = ARROW_OUTLINE
         .iter()
         .map(|(dx, dy)| tip + egui::vec2(dx * pixels_per_point, dy * pixels_per_point))
         .collect();
     // В epaint 0.37 конструктора `PathShape::new` нет: та же структура задаётся литералом
     // (замкнутый заполненный контур; веер триангуляции растёт из кончика — первой точки).
-    ui.painter().add(egui::Shape::Path(egui::epaint::PathShape {
+    painter.add(egui::Shape::Path(egui::epaint::PathShape {
         points,
         closed: true,
         fill: egui::Color32::WHITE,
         stroke: egui::Stroke::new(1.0, egui::Color32::BLACK).into(),
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actual_rect_offsets_the_frame_from_the_area_corner() {
+        let area = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(800.0, 600.0));
+        let rect = actual_rect(area, (1920, 1080), 1.0, egui::vec2(-560.0, -240.0));
+        assert_eq!(rect.min, egui::pos2(-460.0, -190.0), "угол области плюс прокрутка");
+        assert_eq!(rect.size(), egui::vec2(1920.0, 1080.0), "натуральный размер кадра");
+    }
+
+    #[test]
+    fn actual_rect_scales_natural_size_by_pixels_per_point() {
+        // 100 % — один тексель на пиксель устройства: кадр 1500×900 px при масштабе
+        // 1,5 занимает 1000×600 поинтов.
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let rect = actual_rect(area, (1500, 900), 1.5, egui::vec2(0.0, 0.0));
+        assert_eq!(rect.size(), egui::vec2(1000.0, 600.0));
+    }
+
+    #[test]
+    fn clamp_offset_centers_a_frame_smaller_than_the_area() {
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let mut offset = egui::vec2(-30.0, 10.0);
+        clamp_offset(&mut offset, area, egui::vec2(400.0, 500.0));
+        assert_eq!(offset, egui::vec2(200.0, 50.0), "меньший кадр по центру, прокрутки нет");
+    }
+
+    #[test]
+    fn clamp_offset_keeps_a_bigger_frame_over_the_area() {
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let mut offset = egui::vec2(40.0, -900.0);
+        clamp_offset(&mut offset, area, egui::vec2(1200.0, 1000.0));
+        assert_eq!(
+            offset,
+            egui::vec2(0.0, -400.0),
+            "правый край кадра у правого края области, нижний — у нижнего"
+        );
+    }
 }

@@ -833,3 +833,135 @@ fn screen_texture_is_dropped_with_the_frame_queue() {
     screen.refresh(&ctx, &frames, &ScreenTarget::default());
     assert_eq!(screen.size(), None, "пустая очередь сбрасывает текстуру");
 }
+
+// ---- режим «100 %» (V4) ----
+
+/// Смотрю экран Анны (кадр в очереди).
+fn watch_anna_with_screen(ctx: &egui::Context, state: &mut Room) {
+    state.participants = vec![me(), anna()];
+    state.watching = Some("a".into());
+    state.watched_name = Some("Анна".into());
+    load_screen(ctx, state);
+}
+
+#[test]
+fn zoom_toggle_switches_to_natural_size_and_back() {
+    let ctx = egui::Context::default();
+    let mut state = room();
+    watch_anna_with_screen(&ctx, &mut state);
+    let (_, drawn, shapes) = show_offscreen(&ctx, &mut state);
+    assert!(text(&drawn, "100 %"), "переключатель предлагает 100 %");
+    let fitted = image_rect(&shapes).expect("кадр вписан");
+
+    let actions = click(&ctx, &mut state, "100 %");
+    // Режим показа — состояние самой комнаты, окну действие не нужно.
+    assert_eq!(actions, Vec::new());
+    let (_, drawn, shapes) = show_offscreen(&ctx, &mut state);
+    assert!(text(&drawn, "Вписать"), "переключатель предлагает вписать");
+    let zoomed = image_rect(&shapes).expect("кадр натурального размера");
+    assert_eq!(zoomed.size(), egui::vec2(1920.0, 1080.0), "один тексель — один пиксель");
+    assert!(
+        zoomed.width() > fitted.width(),
+        "кадр шире области — прокрутка заведена"
+    );
+
+    click(&ctx, &mut state, "Вписать");
+    let (_, drawn, shapes) = show_offscreen(&ctx, &mut state);
+    assert!(text(&drawn, "100 %"));
+    let back = image_rect(&shapes).expect("кадр вписан");
+    assert_eq!(back.size(), fitted.size(), "возврат к вписанному виду");
+}
+
+#[test]
+fn wheel_scrolls_the_zoomed_frame_without_leaving_the_edges() {
+    let ctx = egui::Context::default();
+    let mut state = room();
+    watch_anna_with_screen(&ctx, &mut state);
+    click(&ctx, &mut state, "100 %");
+    let (_, _, shapes) = show_offscreen(&ctx, &mut state);
+    let before = image_rect(&shapes).expect("кадр нарисован");
+    let wheel = |delta: f32| {
+        vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, delta),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::default(),
+        }]
+    };
+    // Колесо вниз поднимает кадр. egui анимирует прокрутку (smooth scroll), поэтому
+    // проверяется направление, а не точная величина шага.
+    draw_frame(&ctx, &mut state, WINDOW, wheel(-60.0));
+    let (_, _, shapes) = show_offscreen(&ctx, &mut state);
+    let after = image_rect(&shapes).expect("кадр после прокрутки");
+    assert!(after.top() < before.top(), "колесо вниз поднимает кадр");
+    // До упора: нижний край кадра поднят к нижней границе области, дальше нельзя.
+    draw_frame(&ctx, &mut state, WINDOW, wheel(-2000.0));
+    let _ = show_offscreen(&ctx, &mut state);
+    let (_, _, shapes) = show_offscreen(&ctx, &mut state);
+    let clamped = image_rect(&shapes).expect("кадр на пределе");
+    assert!(clamped.bottom() < after.bottom(), "докрутили до нижнего края кадра");
+    draw_frame(&ctx, &mut state, WINDOW, wheel(-2000.0));
+    let _ = show_offscreen(&ctx, &mut state);
+    let (_, _, shapes) = show_offscreen(&ctx, &mut state);
+    let stuck = image_rect(&shapes).expect("кадр на пределе");
+    assert_eq!(stuck.top(), clamped.top(), "за край кадра прокрутить нельзя");
+}
+
+#[test]
+fn zoomed_frame_clips_the_cursor_to_the_area() {
+    let ctx = egui::Context::default();
+    let mut state = room();
+    watch_anna_with_screen(&ctx, &mut state);
+    state.media.cursor.update(
+        "a",
+        cursor::Sample {
+            seq: 1,
+            visible: true,
+            x: 0.5,
+            y: 0.5,
+        },
+        Instant::now(),
+    );
+    click(&ctx, &mut state, "100 %");
+    let (_, _, shapes) = show_offscreen(&ctx, &mut state);
+    let (arrow, clip) = shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Path(path) if path.closed && path.fill == egui::Color32::WHITE => {
+                Some((egui::Rect::from_points(&path.points), clipped.clip_rect))
+            }
+            _ => None,
+        })
+        .expect("стрелка курсора нарисована");
+    let frame = image_rect(&shapes).expect("кадр нарисован");
+    // Кончик (0.5, 0.5) кадра, вставшего центром в окно, — в центре области.
+    assert!(
+        (arrow.center().x - frame.center().x).abs() < 20.0,
+        "курсор в центре кадра: {arrow:?} против {frame:?}"
+    );
+    // Клип курсора — область показа, а не весь кадр.
+    assert!(
+        clip.width() < frame.width() && clip.contains(frame.center()),
+        "курсор срезается краем области: клип {clip:?}, кадр {frame:?}"
+    );
+}
+
+#[test]
+fn new_watching_resets_zoom_to_fitted() {
+    let ctx = egui::Context::default();
+    let mut state = room();
+    watch_anna_with_screen(&ctx, &mut state);
+    click(&ctx, &mut state, "100 %");
+    let (_, drawn, _) = show_offscreen(&ctx, &mut state);
+    assert!(text(&drawn, "Вписать"), "режим 100 % включён");
+    // Смена показа возвращает «Вписать»: настройка сессии просмотра, не постоянная.
+    state.watching_changed(Some("b".into()));
+    state.participants = vec![me(), anna(), row("b", "Борис")];
+    state.watching = Some("b".into());
+    state.watched_name = Some("Борис".into());
+    load_screen(&ctx, &mut state);
+    let (_, drawn, _) = show_offscreen(&ctx, &mut state);
+    assert!(text(&drawn, "100 %"), "новый показ начинается вписанным");
+    assert!(!text(&drawn, "Вписать"));
+}
