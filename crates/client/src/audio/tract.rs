@@ -198,11 +198,12 @@ async fn run_tract(wiring: TractWiring) {
     let mut gate = SpeechGate::new();
     let mut autogain = AutoGain::new();
     let mut assembler = FrameAssembler::default();
-    // Улучшенное шумоподавление: нить создаётся при включённом тумблере, умирает при
-    // выключении. Эффективный фильтр — DFN только при включённом тумблере, это
-    // считает сама машина. Остановка тракта роняет `dfn` вместе с нитью — память
-    // модели освобождается (спека A9, раздел 4).
-    let mut dfn = DfnFilter::new(ThreadStage::spawn);
+    // Улучшенное шумоподавление: нить резидентная (тёплый старт, OPEN_WORK, OW-9) —
+    // создаётся со стартом тракта и прогревается в фоне, включение тумблера не ждёт
+    // постройки модели, выключение паркует нить. Эффективный фильтр — DFN только при
+    // включённом тумблере, это считает сама машина. Остановка тракта роняет `dfn`
+    // вместе с нитью — память модели освобождается (спека A9, раздел 4).
+    let mut dfn = DfnFilter::new(ThreadStage::spawn(), ThreadStage::spawn);
     if enhanced_noise_suppression {
         dfn.set_requested(true);
     }
