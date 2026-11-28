@@ -682,7 +682,30 @@ pub(crate) async fn run(
                                 Ok(joined) => joined.unwrap_or_else(|error| Err(error.to_string())),
                                 Err(_) => Err(SOURCES_TIMEOUT_NOTICE.to_string()),
                             };
-                            let _ = tx.send(UiEvent::CaptureSources(sources));
+                            let _ = tx.send(UiEvent::CaptureSources(sources.clone()));
+                            // Миниатюры (OW-7): по одной на источник, в фоне, поток на источник —
+                            // COM и одиночный кадр WGC живут на своей нити. Диалог показывает
+                            // имена сразу, картинки подставляет по мере готовности.
+                            if let Ok(targets) = sources
+                                && !targets.is_empty()
+                            {
+                                tokio::task::spawn_blocking(move || {
+                                    std::thread::scope(|scope| {
+                                        for target in targets {
+                                            let tx = tx.clone();
+                                            scope.spawn(move || {
+                                                if let Some(image) = capture::capture_thumbnail(&target) {
+                                                    let _ = tx.send(UiEvent::CaptureThumbnail {
+                                                        kind: target.kind,
+                                                        id: target.id,
+                                                        image,
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    });
+                                });
+                            }
                         });
                     }
                     SessionCommand::StartScreenShare { target } => {

@@ -115,8 +115,7 @@ fn thread_body(
     let silence = [0i16; FRAME];
     for _ in 0..WARMUP_FRAMES {
         if engine.process(&silence).is_err() {
-            *error.lock().expect("мьютекс ошибки не отравлен") =
-                Some("модель не прошла прогрев".to_string());
+            *error.lock().expect("мьютекс ошибки не отравлен") = Some("модель не прошла прогрев".to_string());
             return;
         }
     }

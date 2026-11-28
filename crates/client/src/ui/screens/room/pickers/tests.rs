@@ -30,7 +30,10 @@ fn picker_opens_lists_and_confirms_the_choice() {
     assert_eq!(picker.state, Picker::Loading);
     picker.listed(Ok(vec![window(), monitor()]));
     // Мониторы идут первыми, независимо от порядка захватчика.
-    let Picker::Listed { sources, chosen, error } = &picker.state else {
+    let Picker::Listed {
+        sources, chosen, error, ..
+    } = &picker.state
+    else {
         panic!("список показан")
     };
     assert_eq!(sources.as_slice(), &[monitor(), window()], "мониторы первыми");
@@ -294,4 +297,101 @@ fn enter_after_a_choice_starts_the_share_and_escape_closes() {
     });
     assert_eq!(started, None);
     assert!(picker.is_closed(), "Esc закрывает диалог без показа");
+}
+
+// ---- миниатюры (OW-7) ----
+
+fn thumb(width: u32, height: u32) -> egui::ColorImage {
+    egui::ColorImage::filled(
+        [width as usize, height as usize],
+        egui::Color32::from_rgb(0x5B, 0xAA, 0xF2),
+    )
+}
+
+#[test]
+fn thumbnail_applies_to_its_source_and_stale_is_dropped() {
+    let mut picker = SourcePicker::default();
+    listed(&mut picker, vec![monitor(), window()]);
+    // Источника нет в списке — миниатюра устарела, отбрасывается.
+    picker.thumbnail(CaptureKind::Screen, 99, thumb(4, 4));
+    picker.thumbnail(CaptureKind::Screen, 1, thumb(4, 4));
+    assert_eq!(picker.thumbs.len(), 1, "чужая миниатюра отброшена, своя добавлена");
+    // Повторная для того же источника заменяется, не дублируется.
+    picker.thumbnail(CaptureKind::Screen, 1, thumb(8, 8));
+    assert_eq!(picker.thumbs.len(), 1);
+    assert_eq!(picker.thumbs[0].2.size, [8, 8]);
+    // Закрытый диалог миниатюр не принимает.
+    picker.close();
+    picker.thumbnail(CaptureKind::Window, 7, thumb(4, 4));
+    assert!(picker.is_closed());
+    // Новое открытие — новая генерация: миниатюры не переносятся.
+    picker.open();
+    picker.listed(Ok(vec![monitor()]));
+    assert!(picker.thumbs.is_empty(), "переоткрытие сбрасывает миниатюры");
+}
+
+#[test]
+fn thumbnail_survives_a_failed_share_reopen() {
+    // Показ не начался: диалог открывается снова с тем же списком — миниатюры остаются.
+    let mut picker = SourcePicker::default();
+    listed(&mut picker, vec![monitor()]);
+    picker.thumbnail(CaptureKind::Screen, 1, thumb(4, 4));
+    picker.choose(&monitor());
+    assert_eq!(picker.confirm(), Some(monitor()));
+    picker.failed("захватчик не смог начать захват".to_string());
+    assert_eq!(picker.thumbs.len(), 1, "миниатюры пережили переоткрытие после отказа");
+}
+
+/// Прямоугольник с текстурой среди фигур кадра.
+fn image_rect(shapes: &[egui::epaint::ClippedShape]) -> Option<egui::Rect> {
+    shapes.iter().find_map(|clipped| match &clipped.shape {
+        egui::Shape::Rect(rect) if rect.fill_texture_id() != egui::TextureId::default() => Some(rect.rect),
+        _ => None,
+    })
+}
+
+#[test]
+fn thumbnail_draws_a_picture_tile_and_a_click_selects_it() {
+    let ctx = egui::Context::default();
+    let mut picker = SourcePicker::default();
+    listed(&mut picker, vec![monitor()]);
+    picker.thumbnail(CaptureKind::Screen, 1, thumb(20, 12));
+    let mut drawn_last = Vec::new();
+    let mut shapes_last = Vec::new();
+    for _ in 0..3 {
+        let ((), drawn, shapes) = draw_frame(&ctx, Vec::new(), |ui| {
+            let _ = show_what_to_show(ui.ctx(), &mut picker);
+        });
+        drawn_last = drawn;
+        shapes_last = shapes;
+    }
+    assert!(text(&drawn_last, "Монитор 1"), "имя источника — подпись плитки");
+    let image = image_rect(&shapes_last).expect("миниатюра нарисована картинкой");
+    assert_eq!(
+        (image.width(), image.height()),
+        (20.0, 12.0),
+        "картинка — в размере готовой миниатюры"
+    );
+    // Клик по подписи плитки выбирает источник, показ не начинается.
+    assert_eq!(click(&ctx, &mut picker, "Монитор 1"), None);
+    assert!(matches!(&picker.state, Picker::Listed { chosen: Some(_), .. }));
+}
+
+#[test]
+fn source_without_a_thumbnail_draws_the_placeholder() {
+    // Диалог не ждёт картинок: источник без миниатюры — подложка с именем.
+    let ctx = egui::Context::default();
+    let mut picker = SourcePicker::default();
+    listed(&mut picker, vec![window()]);
+    let mut drawn_last = Vec::new();
+    let mut shapes_last = Vec::new();
+    for _ in 0..3 {
+        let ((), drawn, shapes) = draw_frame(&ctx, Vec::new(), |ui| {
+            let _ = show_what_to_show(ui.ctx(), &mut picker);
+        });
+        drawn_last = drawn;
+        shapes_last = shapes;
+    }
+    assert!(text(&drawn_last, "Документ — Word"), "имя на подложке");
+    assert!(image_rect(&shapes_last).is_none(), "картинок нет — плитка-подложка");
 }

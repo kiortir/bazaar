@@ -7,6 +7,7 @@ use kiotalk_core::link::Link;
 use crate::api::{ApiError, Created, ServerInfo};
 use crate::audio::devices::DeviceChoice;
 use crate::session::{CONNECTION_CONNECTED, JoinError, SessionCommand, Sharing, UiEvent};
+use crate::share::capture::CaptureTarget;
 use crate::ui::screens::lobby::{Lobby, Poll};
 use crate::ui::screens::room::Room;
 use crate::ui::screens::servers::{Servers, Status};
@@ -99,10 +100,10 @@ impl App {
                     view.enhanced = on;
                 }
             }
-            UiEvent::CaptureSources(result) => {
-                // Список нужен, только пока диалог его ждёт: после «Отмена» он окно не открывает.
+            UiEvent::CaptureSources(result) => self.capture_sources(result),
+            UiEvent::CaptureThumbnail { kind, id, image } => {
                 if let Some(view) = self.room_view() {
-                    view.picker.listed(result);
+                    view.picker.thumbnail(kind, id, image);
                 }
             }
             UiEvent::Sharing(sharing) => {
@@ -436,5 +437,13 @@ impl App {
             self.settings.name = name;
         }
         self.open_server(link, info);
+    }
+
+    /// Список мониторов и окон для «Что показать». Список нужен, только пока диалог
+    /// его ждёт: после «Отмена» он окно не открывает.
+    fn capture_sources(&mut self, result: Result<Vec<CaptureTarget>, String>) {
+        if let Some(view) = self.room_view() {
+            view.picker.listed(result);
+        }
     }
 }
