@@ -42,11 +42,8 @@ use livekit::prelude::*;
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::stats::RtcStats;
 
-// Модуль подключается из исходника бинуаря: у крейта нет библиотечной цели.
-// Зонду нужен только обмен ссылки на токен, остальное из модуля не используется.
-#[expect(dead_code, reason = "зонду нужен только обмен ссылки на токен")]
-#[path = "../src/api.rs"]
-mod api;
+// Обмен ссылки на токен — тот же код, что у клиента: фасад lib.rs.
+use kiotalk_client::api;
 
 /// Меняет секрет ссылки на токен и ключ шифрования тем же кодом, что и клиент.
 /// Ссылку на сервер зонд берёт из `KIOTALK_SERVER_LINK`.
