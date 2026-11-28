@@ -355,8 +355,15 @@ impl App {
 /// инициализации записи (`audio_device_core_win.cc`, `EnableBuiltInAEC`): включённый движком
 /// WebRTC при создании фабрики AEC застревает навсегда, и каждый старт записи при неактивном
 /// playout падает («Playout must be started before recording when using the built-in AEC») —
-/// включение микрофона поднимается со второй попытки. Останавливаем запись, выключаем
-/// обработку, стартуем запись заново — уже чисто.
+/// включение микрофона поднимается со второй попытки. Останавливаем запись и выключаем
+/// обработку, пока запись не инициализирована.
+///
+/// Запись ADM после этого не возобновляем: SDK сам инициализирует и запускает её при входе
+/// в комнату, а нашему тракту (свой WASAPI-захват → `NativeAudioSource`) она не нужна вовсе.
+/// Шум libwebrtc при входе в комнату («Playout must be started…», «Attempt to set Windows
+/// AEC…») — внутренняя политика контроллера ADM, он пере-включает AEC при создании
+/// `PeerConnection` независимо от нашей конфигурации; из публичного API недостижимо (проверено
+/// на livekit 0.12.0/0.12.1), на звук не влияет.
 fn disable_sdk_audio_processing(audio: &livekit::prelude::PlatformAudio) {
     if let Err(error) = audio.stop_recording() {
         log::warn!("аудиоподсистема: останов записи: {error}");
@@ -369,9 +376,6 @@ fn disable_sdk_audio_processing(audio: &livekit::prelude::PlatformAudio) {
     };
     if let Err(error) = audio.configure_audio_processing(options) {
         log::warn!("аудиоподсистема: конфигурация обработки: {error}");
-    }
-    if let Err(error) = audio.start_recording() {
-        log::warn!("аудиоподсистема: старт записи: {error}");
     }
 }
 
