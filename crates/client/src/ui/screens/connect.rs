@@ -6,7 +6,7 @@
 //! машина состояний (задача 10); ответы возвращаются в `LinkCheck::set_result` и в поля
 //! диалога `busy`/`failed`.
 
-pub(crate) mod check;
+pub mod check;
 
 use std::time::Instant;
 
@@ -73,6 +73,7 @@ pub struct CreateErrors {
 
 impl Connect {
     /// Имя для «Войти»: после trim от 1 до 64 символов; отказ — под полем имени.
+    #[must_use]
     pub fn validate_name(&self) -> Option<&'static str> {
         let name = self.name.trim();
         if name.is_empty() {
@@ -124,11 +125,13 @@ impl CreateServer {
     }
 
     /// Форма готова к отправке: поля без ошибок и запрос ещё не идёт.
+    #[must_use]
     pub fn ready(&self) -> bool {
         self.errors.name.is_none() && self.errors.secret.is_none() && self.errors.url.is_none() && !self.busy
     }
 
     /// Адрес сервиса из поля: без пробелов по краям и без завершающих слэшей.
+    #[must_use]
     pub fn base(&self) -> String {
         self.url.trim().trim_end_matches('/').to_string()
     }

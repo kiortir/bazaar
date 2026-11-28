@@ -36,6 +36,7 @@ pub enum DialogAction {
 }
 
 /// Подпись индикатора уровня: что он показывает.
+#[must_use]
 pub fn level_caption(microphone_on: bool) -> &'static str {
     if microphone_on {
         "Уровень сигнала"
@@ -57,11 +58,13 @@ pub enum ExitQuestion {
 
 impl ExitQuestion {
     /// Текст вопроса — один на все три случая (решение 21), поэтому без `self`.
+    #[must_use]
     pub fn ask() -> &'static str {
         "Остановить запись и выйти из комнаты?"
     }
 
     /// Подпись подтверждающей кнопки.
+    #[must_use]
     pub fn confirm(self) -> &'static str {
         match self {
             Self::CloseWindow => "Остановить запись и выйти",
@@ -182,6 +185,7 @@ pub fn show_devices(anchor: &egui::Response, open: &mut bool, devices: Devices<'
 
 /// Рисует вопрос о выходе. `Some(true)` — подтверждено, `Some(false)` — «Отмена», фон или Esc,
 /// `None` — решения в этом кадре нет.
+#[must_use]
 pub fn show_exit_question(ctx: &egui::Context, question: ExitQuestion) -> Option<bool> {
     let mut answer = None;
     let response = egui::Modal::new(egui::Id::unique("room-exit-question")).show(ctx, |ui| {

@@ -16,6 +16,7 @@ pub struct Poll {
 }
 
 impl Poll {
+    #[must_use]
     pub fn start(now: Instant) -> Self {
         Self { next: Some(now) }
     }
@@ -37,10 +38,7 @@ impl Poll {
 
     /// Остановлен ли опрос. Тестовый интерфейс: машина состояний окна бросает лобби
     /// целиком вместе с расписанием, проверять его ей незачем.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "тестовый интерфейс (контракт шага 2, задача 9)")
-    )]
+    #[must_use]
     pub fn stopped(&self) -> bool {
         self.next.is_none()
     }
@@ -91,6 +89,7 @@ pub struct Lobby {
 impl Lobby {
     /// Живое лобби строит машина состояний (задача 10): `Lobby::new(server_name, room,
     /// audio, user_name)`.
+    #[must_use]
     pub fn new(server_name: String, room: RoomInfo, audio: LobbyAudio, user_name: String) -> Self {
         Self {
             server_name,

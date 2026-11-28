@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Вьюпорт всех сцен (спека, раздел 6).
-pub(crate) const VIEWPORT: egui::Vec2 = egui::vec2(1280.0, 800.0);
+pub const VIEWPORT: egui::Vec2 = egui::vec2(1280.0, 800.0);
 
 /// Золотые PNG — от корня крейта (спека, раздел 5).
 fn golden_dir() -> PathBuf {
@@ -27,7 +27,7 @@ fn move_file(from: &Path, to: &Path) {
 }
 
 /// Харнесс визуальной приёмки одной сцены.
-pub(crate) struct VisualHarness {
+pub struct VisualHarness {
     inner: egui_kittest::Harness<'static>,
     scene: &'static str,
 }
@@ -38,33 +38,33 @@ impl VisualHarness {
     // прогоняет кадр инициализации ещё до возврата из билдера, и тема, поставленная
     // после, опаздывала бы — первый кадр рисуется с запасными шрифтами egui, где
     // фирменных семейств нет вовсе (явный `FontId` с ними падает на глифе).
-    pub(crate) fn scene(scene: &'static str, draw: Box<dyn FnMut(&mut egui::Ui) + 'static>) -> Self {
+    pub fn scene(scene: &'static str, draw: Box<dyn FnMut(&mut egui::Ui) + 'static>) -> Self {
         let inner = egui_kittest::Harness::builder()
             .with_size(VIEWPORT)
             .with_pixels_per_point(1.0)
-            .with_context_setup(crate::ui::theme::install)
+            .with_context_setup(kiotalk_client::ui::theme::install)
             .build_ui(draw);
         Self { inner, scene }
     }
 
     /// Прогоняет кадры до остановки анимаций (детерминизм — спека, раздел 8).
-    pub(crate) fn run(&mut self) {
+    pub fn run(&mut self) {
         self.inner.run();
     }
 
     /// Фигуры последнего кадра.
-    pub(crate) fn shapes(&self) -> Vec<egui::epaint::ClippedShape> {
+    pub fn shapes(&self) -> Vec<egui::epaint::ClippedShape> {
         self.inner.output().shapes.clone()
     }
 
     /// Доступ к киттесту для запросов AccessKit (`get_by_label`, спека, раздел 4).
-    pub(crate) fn inner(&mut self) -> &mut egui_kittest::Harness<'static> {
+    pub fn inner(&mut self) -> &mut egui_kittest::Harness<'static> {
         &mut self.inner
     }
 
     /// Снапшот сцены: строгое сравнение с эталоном (спека, раздел 8). При расхождении
     /// артефакты уходят в temp, тест падает с диагнозом и путями.
-    pub(crate) fn snapshot(&mut self) {
+    pub fn snapshot(&mut self) {
         // `SnapshotOptions` помечен `#[non_exhaustive]` — struct-literal с тремя полями
         // из чужого крейта не собирается; семантика из брифа (порог 0, ноль терпимых
         // пикселей, эталон в assets/golden) воспроизводится билдером.
@@ -113,7 +113,7 @@ impl VisualHarness {
 }
 
 /// Прямоугольник вьюпорта.
-pub(crate) fn viewport_rect() -> egui::Rect {
+pub fn viewport_rect() -> egui::Rect {
     egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT)
 }
 
@@ -132,7 +132,7 @@ mod tests {
                 // кадра инициализации харнесса, иначе глифов Golos не будет.
                 ui.label(
                     egui::RichText::new("Тяжёлая проверка шрифта")
-                        .font(egui::FontId::new(18.0, crate::ui::theme::heavy_family())),
+                        .font(egui::FontId::new(18.0, kiotalk_client::ui::theme::heavy_family())),
                 );
                 ui.heading("Хединг на главном слое");
             }),

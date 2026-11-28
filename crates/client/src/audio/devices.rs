@@ -71,6 +71,7 @@ impl LevelMeter {
     }
 
     /// Текущий уровень 0…1.
+    #[must_use]
     pub fn level(&self) -> f32 {
         self.level
     }
@@ -134,6 +135,7 @@ impl LobbyAudio {
     /// из `App`; `None` — подсистема не открылась). Вызывается внутри tokio-контекста:
     /// и тракт, и задача отказов спавнятся `tokio::spawn` из текущего контекста, как
     /// в `tract.rs` (в окне — под `_guard = rt.handle().enter()`).
+    #[must_use]
     pub fn start(microphone_on: bool, enhanced: bool, audio: Option<Arc<PlatformAudio>>) -> Self {
         let mut lobby = Self {
             choice: DeviceChoice::default(),
@@ -202,6 +204,7 @@ impl LobbyAudio {
     }
 
     /// Общее платформенное аудио для сессии комнаты: клон `Arc`, подсистема не роняется.
+    #[must_use]
     pub fn audio(&self) -> Option<Arc<PlatformAudio>> {
         self.audio.clone()
     }
@@ -314,16 +317,19 @@ impl LobbyAudio {
     }
 
     /// Кэш списков устройств (последний ответ фонового запроса); без подсистемы пустые.
+    #[must_use]
     pub fn devices(&self) -> &(Vec<Device>, Vec<Device>) {
         &self.devices
     }
 
     /// Запрос списков устройств в полёте: поповер селекта показывает «список обновляется».
+    #[must_use]
     pub fn devices_pending(&self) -> bool {
         self.devices_rx.is_some()
     }
 
     /// Причина последнего неудавшегося переключения вывода, пока её не сменило новое.
+    #[must_use]
     pub fn output_error(&self) -> Option<&str> {
         self.output_error.as_deref()
     }
@@ -393,6 +399,7 @@ impl LobbyAudio {
 
     /// Стартовал ли тракт микрофона и жив ли он: с живым трактом лобби рисует селект «Микрофон»
     /// и живой индикатор уровня, без него — строку «Микрофон выключен» (решение 6).
+    #[must_use]
     pub fn microphone_on(&self) -> bool {
         self.tract.is_some() && self.alive.load(Ordering::Relaxed)
     }

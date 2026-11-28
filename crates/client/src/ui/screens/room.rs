@@ -4,7 +4,7 @@
 //! Сети экран не касается: состояние комнаты пишут события сессии (машина состояний окна),
 //! экран только сообщает о намерениях пользователя — `RoomAction`.
 
-pub(crate) mod dialogs;
+pub mod dialogs;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -121,6 +121,7 @@ pub struct Room {
 }
 
 impl Room {
+    #[must_use]
     pub fn new(media: RoomMedia, room: RoomInfo, server_name: String, user_name: String, enhanced: bool) -> Self {
         Self {
             info: room,
@@ -1141,7 +1142,7 @@ fn devices(ui: &mut egui::Ui, state: &mut Room, caret: &egui::Response, actions:
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
 }
 
-pub(crate) mod pickers;
+pub mod pickers;
 pub(crate) mod texture;
 
 #[cfg(test)]

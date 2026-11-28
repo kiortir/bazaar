@@ -1,12 +1,12 @@
 //! Каталог сцен «экран × состояние» и общий прогон (спека, разделы 3 и 6).
-pub(crate) mod connect;
-pub(crate) mod lobby;
-pub(crate) mod room;
-pub(crate) mod servers;
-pub(crate) mod shell;
+pub mod connect;
+pub mod lobby;
+pub mod room;
+pub mod servers;
+pub mod shell;
 
-use crate::ui::visual::accept::{no_overlaps, report, text_boxes, text_fits_container, within_viewport};
-use crate::ui::visual::harness::{VisualHarness, viewport_rect};
+use crate::accept::{no_overlaps, report, text_boxes, text_fits_container, within_viewport};
+use crate::harness::{VisualHarness, viewport_rect};
 
 /// Замыкание отрисовки одного кадра сцены.
 /// («почему»: без алиаса поле `Scene::ui` ловит pedantic `type_complexity` —
@@ -14,7 +14,7 @@ use crate::ui::visual::harness::{VisualHarness, viewport_rect};
 type DrawScene = Box<dyn FnMut(&mut egui::Ui) + 'static>;
 
 /// Сцена: имя, замыкание отрисовки, allowlist наложений (спека, разделы 3 и 7).
-pub(crate) struct Scene {
+pub struct Scene {
     pub name: &'static str,
     /// Собирает состояние и возвращает замыкание отрисовки.
     pub ui: fn() -> DrawScene,
@@ -23,7 +23,7 @@ pub(crate) struct Scene {
 }
 
 /// Полный каталог сцен: тесты и галерея берут отсюда (спека, раздел 6).
-pub(crate) fn inventory() -> Vec<Scene> {
+pub fn inventory() -> Vec<Scene> {
     let mut scenes = Vec::new();
     scenes.extend(servers::inventory());
     scenes.extend(connect::inventory());
@@ -34,7 +34,7 @@ pub(crate) fn inventory() -> Vec<Scene> {
 }
 
 /// Прогон сцены: кадры, правила, снапшот (спека, разделы 4, 7, 8).
-pub(crate) fn run_scene(scene: &Scene) {
+pub fn run_scene(scene: &Scene) {
     let mut harness = VisualHarness::scene(scene.name, (scene.ui)());
     harness.run();
     let texts = text_boxes(&harness.shapes());

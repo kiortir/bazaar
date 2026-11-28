@@ -106,6 +106,7 @@ pub enum StatusLine {
 
 impl StatusLine {
     /// Строка пользователя в комнате по состоянию его микрофона.
+    #[must_use]
     pub fn in_room(microphone_on: bool) -> Self {
         if microphone_on {
             Self::InRoom
@@ -114,6 +115,7 @@ impl StatusLine {
         }
     }
 
+    #[must_use]
     pub fn text(self, room: &RoomInfo) -> String {
         match self {
             Self::NotInRoom => NOT_IN_ROOM.to_string(),
@@ -123,6 +125,7 @@ impl StatusLine {
     }
 
     /// Красным ли писать строку.
+    #[must_use]
     pub fn is_alert(self) -> bool {
         matches!(self, Self::MicrophoneOff)
     }

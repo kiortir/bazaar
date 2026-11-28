@@ -1,6 +1,6 @@
 //! Сцены экрана «Ваши серверы» (спека, раздел 6).
-use crate::ui::screens::servers::{self, Servers};
-use crate::ui::visual::scenes::Scene;
+use crate::scenes::Scene;
+use kiotalk_client::ui::screens::servers::{self, Servers};
 use kiotalk_core::settings::{RememberedServer, Settings};
 
 /// Секрет ссылки-пустышки для сцен: экран ссылку не разбирает, сети нет (§5).
@@ -49,7 +49,7 @@ fn servers_list_with_three_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     })
 }
 
-pub(crate) fn inventory() -> Vec<Scene> {
+pub fn inventory() -> Vec<Scene> {
     vec![
         Scene {
             name: "servers_empty",

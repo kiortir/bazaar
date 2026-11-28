@@ -1,10 +1,10 @@
 //! Сцены экрана «Добавить сервер» и проверки ссылки (спека, раздел 6).
 use std::time::{Duration, Instant};
 
-use crate::api::{ApiError, RoomInfo, ServerBrief, ServerInfo};
-use crate::ui::screens::connect::check::LinkCheck;
-use crate::ui::screens::connect::{self, Connect};
-use crate::ui::visual::scenes::Scene;
+use crate::scenes::Scene;
+use kiotalk_client::api::{ApiError, RoomInfo, ServerBrief, ServerInfo};
+use kiotalk_client::ui::screens::connect::check::LinkCheck;
+use kiotalk_client::ui::screens::connect::{self, Connect};
 use kiotalk_core::settings::Settings;
 
 /// Ссылка-образец из тестов экрана (`mod tests`): валидный адрес сервиса ссылок.
@@ -102,7 +102,7 @@ fn connect_check_error_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     Box::new(move |ui| draw(ui, &mut screen, &settings))
 }
 
-pub(crate) fn inventory() -> Vec<Scene> {
+pub fn inventory() -> Vec<Scene> {
     vec![
         Scene {
             name: "connect_link_typing_valid",
