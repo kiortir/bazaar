@@ -28,6 +28,9 @@ pub(crate) mod window;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod testkit;
+
 /// Столько окно ждёт выхода из встречи после подтверждения: не отпустила — закрывается и так.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
