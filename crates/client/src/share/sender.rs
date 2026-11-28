@@ -41,7 +41,7 @@ fn should_send(last: Option<&(Instant, bool, f32, f32)>, at: Instant, visible: b
 
 /// Отправитель курсора показа. Живёт, пока опубликован трек: владелец — `ScreenShare`,
 /// при его падении задача завершается не позже следующего тика опроса.
-pub struct CursorSender {
+pub(crate) struct CursorSender {
     stop: Arc<AtomicBool>,
 }
 
@@ -49,7 +49,7 @@ impl CursorSender {
     /// Стартует задачу отправки. `frame` — размер первого кадра захвата без потолка
     /// 2560: по нему опознаётся источник координат.
     #[cfg(windows)]
-    pub fn start(local: LocalParticipant, target: CaptureTarget, frame: (u32, u32)) -> Self {
+    pub(crate) fn start(local: LocalParticipant, target: CaptureTarget, frame: (u32, u32)) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         tokio::spawn(async move {
@@ -93,7 +93,7 @@ impl CursorSender {
 
     /// Без Win32 отправлять нечего: задача не запускается.
     #[cfg(not(windows))]
-    pub fn start(_local: LocalParticipant, _target: CaptureTarget, _frame: (u32, u32)) -> Self {
+    pub(crate) fn start(_local: LocalParticipant, _target: CaptureTarget, _frame: (u32, u32)) -> Self {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
         }

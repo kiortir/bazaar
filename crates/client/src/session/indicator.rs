@@ -3,12 +3,12 @@
 use livekit::DataPacket;
 use serde::{Deserialize, Serialize};
 
-pub const TOPIC_STARTED: &str = "recording_started";
-pub const TOPIC_STOPPED: &str = "recording_stopped";
+pub(crate) const TOPIC_STARTED: &str = "recording_started";
+pub(crate) const TOPIC_STOPPED: &str = "recording_stopped";
 
 /// Участник начал или закончил писать встречу.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Signal {
+pub(crate) enum Signal {
     Started,
     Stopped,
 }
@@ -34,7 +34,7 @@ struct Body {
     clippy::expect_used,
     reason = "инвариант: сериализация структуры со строковым полем в Vec<u8> не отказывает"
 )]
-pub fn message(signal: Signal, name: &str) -> DataPacket {
+pub(crate) fn message(signal: Signal, name: &str) -> DataPacket {
     let payload = serde_json::to_vec(&Body { name: name.to_string() }).expect("имя всегда записывается в JSON");
     DataPacket {
         payload,
@@ -46,7 +46,7 @@ pub fn message(signal: Signal, name: &str) -> DataPacket {
 
 /// Разбирает входящее сообщение о записи; чужое сообщение даёт `None`. Имя берётся из тела,
 /// а если тело не читается или имя пусто — у отправителя.
-pub fn parse(topic: Option<&str>, payload: &[u8], sender: &str) -> Option<(Signal, String)> {
+pub(crate) fn parse(topic: Option<&str>, payload: &[u8], sender: &str) -> Option<(Signal, String)> {
     let signal = match topic? {
         TOPIC_STARTED => Signal::Started,
         TOPIC_STOPPED => Signal::Stopped,
@@ -62,7 +62,7 @@ pub fn parse(topic: Option<&str>, payload: &[u8], sender: &str) -> Option<(Signa
 
 /// Кто из остальных участников пишет встречу, в порядке появления.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Recorders(Vec<(String, String)>);
+pub(crate) struct Recorders(Vec<(String, String)>);
 
 impl Recorders {
     pub fn started(&mut self, identity: &str, name: &str) {

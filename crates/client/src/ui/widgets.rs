@@ -18,10 +18,10 @@ use egui::{Color32, FontId, RichText, Sense, Stroke, StrokeKind, WidgetText};
 /// Единый горизонтальный отступ содержимого кастомных строк от их краёв (строка сервера,
 /// шапка сервера, строка комнаты, строка пользователя, строка участника). Подсветка
 /// наведения и активная подложка остаются на всю строку — содержимое не прилипает к краям.
-pub const ROW_INSET: f32 = 12.0;
+pub(crate) const ROW_INSET: f32 = 12.0;
 
 /// Кнопка-действие («Войти», «Создать»): слоновая кость, тёмный текст, радиус 10.
-pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
         egui::Button::new(WidgetText::from(text).color(theme::IVORY_TEXT))
             .fill(theme::IVORY)
@@ -30,7 +30,7 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// Главная кнопка с доступностью («Присоединиться», «Создать», «Показывать»).
-pub fn primary_button_on(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+pub(crate) fn primary_button_on(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     ui.add_enabled(
         enabled,
         egui::Button::new(WidgetText::from(text).color(theme::IVORY_TEXT))
@@ -40,7 +40,7 @@ pub fn primary_button_on(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::
 }
 
 /// Обычная кнопка: фон поверхности, радиус 10.
-pub fn button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub(crate) fn button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
         egui::Button::new(WidgetText::from(text))
             .fill(theme::SURFACE)
@@ -49,7 +49,7 @@ pub fn button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// Компактная кнопка с мелким текстом 12 px.
-pub fn small_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub(crate) fn small_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
         egui::Button::new(WidgetText::from(text).size(12.0))
             .fill(theme::SURFACE)
@@ -58,12 +58,18 @@ pub fn small_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// Кнопка-ссылка («Назад», «Повторить»): приглушённый текст, вид — как `ui.link`.
-pub fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub(crate) fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.link(WidgetText::from(text).color(theme::TEXT_SECONDARY))
 }
 
 /// Поле ввода с подписью 13 px над ним; фон поля — `FIELD`, радиус 6.
-pub fn field(ui: &mut egui::Ui, label: &str, hint: Option<&str>, id_salt: &str, value: &mut String) -> egui::Response {
+pub(crate) fn field(
+    ui: &mut egui::Ui,
+    label: &str,
+    hint: Option<&str>,
+    id_salt: &str,
+    value: &mut String,
+) -> egui::Response {
     let label_response = ui.label(RichText::new(label).small().color(theme::TEXT_TERTIARY));
     let response = ui
         .add(
@@ -97,7 +103,7 @@ pub fn field(ui: &mut egui::Ui, label: &str, hint: Option<&str>, id_salt: &str, 
 
 /// Строка состояния 13 px; спиннер — когда ожидание ещё крутится.
 /// Кнопку «Повторить» рядом дорисовывает сам экран через `link_button`.
-pub fn status_row(ui: &mut egui::Ui, spinner: bool, text: &str) {
+pub(crate) fn status_row(ui: &mut egui::Ui, spinner: bool, text: &str) {
     ui.horizontal(|ui| {
         if spinner {
             ui.add(egui::Spinner::new().size(14.0));
@@ -107,14 +113,14 @@ pub fn status_row(ui: &mut egui::Ui, spinner: bool, text: &str) {
 }
 
 /// Аватар участника: инициал на пастельном диске цвета по identity.
-pub fn avatar(ui: &mut egui::Ui, name: &str, identity: &str, size: f32) -> egui::Response {
+pub(crate) fn avatar(ui: &mut egui::Ui, name: &str, identity: &str, size: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
     disk_at(ui.painter(), rect, name, avatar_color(identity), theme::IVORY_TEXT);
     response
 }
 
 /// Знак сервера: инициал на диске `RAISED`.
-pub fn server_badge(ui: &mut egui::Ui, name: &str, size: f32) -> egui::Response {
+pub(crate) fn server_badge(ui: &mut egui::Ui, name: &str, size: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
     disk_at(ui.painter(), rect, name, theme::RAISED, theme::TEXT_TERTIARY_RAISED);
     response
@@ -122,7 +128,7 @@ pub fn server_badge(ui: &mut egui::Ui, name: &str, size: f32) -> egui::Response 
 
 /// Аватар с кольцом говорящего (6.1). `ring` — прозрачность кольца 0…1 (`speaking_ring`);
 /// `background` — цвет поверхности вокруг: им рисуется отступ между диском и кольцом.
-pub fn avatar_ring(
+pub(crate) fn avatar_ring(
     ui: &mut egui::Ui,
     name: &str,
     identity: &str,
@@ -145,7 +151,7 @@ pub fn avatar_ring(
 }
 
 /// Прозрачность кольца говорящего: 180 мс на переход (7.5); при «уменьшить движение» — сразу 0 или 1.
-pub fn speaking_ring(ctx: &egui::Context, scope: &'static str, identity: &str, speaking: bool) -> f32 {
+pub(crate) fn speaking_ring(ctx: &egui::Context, scope: &'static str, identity: &str, speaking: bool) -> f32 {
     if theme::reduced_motion() {
         return if speaking { 1.0 } else { 0.0 };
     }
@@ -153,14 +159,14 @@ pub fn speaking_ring(ctx: &egui::Context, scope: &'static str, identity: &str, s
 }
 
 /// Значок выключенного микрофона на аватаре строки участника: диск справа снизу (5.3).
-pub fn mic_off_badge(painter: &egui::Painter, avatar: egui::Rect) {
+pub(crate) fn mic_off_badge(painter: &egui::Painter, avatar: egui::Rect) {
     let center = egui::pos2(avatar.right() - 5.5, avatar.bottom() - 5.5);
     painter.circle_filled(center, 8.5, theme::SIDEBAR);
     mic_off_icon(painter, center, 11.0, theme::TEXT_SECONDARY);
 }
 
 /// Красная точка записи на аватаре строки участника: диск слева снизу (6.3).
-pub fn record_badge(painter: &egui::Painter, avatar: egui::Rect) {
+pub(crate) fn record_badge(painter: &egui::Painter, avatar: egui::Rect) {
     let center = egui::pos2(avatar.left() + 5.5, avatar.bottom() - 5.5);
     painter.circle_filled(center, 8.5, theme::SIDEBAR);
     painter.circle_filled(center, 4.5, theme::RED);
@@ -184,7 +190,7 @@ fn disk_at(painter: &egui::Painter, rect: egui::Rect, name: &str, disk_color: Co
 }
 
 /// Галочка: две линии «крылом». Цвет — цвет значка (у выбранного пункта — слоновая кость).
-pub fn check_mark(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+pub(crate) fn check_mark(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
     painter.line(
         vec![
             egui::pos2(center.x - 4.0, center.y),
@@ -196,13 +202,13 @@ pub fn check_mark(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
 }
 
 /// Таймер записи «мм:сс» от старта (6.3). Минуты не обнуляются на часе — как в прототипе.
-pub fn clock(elapsed: Duration) -> String {
+pub(crate) fn clock(elapsed: Duration) -> String {
     format!("{:02}:{:02}", elapsed.as_secs() / 60, elapsed.as_secs() % 60)
 }
 
 /// Перечёркнутый микрофон фигурами: капсула, дуга-держатель, ножка,
 /// диагональная черта. Линии одной толщины — 2 логических px.
-pub fn mic_off_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+pub(crate) fn mic_off_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
     let stroke = Stroke::new(2.0, color);
     // Капсула: узкий скруглённый прямоугольник над центром, радиус — половина ширины.
     let half_width = size * 0.18;
@@ -240,7 +246,7 @@ pub fn mic_off_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, colo
 
 /// Индикатор уровня микрофона: фон `SURFACE`, рамка `LINE`, заливка `GREEN` на `level`
 /// ширины. `enabled == false` — рамка остаётся пустой.
-pub fn level_bar(ui: &mut egui::Ui, level: f32, enabled: bool) {
+pub(crate) fn level_bar(ui: &mut egui::Ui, level: f32, enabled: bool) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), Sense::hover());
     let painter = ui.painter();
     // Фон чуть светлее `MAIN`: шкала читается как шкала и на тишине, а не как пустая
@@ -261,7 +267,7 @@ pub fn level_bar(ui: &mut egui::Ui, level: f32, enabled: bool) {
 }
 
 /// Русские склонения: 1 → one, 2–4 → few, 5–20 → many (11–14 тоже many) и т. д.
-pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+pub(crate) fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
     let rem10 = n % 10;
     let rem100 = n % 100;
     if rem10 == 1 && rem100 != 11 {
@@ -274,7 +280,7 @@ pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a st
 }
 
 /// Цвет аватара по identity: сумма байтов, остаток от 8; пустой identity — первый цвет.
-pub fn avatar_color(identity: &str) -> Color32 {
+pub(crate) fn avatar_color(identity: &str) -> Color32 {
     let index = if identity.is_empty() {
         0
     } else {
@@ -284,7 +290,7 @@ pub fn avatar_color(identity: &str) -> Color32 {
 }
 
 /// Уровень кадра: RMS в `дБFS`, −60…0 → 0…1, кламп сверху; тишина — ноль.
-pub fn frame_level(samples: &[i16]) -> f32 {
+pub(crate) fn frame_level(samples: &[i16]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
@@ -305,7 +311,7 @@ pub fn frame_level(samples: &[i16]) -> f32 {
 
 /// Значки Lucide (лицензия ISC), одна толщина линии — 2 единицы поля 24×24.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon {
+pub(crate) enum Icon {
     Mic,
     MicOff,
     /// «Показать экран»: монитор со стрелкой вверх.
@@ -591,7 +597,7 @@ fn outline(symbol: Icon) -> Vec<(f32, f32)> {
 }
 
 /// Рисует значок в квадрате `rect` цветом `color`.
-pub fn icon(painter: &egui::Painter, symbol: Icon, rect: egui::Rect, color: Color32) {
+pub(crate) fn icon(painter: &egui::Painter, symbol: Icon, rect: egui::Rect, color: Color32) {
     if symbol == Icon::MicOff {
         mic_off_icon(painter, rect.center(), rect.width(), color);
         return;
@@ -648,7 +654,7 @@ pub fn icon(painter: &egui::Painter, symbol: Icon, rect: egui::Rect, color: Colo
 
 /// Состояние кнопки панели управления: цвет обозначает состояние, а не украшает (7.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tone {
+pub(crate) enum Tone {
     /// Нейтральная: «Показать экран», «Запись».
     Plain,
     /// Идёт показ: «Закончить показ».
@@ -682,11 +688,17 @@ impl Tone {
 }
 
 /// Высота кнопки панели управления по прототипу.
-pub const DOCK_BUTTON: f32 = 40.0;
+pub(crate) const DOCK_BUTTON: f32 = 40.0;
 
 /// Кнопка панели управления со значком: цвет — состояние `tone`; `detail` — подпись после
 /// текста тем же цветом чуть прозрачнее (таймер записи).
-pub fn status_button(ui: &mut egui::Ui, symbol: Icon, text: &str, detail: Option<&str>, tone: Tone) -> egui::Response {
+pub(crate) fn status_button(
+    ui: &mut egui::Ui,
+    symbol: Icon,
+    text: &str,
+    detail: Option<&str>,
+    tone: Tone,
+) -> egui::Response {
     let font = FontId::proportional(14.0);
     let measure = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT);
     let text_width = measure(text).size().x;
@@ -718,7 +730,7 @@ pub fn status_button(ui: &mut egui::Ui, symbol: Icon, text: &str, detail: Option
 }
 
 /// Круглая кнопка-значок 36 px (7.4): переключатель панели участников.
-pub fn icon_button(ui: &mut egui::Ui, symbol: Icon, tooltip: &str, on: bool) -> egui::Response {
+pub(crate) fn icon_button(ui: &mut egui::Ui, symbol: Icon, tooltip: &str, on: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), Sense::click());
     let lit = on || response.hovered();
     if lit {
@@ -735,7 +747,7 @@ pub fn icon_button(ui: &mut egui::Ui, symbol: Icon, tooltip: &str, on: bool) -> 
 }
 
 /// Кнопка «Смотреть» (6.2, 7.4): неактивная — синяя рамка, активная («Смотрю») — синяя заливка.
-pub fn watch_button(ui: &mut egui::Ui, watching: bool) -> egui::Response {
+pub(crate) fn watch_button(ui: &mut egui::Ui, watching: bool) -> egui::Response {
     let text = if watching { "Смотрю" } else { "Смотреть" };
     let color = if watching { theme::INK_ON_BLUE } else { theme::BLUE_TEXT };
     let galley = ui
@@ -769,7 +781,7 @@ pub fn watch_button(ui: &mut egui::Ui, watching: bool) -> egui::Response {
 
 /// Галочка поповера устройств: квадрат 18 px с рамкой, поставленная — слоновая кость с тёмной
 /// галочкой; текст 13 px. Возвращает, нажата ли строка; неактивная нажатий не даёт.
-pub fn checkbox(ui: &mut egui::Ui, checked: bool, text: &str, enabled: bool) -> bool {
+pub(crate) fn checkbox(ui: &mut egui::Ui, checked: bool, text: &str, enabled: bool) -> bool {
     let mut clicked = false;
     ui.add_enabled_ui(enabled, |ui| {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());

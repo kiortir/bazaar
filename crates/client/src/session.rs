@@ -104,7 +104,9 @@ use crate::audio::tract::MicTract;
 pub struct WarmMic {
     /// Устройство тракта; `None` — системное по умолчанию.
     pub device: Option<String>,
-    pub tract: MicTract,
+    /// Тракт строится и греется в лобби, читается сессией (конструирование —
+    /// `LobbyAudio::take_tract`).
+    pub(crate) tract: MicTract,
 }
 
 /// Как сессия говорит с окном.

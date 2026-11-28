@@ -25,7 +25,7 @@ use crate::ui::widgets::frame_level;
 
 /// Выбор устройств участника. `None` — системное устройство по умолчанию.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DeviceChoice {
+pub(crate) struct DeviceChoice {
     pub microphone: Option<String>,
     pub output: Option<String>,
 }
@@ -33,7 +33,7 @@ pub struct DeviceChoice {
 impl DeviceChoice {
     /// Оставляет в выборе только устройства из списков: выбранного, которого в списках
     /// больше нет, не бывает — выбор сбрасывается на системное. Пустой выбор не меняется.
-    pub fn retain(&mut self, microphones: &[Device], outputs: &[Device]) {
+    pub(crate) fn retain(&mut self, microphones: &[Device], outputs: &[Device]) {
         let listed = |devices: &[Device], id: &Option<String>| {
             id.as_deref()
                 .is_some_and(|id| devices.iter().any(|device| device.id == id))
@@ -53,14 +53,14 @@ const LEVEL_DECAY: f32 = 0.01;
 /// Накопитель уровня микрофона: уровень последнего громкого кадра, между кадрами
 /// линейно затухает — индикатор живой, а не мигает.
 #[derive(Default)]
-pub struct LevelMeter {
+pub(crate) struct LevelMeter {
     level: f32,
 }
 
 impl LevelMeter {
     /// Учитывает кадр и возвращает текущий уровень. Громкий кадр поднимает уровень сразу,
     /// тишина (и пустой срез — когда кадров не было) даёт линейное затухание.
-    pub fn push(&mut self, samples: &[i16]) -> f32 {
+    pub(crate) fn push(&mut self, samples: &[i16]) -> f32 {
         let fresh = frame_level(samples);
         self.level = if fresh >= self.level {
             fresh
@@ -72,7 +72,7 @@ impl LevelMeter {
 
     /// Текущий уровень 0…1.
     #[must_use]
-    pub fn level(&self) -> f32 {
+    pub(crate) fn level(&self) -> f32 {
         self.level
     }
 }
@@ -101,7 +101,7 @@ const MAX_DEAD_REQUESTS: u32 = 3;
 /// фоновым потоком, ответ читается в `poll_devices`.
 pub struct LobbyAudio {
     /// Выбор устройств: селекты лобби читают его, `select_*` пишет.
-    pub choice: DeviceChoice,
+    pub(crate) choice: DeviceChoice,
     /// Платформенное аудио; `None` — не открылось, устройства пусты, вывод не переключается.
     audio: Option<Arc<PlatformAudio>>,
     /// Кэш списков устройств — последний ответ фонового запроса.

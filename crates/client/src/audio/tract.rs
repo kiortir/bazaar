@@ -63,7 +63,7 @@ enum Control {
 /// переживает и «выключение» микрофона, и вход в комнату (передача лобби → сессия). Об ошибках
 /// (захват не открылся, устройство исчезло на ходу, источник закрылся) сообщает в `failures`,
 /// после чего тракт надо считать остановленным.
-pub struct MicTract {
+pub(crate) struct MicTract {
     control: UnboundedSender<Control>,
     /// Приёмники обработанных кадров (запись). Мёртвые убираются при отправке.
     taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
@@ -75,7 +75,7 @@ impl MicTract {
     /// конвейера. Захват открывается до возврата: не открылся — `Err`, публикация не
     /// начинается. `enhanced_failures` — причины недоступности улучшенного шумоподавления:
     /// тракт при них продолжает работать на `RNNoise`.
-    pub fn start(
+    pub(crate) fn start(
         device: Option<String>,
         enhanced_noise_suppression: bool,
         failures: UnboundedSender<String>,
@@ -115,18 +115,18 @@ impl MicTract {
     }
 
     /// Источник для `LocalAudioTrack::create_audio_track`.
-    pub fn rtc_source(&self) -> RtcAudioSource {
+    pub(crate) fn rtc_source(&self) -> RtcAudioSource {
         RtcAudioSource::Native(self.source.clone())
     }
 
     /// Переключатель улучшенного шумоподавления: действует на очередной кадр.
-    pub fn set_enhanced_noise_suppression(&self, on: bool) {
+    pub(crate) fn set_enhanced_noise_suppression(&self, on: bool) {
         let _ = self.control.send(Control::SetEnhancedNoiseSuppression(on));
     }
 
     /// Переключение устройства при идущей публикации: захват перезапускается, источник
     /// и трек не меняются. Не открылось — ошибка уйдёт в `failures`, тракт остановится.
-    pub fn switch_device(&self, device: Option<String>) {
+    pub(crate) fn switch_device(&self, device: Option<String>) {
         let _ = self.control.send(Control::SwitchDevice(device));
     }
 
@@ -134,7 +134,7 @@ impl MicTract {
     /// сессия на входе в комнату) отказы видит новый владелец — его машина восстановления
     /// (снятие публикации, уведомление, новый тракт на следующем включении) срабатывает.
     /// Ошибка отправки — задача тракта уже мертва: тракт надо считать остановленным.
-    pub fn rewire_failures(
+    pub(crate) fn rewire_failures(
         &self,
         failures: UnboundedSender<String>,
         enhanced_failures: UnboundedSender<String>,
@@ -149,7 +149,7 @@ impl MicTract {
 
     /// Приёмник обработанных кадров для записи. Вызывается один раз на публикацию;
     /// отвалить подписку можно, только бросив приёмник — тракт сам уберёт мёртвый канал.
-    pub fn add_tap(&self) -> std::sync::mpsc::Receiver<Vec<i16>> {
+    pub(crate) fn add_tap(&self) -> std::sync::mpsc::Receiver<Vec<i16>> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.taps.lock().expect("мьютокс тапов не отравлен").push(tx);
         rx
