@@ -16,16 +16,30 @@ use crate::share::cursor::{CursorState, CursorView};
 use crate::share::view::{LatestFrame, ScreenTarget};
 use crate::ui::screens::room::dialogs::DialogAction;
 use crate::ui::screens::room::pickers::SourcePicker;
-use crate::ui::screens::room::texture::{ScreenTexture, paint_cursor};
+use crate::ui::screens::room::texture::{ScreenTexture, ScreenView, clamp_offset, paint_cursor};
 use crate::ui::screens::shell::{self, Occupant, ShellAction};
 use crate::ui::theme;
 use crate::ui::widgets::{self, Icon, Tone};
+
+/// Режим показа чужого экрана (V4): «Вписать» — по правилам шага 8; «100 %» —
+/// натуральный размер (один тексель — один пиксель устройства) с прокруткой.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Zoom {
+    /// Кадр вписывается в область, не помещающийся уменьшается (V1, V2).
+    #[default]
+    Fitted,
+    /// Один тексель — один пиксель устройства; прокрутка и перетаскивание.
+    Actual,
+}
 
 /// Идентификатор панели управления.
 const DOCK_ID: &str = "room-dock";
 const RECONNECTING: &str = "Связь с комнатой потеряна. Переподключение…";
 const DEVICES_HINT: &str = "Устройства";
 const STARTING_HINT: &str = "Показ вот-вот начнётся";
+/// Переключатель «Вписать / 100 %» (V4): подпись показывает режим, в который переходим.
+const ZOOM_IN_BUTTON: &str = "100 %";
+const ZOOM_FIT_BUTTON: &str = "Вписать";
 /// Комната без участников: подпись в основной области вместо тёмного прямоугольника.
 const NO_ONE: &str = "В комнате пока никого нет";
 
@@ -104,6 +118,12 @@ pub struct Room {
     pub watching: Option<String>,
     /// Имя того, чей экран смотрят: остаётся в шапке, когда показывающий вышел из комнаты.
     pub watched_name: Option<String>,
+    /// Режим показа чужого экрана: «Вписать» или «100 %» (V4). Настройка сессии
+    /// просмотра: смена показа и выход из комнаты возвращают «Вписать».
+    pub zoom: Zoom,
+    /// Смещение прокрутки в режиме 100 %: угол кадра относительно угла области, поинты.
+    /// `None` — центр кадра в окне (вход в режим, новый показ).
+    pub scroll: Option<egui::Vec2>,
     /// Экран выбранного участника не принимается: имя и причина (раздел 8).
     pub screen_error: Option<(String, String)>,
     pub picker: SourcePicker,
@@ -140,6 +160,8 @@ impl Room {
             sharing: Sharing::Idle,
             watching: None,
             watched_name: None,
+            zoom: Zoom::default(),
+            scroll: None,
             screen_error: None,
             picker: SourcePicker::default(),
             chrome: shell::Chrome::default(),
@@ -177,7 +199,8 @@ impl Room {
     }
 
     /// Смена выбора просмотра: кадр прежнего экрана и его отказ не должны остаться на месте
-    /// нового; имя показывающего запоминается для шапки.
+    /// нового; имя показывающего запоминается для шапки. Режим «100 %» и прокрутка
+    /// сбрасываются: новый показ начинается «Вписать» (V4).
     pub fn watching_changed(&mut self, identity: Option<String>) {
         if self.watching == identity {
             return;
@@ -185,6 +208,8 @@ impl Room {
         self.screen.clear();
         self.media.screen.set(None);
         self.screen_error = None;
+        self.zoom = Zoom::default();
+        self.scroll = None;
         if let Some(row) = self
             .participants
             .iter()
@@ -727,6 +752,16 @@ fn header(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
                 state.people = Some(!people_open);
             }
             if watched.is_some() {
+                // Переключатель «Вписать / 100 %» (V4): состояние — свойство сессии
+                // просмотра, как выбор панели участников, — меняется без действия окна.
+                let (label, next) = match state.zoom {
+                    Zoom::Fitted => (ZOOM_IN_BUTTON, Zoom::Actual),
+                    Zoom::Actual => (ZOOM_FIT_BUTTON, Zoom::Fitted),
+                };
+                if small_button(ui, label).clicked() {
+                    state.zoom = next;
+                    state.scroll = None;
+                }
                 if small_button(ui, "Перестать смотреть").clicked() {
                     actions.push(RoomAction::Watch(None));
                 }
@@ -799,28 +834,62 @@ fn main_area(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>)
             );
         }
         Content::OwnPreview => {
-            let _ = state.preview.show(ui, area, &state.media.preview_target);
+            let _ = state
+                .preview
+                .show(ui, area, &state.media.preview_target, ScreenView::Fitted);
         }
         Content::Tiles => tiles_area(ui, state, area, actions),
     }
     banner(ui, state, area);
 }
 
-/// Чужой экран (V1, V2): кадр по пиксельной сетке и курсор отдельным слоем поверх него.
+/// Чужой экран (V1, V2, V4): кадр по пиксельной сетке либо натурального размера
+/// с прокруткой, курсор отдельным слоем поверх него — только в пределах области.
 fn show_screen(ui: &mut egui::Ui, state: &mut Room, area: egui::Rect) {
-    if let Some(rect) = state.screen.show(ui, area, &state.media.screen) {
+    let pp = ui.ctx().pixels_per_point();
+    if matches!(state.zoom, Zoom::Actual) {
+        scroll_screen(ui, state, area, pp);
+    }
+    let view = match (&state.zoom, state.scroll.as_mut()) {
+        (Zoom::Actual, Some(offset)) => ScreenView::Actual(offset),
+        // Прокрутки ещё нет — кадра нет и в области плитки; вписанный вид безопасен.
+        _ => ScreenView::Fitted,
+    };
+    if let Some(rect) = state.screen.show(ui, area, &state.media.screen, view) {
         state
             .cursor_view
             .observe(state.watching.as_deref(), &state.media.cursor);
         if let Some((x, y)) = state.cursor_view.tick(Instant::now()) {
-            let pp = ui.ctx().pixels_per_point();
+            let painter = ui.painter().clone().with_clip_rect(area);
             paint_cursor(
-                ui,
+                &painter,
                 egui::pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height()),
                 pp,
             );
         }
     }
+}
+
+/// Прокрутка режима 100 % (V4): перетаскивание и колесо двигают кадр (Shift+колесо —
+/// по горизонтали, как в egui); без истории прокрутки кадр встаёт центром в окно.
+/// За края кадра выйти нельзя.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "стороны кадра в поинтах: размеры кадров заведомо в пределах точности f32, дробный хвост пикселя не значим"
+)]
+fn scroll_screen(ui: &mut egui::Ui, state: &mut Room, area: egui::Rect, pixels_per_point: f32) {
+    let Some(source) = state.screen.size() else {
+        return;
+    };
+    let frame = egui::vec2(source.0 as f32 / pixels_per_point, source.1 as f32 / pixels_per_point);
+    let mut offset = state
+        .scroll
+        .unwrap_or_else(|| egui::vec2((area.width() - frame.x) * 0.5, (area.height() - frame.y) * 0.5));
+    let response = ui.allocate_rect(area, egui::Sense::drag());
+    offset += response.drag_delta();
+    offset += ui.input(|input| input.smooth_scroll_delta);
+    clamp_offset(&mut offset, area, frame);
+    state.scroll = Some(offset);
 }
 
 /// Сообщение вместо содержимого основной области (раздел 8).

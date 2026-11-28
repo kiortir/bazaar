@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kiotalk_core::screen::{self, FRAMES_PER_SEC, MAX_BITRATE};
+use kiotalk_core::screen::{self, FRAMES_PER_SEC, MAX_BITRATE, MOTION_FRAMES_PER_SEC};
 use livekit::{
     Room,
     options::{TrackPublishOptions, VideoCodec, VideoEncoding},
@@ -267,8 +267,10 @@ impl ScreenShare {
     }
 }
 
-/// Параметры публикации экрана: источник «экран», без симулкаста, 10 кадров в секунду
-/// и потолок 10 Мбит/с. При нехватке канала SDK держит разрешение, а не частоту кадров.
+/// Параметры публикации экрана: источник «экран», без симулкаста, потолок темпа
+/// движения (V5) и потолок 10 Мбит/с. `max_framerate` — потолок, а не цель: кодировщик
+/// кодирует то, что приходит из цикла захвата. При нехватке канала SDK держит
+/// разрешение, а не частоту кадров.
 fn publish_options(codec: VideoCodec) -> TrackPublishOptions {
     TrackPublishOptions {
         source: TrackSource::Screenshare,
@@ -276,7 +278,7 @@ fn publish_options(codec: VideoCodec) -> TrackPublishOptions {
         simulcast: false,
         video_encoding: Some(VideoEncoding {
             max_bitrate: MAX_BITRATE,
-            max_framerate: f64::from(FRAMES_PER_SEC),
+            max_framerate: f64::from(MOTION_FRAMES_PER_SEC),
         }),
         ..Default::default()
     }
@@ -481,8 +483,9 @@ fn capture_loop(
         height: size as u32,
     });
 
-    // Дальше — ровно `FRAMES_PER_SEC` кадров в секунду, пока показ не остановят.
-    let period = Duration::from_secs(1) / FRAMES_PER_SEC;
+    // Дальше — темп цикла по движению (V5): в покое `FRAMES_PER_SEC`, при движении
+    // `MOTION_FRAMES_PER_SEC`, пока показ не остановят.
+    let mut period = pacing_period(0);
     let mut next = Instant::now();
     // Сторож кадров: показ без кадров — не показ. Ошибками он не счётется (захватчик бывает
     // жив, а кадров не даёт), поэтому сравнивается число выданных кадров.
@@ -491,6 +494,8 @@ fn capture_loop(
     // Время последнего НОВОГО кадра захватчика: по нему статичный показ повторяет
     // последний кадр, чтобы кодировщик всегда мог выдать ключевой.
     let mut last_new_frame_at = Instant::now();
+    // Подряд идущие тики с новым кадром: непрерывное изменение содержимого (движение).
+    let mut motion_streak = 0u32;
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -503,38 +508,74 @@ fn capture_loop(
         }
         capturer.capture_frame();
         let frames = seen.frames.load(Ordering::Relaxed);
-        if frames != seen_frames {
+        if frames == seen_frames {
+            // Первый тик без нового кадра — движение кончилось: сразу в покой.
+            motion_streak = 0;
+            if progress.elapsed() > NO_FRAME_LOG_AFTER {
+                log::warn!(
+                    "показ идёт без кадров уже {} с: {}",
+                    NO_FRAME_LOG_AFTER.as_secs(),
+                    SOURCE_GONE
+                );
+                progress = Instant::now();
+            }
+        } else {
             seen_frames = frames;
             progress = Instant::now();
             last_new_frame_at = Instant::now();
-        } else if progress.elapsed() > NO_FRAME_LOG_AFTER {
-            log::warn!(
-                "показ идёт без кадров уже {} с: {}",
-                NO_FRAME_LOG_AFTER.as_secs(),
-                SOURCE_GONE
+            motion_streak = motion_streak.saturating_add(1);
+        }
+        let new_period = pacing_period(motion_streak);
+        if new_period != period {
+            period = new_period;
+            log::debug!(
+                "темп показа: {} кадров/с",
+                Duration::from_secs(1).as_secs_f32() / period.as_secs_f32()
             );
-            progress = Instant::now();
         }
-        // Статичный показ: последний кадр повторяется в трек с низким темпом, чтобы запрос
-        // ключевого кадра от зрителя был выполнен. Повтор не считается новым кадром: сторож
-        // должен видеть остановку захватчика.
-        if last_new_frame_at.elapsed() >= REPEAT_FRAME_AFTER {
-            let snapshot = last.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            if let (Some(source), Some(frame)) = (slot.get(), snapshot) {
-                source.capture_frame(&VideoFrame {
-                    rotation: VideoRotation::VideoRotation0,
-                    timestamp_us: 0,
-                    frame_metadata: None,
-                    buffer: frame.buffer(),
-                });
-                last_new_frame_at = Instant::now();
-            }
-        }
+        repeat_if_static(&mut last_new_frame_at, &last, slot);
         // Отставший цикл не наверстывает упущенное: следующий кадр идёт через полный период.
         next = next.max(Instant::now()) + period;
         if !sleep_until(stop, next) {
             return;
         }
+    }
+}
+
+/// Статичный показ: последний кадр повторяется в трек с низким темпом, чтобы запрос
+/// ключевого кадра от зрителя был выполнен. Повтор не считается новым кадром: сторож
+/// должен видеть остановку захватчика.
+fn repeat_if_static(
+    last_new_frame_at: &mut Instant,
+    last: &Mutex<Option<LastFrame>>,
+    slot: &OnceLock<NativeVideoSource>,
+) {
+    if last_new_frame_at.elapsed() < REPEAT_FRAME_AFTER {
+        return;
+    }
+    let snapshot = last.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let (Some(source), Some(frame)) = (slot.get(), snapshot) {
+        source.capture_frame(&VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us: 0,
+            frame_metadata: None,
+            buffer: frame.buffer(),
+        });
+        *last_new_frame_at = Instant::now();
+    }
+}
+
+/// Подряд идущие тики с новым кадром, после которых цикл считается движущимся
+/// (спека V5): ≈300 мс непрерывного изменения при базовом темпе.
+const MOTION_STREAK: u32 = 3;
+
+/// Период цикла захвата по счётчику движения (V5): в покое — по `FRAMES_PER_SEC`,
+/// после `MOTION_STREAK` тиков с новыми кадрами подряд — по `MOTION_FRAMES_PER_SEC`.
+fn pacing_period(motion_streak: u32) -> Duration {
+    if motion_streak >= MOTION_STREAK {
+        Duration::from_secs(1) / MOTION_FRAMES_PER_SEC
+    } else {
+        Duration::from_secs(1) / FRAMES_PER_SEC
     }
 }
 
@@ -794,7 +835,25 @@ mod tests {
         assert!(!options.simulcast);
         let encoding = options.video_encoding.expect("поток задан явно");
         assert_eq!(encoding.max_bitrate, 10_000_000);
-        assert_eq!(encoding.max_framerate, 10.0);
+        // Потолок — темп движения (V5): кодировщик кодирует то, что приходит.
+        assert_eq!(encoding.max_framerate, 15.0);
+    }
+
+    #[test]
+    fn pacing_stays_at_rest_until_the_motion_streak() {
+        // В покое и в начале движения темп базовый; после трёх тиков подряд с новыми
+        // кадрами — темп движения. Сброс в покой делает сам цикл: первый тик без
+        // нового кадра обнуляет счётчик, и темп возвращается к базовому.
+        assert_eq!(pacing_period(0), Duration::from_millis(100));
+        assert_eq!(pacing_period(MOTION_STREAK - 1), Duration::from_millis(100));
+        assert_eq!(
+            pacing_period(MOTION_STREAK),
+            Duration::from_secs(1) / MOTION_FRAMES_PER_SEC
+        );
+        assert_eq!(
+            pacing_period(MOTION_STREAK + 10),
+            Duration::from_secs(1) / MOTION_FRAMES_PER_SEC
+        );
     }
 
     #[test]

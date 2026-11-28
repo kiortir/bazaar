@@ -6,7 +6,7 @@ use kiotalk_client::session::{Device, ParticipantRow};
 use kiotalk_client::share::capture::{CaptureKind, CaptureTarget};
 use kiotalk_client::ui::screens::room::dialogs::{self, Devices, ExitQuestion};
 use kiotalk_client::ui::screens::room::pickers::{self, SourcePicker};
-use kiotalk_client::ui::screens::room::{self, Room, RoomMedia};
+use kiotalk_client::ui::screens::room::{self, Room, RoomMedia, Zoom};
 
 /// Участник комнаты — копия фикстур `mod tests` экрана («почему»: тестовые
 /// хелперы экрана наружу не видны, дублирование фикстур принято
@@ -120,6 +120,22 @@ fn room_screen_share_active_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     Box::new(move |ui| draw_room(ui, &mut state, &mut warmup))
 }
 
+/// Смотрю экран Анны в режиме «100 %» (V4): кадр 1920×1080 натурального размера,
+/// вставлен центром — края срезаны областью; в шапке «Вписать». Прокрутка в сцене
+/// не вводится: смещение без истории — центр кадра, курсорных сэмплов нет.
+// «почему»: состояние вынесено из замыкания — как у `room_screen_share_active`;
+// кадр кладётся в очередь один раз и не меняется между кадрами.
+fn room_screen_zoomed_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
+    let mut state = room_state();
+    state.participants = vec![me(), anna()];
+    state.watching = Some("a".into());
+    state.watched_name = Some("Анна".into());
+    state.zoom = Zoom::Actual;
+    load_screen(&mut state);
+    let mut warmup = true;
+    Box::new(move |ui| draw_room(ui, &mut state, &mut warmup))
+}
+
 /// Монитор — копия фикстур `mod tests` пикера.
 fn monitor() -> CaptureTarget {
     CaptureTarget {
@@ -212,6 +228,11 @@ pub fn inventory() -> Vec<Scene> {
         Scene {
             name: "room_screen_share_active",
             ui: room_screen_share_active_ui,
+            allowed_overlaps: &[],
+        },
+        Scene {
+            name: "room_screen_zoomed",
+            ui: room_screen_zoomed_ui,
             allowed_overlaps: &[],
         },
         Scene {
