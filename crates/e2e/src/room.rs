@@ -45,11 +45,13 @@ impl Member {
         };
         // Handle не держится — как в окне (`app/actions.rs`): конец приходит событием.
         // Номер встречи 0: у приёмки одна сессия на клиента, тег ни с чем не путается.
+        // Тёплого тракта и платформенного аудио нет (`None, None`): у приёмки нет лобби.
         drop(session::spawn(
             target.clone(),
             name.to_string(),
             microphone_on,
             false,
+            None,
             None,
             sink,
             commands_rx,

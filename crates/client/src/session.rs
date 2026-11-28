@@ -96,6 +96,17 @@ pub struct JoinParams {
     pub key: Vec<u8>,
 }
 
+use crate::audio::tract::MicTract;
+
+/// Живой тракт микрофона, переданный лобби сессии на входе в комнату: устройство, на котором
+/// он стоит, и сам тракт. Сессия публикует его без старта захвата — прогрев лобби (захват,
+/// обработка, сошедшиеся автогейн и `DFN`) переиспользуется.
+pub struct WarmMic {
+    /// Устройство тракта; `None` — системное по умолчанию.
+    pub device: Option<String>,
+    pub tract: MicTract,
+}
+
 /// Как сессия говорит с окном.
 pub struct SessionSink {
     pub events: mpsc::UnboundedSender<UiEvent>,
@@ -296,6 +307,8 @@ pub enum UiEvent {
 /// им по `Arc` и не роняет — teardown инстанса отключает аудиоподсистему целиком.
 /// `session` — номер встречи: конечные события (`Left`, `JoinFailed`) несут его, чтобы
 /// окно отбрасывало запоздалые концы прежней встречи.
+/// `warm` — тёплый тракт из лобби; при отказе входа он роняется вместе с задачей — лобби
+/// после отказа строит свой тракт заново.
 #[expect(
     clippy::too_many_arguments,
     reason = "стартовая задача сессии собирает разрозненные параметры запуска; сворачивать их в struct — отдельный шаг"
@@ -306,6 +319,7 @@ pub fn spawn(
     name: String,
     microphone_on: bool,
     enhanced_noise_suppression_on: bool,
+    warm: Option<WarmMic>,
     audio: Option<Arc<PlatformAudio>>,
     sink: SessionSink,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
@@ -360,6 +374,7 @@ pub fn spawn(
             &target,
             microphone_on,
             enhanced_noise_suppression_on,
+            warm,
             audio,
             sink,
             commands,
