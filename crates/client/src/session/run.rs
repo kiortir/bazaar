@@ -34,7 +34,7 @@ use super::{
     ANNOUNCE, ANNOUNCE_FLUSH, AUDIO_UNAVAILABLE, CHOICE_GRACE, CLOSE_TIMEOUT, CONNECTION_CONNECTED, CONNECTION_LOST,
     CURSOR_REPAINT, DEVICES_REFRESH, Device, JoinParams, LEVEL_TICK, MICROPHONE_UNAVAILABLE, ParticipantRow,
     RECORD_STOP_TIMEOUT, RecordingState, SHARE_STOP_TIMEOUT, SOURCE_GONE_NOTICE, SOURCES_TIMEOUT,
-    SOURCES_TIMEOUT_NOTICE, SessionCommand, SessionSink, Sharing, Target, UiEvent, WATCH_STALL,
+    SOURCES_TIMEOUT_NOTICE, SessionCommand, SessionSink, Sharing, Target, UiEvent, WATCH_STALL, WarmMic,
 };
 
 /// Подключается к комнате и обслуживает встречу, пока не случится `End`.
@@ -51,6 +51,7 @@ pub(crate) async fn run(
     target: &Target,
     microphone_on: bool,
     enhanced_noise_suppression_on: bool,
+    warm: Option<WarmMic>,
     audio: Option<std::sync::Arc<PlatformAudio>>,
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
@@ -101,8 +102,15 @@ pub(crate) async fn run(
     // Публикуется только включённый микрофон: иначе вход делал две лишние переговорки —
     // публикацию с немедленным снятием, на которых ломался ранний показ экрана.
     let mut published: Option<TrackSid> = None;
-    let mut microphone: Option<String> = None;
-    let mut tract: Option<MicTract> = None;
+    // Тёплый тракт из лобби: захват и обработка уже идут. Устройство сессии — устройство
+    // тракта: выбор в комнате совпадает с выбором приложения, и пришедшее после входа
+    // `SelectMicrophone` не перезапускает захват заново.
+    let (warm_device, warm_tract) = match warm {
+        Some(WarmMic { device, tract }) => (device, Some(tract)),
+        None => (None, None),
+    };
+    let mut microphone: Option<String> = warm_device;
+    let mut tract: Option<MicTract> = warm_tract;
     let mut enhanced_noise_suppression = enhanced_noise_suppression_on;
     // Уровень своего микрофона: тап обработанных кадров тракта и накопитель уровня.
     let mut level_tap: Option<std::sync::mpsc::Receiver<Vec<i16>>> = None;
@@ -599,11 +607,15 @@ pub(crate) async fn run(
                     }
                     SessionCommand::SelectMicrophone(id) => {
                         // Выбор запоминается даже при выключенном микрофоне: включение стартует
-                        // тракт на выбранном устройстве. С трактом — перезапуск захвата на ходу.
-                        if let Some(tract) = &tract {
-                            tract.switch_device(Some(id.clone()));
+                        // тракт на выбранном устройстве. Тот же идентификатор — захват не
+                        // перезапускается: комната слала выбор приложения сразу после входа,
+                        // устройство тракта уже то же.
+                        if microphone.as_deref() != Some(id.as_str()) {
+                            if let Some(tract) = &tract {
+                                tract.switch_device(Some(id.clone()));
+                            }
+                            microphone = Some(id);
                         }
-                        microphone = Some(id);
                         // Списки прийдут из фоновой задачи: петля в ADM не встаёт.
                         request_devices!();
                     }

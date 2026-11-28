@@ -6,9 +6,9 @@
 //! нельзя — при уничтожении инстанса livekit отключает аудиоподсистему целиком, и
 //! следующий синхронный запрос устройств зависает навсегда (инцидент 2026-11-27,
 //! «вис при выходе из комнаты»). Тракт микрофона лобби — без публикации: нужен только
-//! ради тапа обработанных кадров для индикатора; на входе в комнату он останавливается
-//! (`stop_tract`), а выбор устройств (`DeviceChoice`) живёт, пока открыто приложение,
-//! и в `config.toml` не пишется (решение 10).
+//! ради тапа обработанных кадров для индикатора; на входе в комнату он передаётся сессии
+//! живым (`take_tract`) — прогрев переиспользуется, а выбор устройств (`DeviceChoice`)
+//! живёт, пока открыто приложение, и в `config.toml` не пишется (решение 10).
 
 use std::sync::{
     Arc,
@@ -20,7 +20,7 @@ use livekit::prelude::{PlatformAudio, PlayoutDeviceId};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::audio::tract::MicTract;
-use crate::session::Device;
+use crate::session::{Device, WarmMic};
 use crate::ui::widgets::frame_level;
 
 /// Выбор устройств участника. `None` — системное устройство по умолчанию.
@@ -177,13 +177,28 @@ impl LobbyAudio {
         }
     }
 
-    /// Останавливает тракт лобби (на входе в комнату): захват и тап уходят, платформенное
-    /// аудио остаётся — им пользуется сессия.
-    pub fn stop_tract(&mut self) {
-        self.tract = None;
+    /// Отдаёт живой тракт с устройством, на котором он стоит (передача сессии на входе
+    /// в комнату), и закрывает индикатор: тап и метр следуют за трактом, лобби уходит.
+    /// Мёртвый или не стартовавший тракт роняется здесь — сессия откроет свой.
+    pub fn take_tract(&mut self) -> Option<WarmMic> {
+        let alive = self.alive.load(Ordering::Relaxed);
+        let tract = self.tract.take();
+        // Тап и метр следуют за трактом: их место — в сессии.
         self.tap = None;
-        self.alive = Arc::new(AtomicBool::new(true));
         self.meter = LevelMeter::default();
+        // Свежий флаг на следующий запуск: запоздалый отказ переданного тракта сбрасывает
+        // свой флаг, а не флаг нового.
+        self.alive = Arc::new(AtomicBool::new(true));
+        match (alive, tract) {
+            (true, Some(tract)) => Some(WarmMic {
+                device: self.choice.microphone.clone(),
+                tract,
+            }),
+            (_, tract) => {
+                drop(tract);
+                None
+            }
+        }
     }
 
     /// Общее платформенное аудио для сессии комнаты: клон `Arc`, подсистема не роняется.
@@ -449,6 +464,14 @@ mod tests {
         audio.select_output(None);
         assert_eq!(audio.choice.output.as_deref(), None);
         assert_eq!(audio.output_error(), None, "сброс чистит причину");
+    }
+
+    #[test]
+    fn taking_the_tract_without_one_hands_over_nothing() {
+        // Микрофон выключен (`start(false, …)`): тракта нет — передавать нечего, индикатор чист.
+        let mut audio = LobbyAudio::start(false, false, None);
+        assert!(audio.take_tract().is_none());
+        assert_eq!(audio.poll_level(), 0.0);
     }
 
     #[test]

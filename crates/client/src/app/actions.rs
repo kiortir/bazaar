@@ -21,8 +21,8 @@ use crate::ui::screens::servers::{Servers, ServersAction, Status};
 use super::{App, EXIT_GRACE, Screen, ServerView};
 
 impl App {
-    /// Вход в комнату из лобби (8.6): лобби останавливает тракт и опрос, сессия берёт
-    /// токен и подключается; комната откроется с `UiEvent::Connected`.
+    /// Вход в комнату из лобби (8.6): лобби передаёт сессии тёплый тракт и останавливает
+    /// опрос, сессия берёт токен и подключается; комната откроется с `UiEvent::Connected`.
     pub(crate) fn join_room(&mut self) {
         let Screen::Server(state) = &mut self.screen else {
             return;
@@ -43,14 +43,13 @@ impl App {
         // Новая встреча — новый номер: её конечные события отличимы от поздних концов прежних.
         self.session_seq += 1;
         let session = self.session_seq;
-        // Тракт лобби останавливается — микрофон комнаты откроет свой. Платформенное аудио
-        // не роняется (одно на приложение, см. `App::shared_audio`): сессия пользуется им
-        // по `Arc` — teardown инстанса отключает подсистему целиком, и лобби виснет
-        // на следующем запросе устройств (инцидент 2026-11-27).
+        // Тёплый тракт лобби уходит сессии живым: публикация переиспользует его без старта
+        // захвата. Платформенное аудио не роняется (одно на приложение, см.
+        // `App::shared_audio`): сессия пользуется им по `Arc` — teardown инстанса отключает
+        // подсистему целиком, и лобби виснет на следующем запросе устройств (инцидент
+        // 2026-11-27).
         let audio = lobby.audio.as_ref().and_then(LobbyAudio::audio);
-        if let Some(lobby_audio) = lobby.audio.as_mut() {
-            lobby_audio.stop_tract();
-        }
+        let warm = lobby.audio.as_mut().and_then(LobbyAudio::take_tract);
         let target = Target {
             link: state.link.clone(),
             server_name: state.info.server.name.clone(),
@@ -80,6 +79,7 @@ impl App {
             self.settings.name.clone(),
             self.settings.microphone_on,
             self.settings.enhanced_noise_suppression_on,
+            warm,
             audio,
             sink,
             receiver,
