@@ -42,9 +42,15 @@ windows-sys = { version = "0.61", features = ["Win32_System_Com", "Win32_Media_A
 
 [dev-dependencies]
 proptest.workspace = true
+# Бенчи горячих путей аудио (OPEN_WORK, «Инструментальные практики»).
+criterion.workspace = true
 # Офскрин-харнесс визуальной приёмки (спека 2026-11-27): рендер в память через wgpu,
 # снапшот-сравнение с эталоном. Версия — та же, что egui/eframe 0.37.
 egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
+
+[[bench]]
+name = "audio"
+harness = false
 
 # cargo-machete не видит использование deep_filter: его lib-цель называется `df`
 # (`use df::tract::…` в dfn.rs), а не deep_filter.

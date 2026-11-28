@@ -343,7 +343,7 @@ const GATE_RELEASE_FRAMES: f32 = 40.0;
 
 /// Кадр через `RNNoise`. Выключателя нет — `RNNoise` работает всегда. Второй элемент — вероятность
 /// речи от фильтра для гейта A5.
-pub(crate) fn process_frame(frame: &[i16; 480], denoise: &mut DenoiseState<'static>) -> (Vec<i16>, f32) {
+pub fn process_frame(frame: &[i16; 480], denoise: &mut DenoiseState<'static>) -> (Vec<i16>, f32) {
     let input: [f32; 480] = frame.map(pcm_f32);
     let mut output = [0f32; 480];
     let prob = denoise.process_frame(&mut output, &input);

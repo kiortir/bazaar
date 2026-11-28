@@ -153,7 +153,7 @@ const RATE: u32 = 48_000;
 
 /// Отсчёты пакета в моно [-1.0, 1.0]: каналы усредняются, float32 и int16 распознаются
 /// по формату микширования.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, bench))]
 #[expect(
     clippy::unwrap_used,
     reason = "чанк из `chunks_exact(4)`/`chunks_exact(2)` заведомо ровно нужной длины: `try_into` в массив не может отказать"
@@ -190,21 +190,22 @@ fn packet_samples(bytes: &[u8], channels: u32, float: bool) -> Vec<f64> {
 }
 
 /// Дотягивает поток до 48 кГц линейной интерполяцией и переводит в i16.
-#[cfg(any(windows, test))]
-struct Resampler {
+#[cfg(any(windows, test, bench))]
+pub struct Resampler {
     /// Доля интервала между входными отсчётами, где стоит следующий выходной.
     pos: f64,
     /// Предыдущий входной отсчёт: левая точка интерполяции.
     prev: f64,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, bench))]
 impl Resampler {
-    fn new() -> Self {
+    #[must_use]
+    pub fn new() -> Self {
         Self { pos: 0.0, prev: 0.0 }
     }
 
-    fn push(&mut self, input: &[f64], rate: u32, out: &mut Vec<i16>) {
+    pub fn push(&mut self, input: &[f64], rate: u32, out: &mut Vec<i16>) {
         if rate == RATE {
             out.extend(input.iter().map(|&sample| to_i16(sample)));
             self.pos = 0.0;
@@ -225,7 +226,13 @@ impl Resampler {
     }
 }
 
-#[cfg(any(windows, test))]
+impl Default for Resampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(windows, test, bench))]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "отсчёты PCM: `clamp(-1.0, 1.0)` перед округлением гарантирует |значение| ≤ 32767 — в i16 помещается по замыслу"
