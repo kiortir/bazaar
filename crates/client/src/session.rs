@@ -127,7 +127,7 @@ pub struct SessionSink {
 }
 
 /// Команда сессии. Окно отправляет её после `UiEvent::Connected`.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum SessionCommand {
     /// Включает или выключает микрофон: публикация трека ставится или снимается.
     SetMicrophone(bool),

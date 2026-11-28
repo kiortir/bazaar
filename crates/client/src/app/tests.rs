@@ -1,131 +1,23 @@
 //! Тесты машины состояний окна: события сессии, действия экранов, закрытие.
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
+use super::testkit::{SERVICE, URL, app, app_at_launch, app_in_lobby, lookup, me, participants, room, server};
 use super::*;
-use crate::api::{ApiParticipant, RoomInfo, ServerBrief};
-use crate::audio::devices::DeviceChoice;
-use crate::session::{self, JoinError, ParticipantRow, Sharing};
+use crate::api::{ApiParticipant, ServerBrief};
+use crate::session::{self, JoinError, Sharing};
 use crate::share::capture::{CaptureKind, CaptureTarget};
 use crate::ui::screens::connect::check::LinkCheck;
 use crate::ui::screens::connect::{Connect, ConnectAction, CreateServer};
-use crate::ui::screens::lobby::{Lobby, LobbyAction};
+use crate::ui::screens::lobby::LobbyAction;
 use crate::ui::screens::room::RoomAction;
 use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::pickers::Picker;
-use crate::ui::screens::servers::{Servers, ServersAction, Status};
+use crate::ui::screens::servers::{ServersAction, Status};
 use kiotalk_core::settings::RememberedServer;
 use std::sync::Arc;
-
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-const URL: &str = "https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq";
-const SERVICE: &str = "https://<service-domain>";
-
-/// Свой файл настроек на тест: окно сохраняет в него список серверов.
-fn settings_path() -> PathBuf {
-    let unique = format!(
-        "kiotalk-app-{}-{}.toml",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    std::env::temp_dir().join(unique)
-}
-
-fn link() -> Link {
-    Link::parse(URL).unwrap()
-}
-
-fn room() -> RoomInfo {
-    RoomInfo {
-        id: "default".into(),
-        name: "Default".into(),
-    }
-}
-
-fn server() -> ServerInfo {
-    ServerInfo {
-        server: ServerBrief {
-            id: "Ab3xYzQwEr12".into(),
-            name: "Штаб".into(),
-        },
-        rooms: vec![room()],
-    }
-}
-
-/// Приложение без чтения настроек пользователя. Runtime `current_thread`: задачи
-/// проверок (запуск, «Повторить», опрос) стоят в очереди, пока тест не прогонит
-/// runtime, — сеть в тестах не трогается. `LobbyAudio::start` требует tokio-контекст:
-/// лобби строится под `rt.enter()`.
-fn app() -> App {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let (lookup_tx, lookup_rx) = mpsc::unbounded_channel();
-    let (check_tx, check_rx) = mpsc::unbounded_channel();
-    let (participants_tx, participants_rx) = mpsc::unbounded_channel();
-    let (created_tx, created_rx) = mpsc::unbounded_channel();
-    App {
-        rt: Some(tokio::runtime::Builder::new_current_thread().build().unwrap()),
-        ctx: egui::Context::default(),
-        media: RoomMedia::default(),
-        question: None,
-        tx,
-        rx,
-        lookup_tx,
-        lookup_rx,
-        check_tx,
-        check_rx,
-        participants_tx,
-        participants_rx,
-        created_tx,
-        created_rx,
-        commands: None,
-        settings: Settings::default(),
-        settings_path: settings_path(),
-        screen: Screen::Servers(Servers::default()),
-        connect: None,
-        pending_link: None,
-        choice: DeviceChoice::default(),
-        shared_audio: None,
-        audio_failed: false,
-        toasts: Toasts::default(),
-        window: None,
-        exit_by: None,
-        closing: false,
-        session_seq: 0,
-    }
-}
-
-/// Приложение на запуске с одним запомненным сервером: проверка его ссылки началась.
-/// Имя в списке — прежнее: проверка обновит его по ответу сервиса.
-fn app_at_launch() -> App {
-    let mut app = app();
-    app.settings.servers = vec![RememberedServer {
-        id: "Ab3xYzQwEr12".into(),
-        name: "Старое имя".into(),
-        url: URL.into(),
-    }];
-    app.launch();
-    app
-}
-
-/// Приложение в лобби «Штаба». Тракт микрофона не стартуется (`microphone_on: false`):
-/// тесты не занимают настоящий микрофон, платформенного аудио достаточно.
-fn app_in_lobby() -> App {
-    let mut app = app();
-    let audio = {
-        let _guard = app.rt().enter();
-        LobbyAudio::start(false, false, None)
-    };
-    app.screen = Screen::Server(ServerState {
-        link: link(),
-        info: server(),
-        view: ServerView::Lobby(Lobby::new("Штаб".into(), room(), audio, "Дима".into())),
-    });
-    app
-}
 
 /// Приложение в комнате: вход из лобби доведён до события `Connected`.
 fn app_in_room() -> App {
@@ -136,35 +28,6 @@ fn app_in_room() -> App {
     });
     app.pump_events();
     app
-}
-
-fn me() -> ParticipantRow {
-    ParticipantRow {
-        identity: "me".into(),
-        name: "Дима".into(),
-        is_self: true,
-        speaking: false,
-        microphone_on: true,
-        screen_on: false,
-        screen_codec: String::new(),
-    }
-}
-
-fn other(identity: &str, name: &str, screen_on: bool) -> ParticipantRow {
-    ParticipantRow {
-        identity: identity.into(),
-        name: name.into(),
-        is_self: false,
-        speaking: false,
-        microphone_on: true,
-        screen_on,
-        screen_codec: if screen_on { "VP9".into() } else { String::new() },
-    }
-}
-
-/// Участники комнаты: пользователь, Анна и Борис; `anna_shares` — показывает ли Анна экран.
-fn participants(anna_shares: bool) -> Vec<ParticipantRow> {
-    vec![me(), other("a", "Анна", anna_shares), other("b", "Борис", false)]
 }
 
 /// Приложение в комнате с Анной и Борисом. Список приходит событием сессии: трекер
@@ -202,14 +65,6 @@ fn app_in_connect() -> App {
         }),
     });
     app
-}
-
-/// Ответ проверки при запуске по ссылке, которая ушла последней.
-fn lookup(app: &App, result: Result<ServerInfo, ApiError>) -> LookupOutcome {
-    LookupOutcome {
-        link: app.pending_link().unwrap(),
-        result,
-    }
 }
 
 #[test]
