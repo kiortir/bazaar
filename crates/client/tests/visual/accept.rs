@@ -31,10 +31,30 @@ pub fn text_boxes(shapes: &[ClippedShape]) -> Vec<TextBox> {
         .iter()
         .filter_map(|clipped| match &clipped.shape {
             egui::Shape::Text(text) => {
-                let size = text.galley.size();
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                // Левый край — по первому глифу каждой строки
+                // (`rect_without_leading_space`): строка разметки в обёртке egui
+                // несёт ведущее пространство от начала строки, и галлея кнопки
+                // «Перейти» из сцены `lobby_with_toasts` начиналась от начала
+                // строки, накрывая текст тоста без наложения глифов. Остальные
+                // края — от галлеи: боковые подшины глифов и хвостовое
+                // пространство — часть строки текста, правило не должно их ни
+                // прощать, ни ужимать (квадры соседних текстов соприкасаются
+                // с наложением до ~пикселя — таков шрифтовой расклад).
+                let mut left: Option<f32> = None;
+                for row in &text.galley.rows {
+                    if row.glyphs.is_empty() {
+                        continue; // строка без глифов: левый край не задаёт
+                    }
+                    let row_left = text.pos.x + row.rect_without_leading_space().left();
+                    left = Some(left.map_or(row_left, |acc| acc.min(row_left)));
+                }
+                let rect = left.map_or(rect, |left| {
+                    egui::Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2(rect.right(), rect.bottom()))
+                });
                 Some(TextBox {
                     text: text.galley.text().to_owned(),
-                    rect: egui::Rect::from_min_size(text.pos, size),
+                    rect,
                     clip: clipped.clip_rect,
                 })
             }
@@ -213,6 +233,55 @@ fn fmt_rect(rect: &egui::Rect) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Тост с кнопкой «Перейти» из сцены `lobby_with_toasts`: в горизонтальной
+    /// обёртке egui рисует галлею кнопки от начала строки, и её прямоугольник
+    /// накрывает текст тоста без фактического наложения глифов. Текст кадра
+    /// должен считаться по «чернилам» (глифам), не по строке разметки.
+    #[test]
+    fn toast_button_ink_does_not_overlap_the_toast_text() {
+        use std::time::{Duration, Instant};
+        let ctx = egui::Context::default();
+        kiotalk_client::ui::theme::install(&ctx);
+        let mut toasts = kiotalk_client::ui::toasts::Toasts::default();
+        // Тост на час вперёд: не истечёт за прогон, как в сцене (§5: файлы
+        // сцена не открывает, кнопку никто не жмёт).
+        toasts.push_folder_at(
+            "Запись остановлена. Файлы: C:\\Записи\\встреча".to_string(),
+            Some(std::path::PathBuf::from("C:\\Записи\\встреча")),
+            Instant::now() + Duration::from_secs(3600),
+        );
+        let _input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, crate::harness::VIEWPORT)),
+            ..Default::default()
+        };
+        // Кадры с шагом по времени: прозрачность тоста анимируется от нуля, и
+        // egui не отдаёт формы полностью прозрачного содержимого (Shape::Noop) —
+        // снимаем устоявшийся кадр, как это делает харнесс сцен.
+        let mut shapes = Vec::new();
+        for t in [0.0, 0.2, 0.4] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, crate::harness::VIEWPORT)),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = toasts.show_at(ui, &ctx, kiotalk_client::ui::toasts::MARGIN);
+            });
+            shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+        }
+        let texts = text_boxes(&shapes);
+        assert!(
+            texts.iter().any(|t| t.text == "Перейти"),
+            "кнопка тоста в кадре: {:?}",
+            texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            no_overlaps(&texts, &[]).is_empty(),
+            "галлея кнопки не должна накладываться на текст тоста"
+        );
+    }
 
     /// Рисует подписи в заданных прямоугольниках и возвращает тексты кадра.
     fn frame(labels: &[(egui::Rect, &str)]) -> Vec<TextBox> {
