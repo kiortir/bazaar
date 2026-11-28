@@ -267,6 +267,10 @@ fn orders_repeating_the_state_change_nothing() {
     assert_eq!(mic_action(true, true, true), MicAction::Idle);
     assert_eq!(mic_action(false, false, true), MicAction::Idle);
     assert_eq!(mic_action(false, false, false), MicAction::Idle);
+    // Нарушенный инвариант (публикация без тракта): «включение» — Idle (публиковать нечем
+    // и так опубликовано), «выключение» убирает висящую публикацию.
+    assert_eq!(mic_action(true, true, false), MicAction::Idle);
+    assert_eq!(mic_action(false, true, false), MicAction::Unpublish);
 }
 
 #[test]

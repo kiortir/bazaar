@@ -84,6 +84,9 @@ pub(crate) enum MicAction {
 /// Что делать с микрофоном по приказу `on` при текущем состоянии: `published` — трек в комнате,
 /// `has_tract` — живой тракт.
 pub(crate) fn mic_action(on: bool, published: bool, has_tract: bool) -> MicAction {
+    // Публикация без тракта (`published` при `has_tract == false`) — нарушенный инвариант
+    // «published ⇒ tract жив», его поддерживают все писатели `run.rs`. Машина на такой
+    // ввод всё равно отвечает уборкой: «выключение» снимает висящую публикацию.
     match (on, published, has_tract) {
         (true, false, true) => MicAction::PublishExisting,
         (true, false, false) => MicAction::StartAndPublish,

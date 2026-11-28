@@ -51,11 +51,18 @@ enum Control {
     SetEnhancedNoiseSuppression(bool),
     /// Перезапустить захват на другом устройстве; `None` — системное по умолчанию.
     SwitchDevice(Option<String>),
+    /// Перепривязать каналы отказов: тракт может стартовать один владелец (лобби) и
+    /// передаться другому (сессия) — отказы должен видеть новый владелец.
+    SetFailures {
+        failures: UnboundedSender<String>,
+        enhanced_failures: UnboundedSender<String>,
+    },
 }
 
-/// Свой тракт микрофона. Живёт, пока опубликован: владелец держит значение и роняет
-/// при выключении микрофона. Об ошибках (захват не открылся, устройство исчезло на ходу,
-/// источник закрылся) сообщает в `failures`, после чего тракт надо считать остановленным.
+/// Свой тракт микрофона. Живёт независимо от публикации: владелец держит значение — прогрев
+/// переживает и «выключение» микрофона, и вход в комнату (передача лобби → сессия). Об ошибках
+/// (захват не открылся, устройство исчезло на ходу, источник закрылся) сообщает в `failures`,
+/// после чего тракт надо считать остановленным.
 pub struct MicTract {
     control: UnboundedSender<Control>,
     /// Приёмники обработанных кадров (запись). Мёртвые убираются при отправке.
@@ -123,6 +130,23 @@ impl MicTract {
         let _ = self.control.send(Control::SwitchDevice(device));
     }
 
+    /// Перепривязывает каналы отказов: с момента передачи тракта новому владельцу (лобби →
+    /// сессия на входе в комнату) отказы видит новый владелец — его машина восстановления
+    /// (снятие публикации, уведомление, новый тракт на следующем включении) срабатывает.
+    /// Ошибка отправки — задача тракта уже мертва: тракт надо считать остановленным.
+    pub fn rewire_failures(
+        &self,
+        failures: UnboundedSender<String>,
+        enhanced_failures: UnboundedSender<String>,
+    ) -> Result<(), String> {
+        self.control
+            .send(Control::SetFailures {
+                failures,
+                enhanced_failures,
+            })
+            .map_err(|_| "тракт микрофона мёртв: перепривязать каналы отказов нельзя".to_string())
+    }
+
     /// Приёмник обработанных кадров для записи. Вызывается один раз на публикацию;
     /// отвалить подписку можно, только бросив приёмник — тракт сам уберёт мёртвый канал.
     pub fn add_tap(&self) -> std::sync::mpsc::Receiver<Vec<i16>> {
@@ -167,8 +191,8 @@ async fn run_tract(wiring: TractWiring) {
         mut ended_rx,
         taps,
         enhanced_noise_suppression,
-        failures,
-        enhanced_failures,
+        mut failures,
+        mut enhanced_failures,
     } = wiring;
     let mut denoise = DenoiseState::new();
     let mut gate = SpeechGate::new();
@@ -205,6 +229,15 @@ async fn run_tract(wiring: TractWiring) {
                             return;
                         }
                     }
+                }
+                Some(Control::SetFailures {
+                    failures: new_failures,
+                    enhanced_failures: new_enhanced_failures,
+                }) => {
+                    // С этого момента отказы видит новый владелец тракта: прежние отправители
+                    // роняются, задача лобби завершается по закрытию своих каналов.
+                    failures = new_failures;
+                    enhanced_failures = new_enhanced_failures;
                 }
                 None => return, // владелец бросил тракт: канал команд закрыт
             },
