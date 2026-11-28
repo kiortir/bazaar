@@ -4,7 +4,7 @@ use std::{collections::HashSet, path::Path};
 use livekit::prelude::{DisconnectReason, TrackSource};
 
 use super::devices::devices_event;
-use super::microphone::{drain_level, level_tap_follows, microphone_publish_options};
+use super::microphone::{MicAction, drain_level, level_tap_follows, mic_action, microphone_publish_options};
 use super::participants::{codec_name, participants_event, set_microphone_state, set_screen_state, upsert_row};
 use super::recording::{interruption_is_current, interruption_notice, recording_stopped_notice};
 use super::run::{End, disconnected_end};
@@ -246,38 +246,67 @@ fn level_follows_the_tap_and_decays_without_frames() {
 }
 
 #[test]
-fn replaced_tract_reopens_the_tap_while_the_old_one_is_set() {
-    // Републикация микрофона после снятия: старый тракт брошен (отправитель его тапа умер),
-    // но тап в `Some` — синхронизация обязана переоткрыть его у нового тракта.
-    let (old_frames, old_tap) = std::sync::mpsc::channel::<Vec<i16>>();
-    drop(old_frames);
-    let mut tap = Some(old_tap);
-    let mut meter = LevelMeter::default();
-    let (new_frames, new_tap) = std::sync::mpsc::channel::<Vec<i16>>();
-    level_tap_follows(true, true, &mut tap, &mut meter, || new_tap);
-    let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
-    new_frames.send(loud).unwrap();
-    assert!(
-        drain_level(tap.as_ref(), &mut meter) > 0.9,
-        "новый тап приносит кадры нового тракта"
-    );
+fn microphone_on_reuses_the_live_tract_without_a_new_start() {
+    // Живой тракт (например, переданный лобби) публикуется без старта захвата.
+    assert_eq!(mic_action(true, false, true), MicAction::PublishExisting);
 }
 
 #[test]
-fn unchanged_tract_keeps_its_tap() {
-    // Без замены живой тап остаётся: новый не открывается.
+fn microphone_on_without_a_tract_starts_a_new_one() {
+    assert_eq!(mic_action(true, false, false), MicAction::StartAndPublish);
+}
+
+#[test]
+fn microphone_off_unpublishes_and_keeps_the_tract() {
+    // «Выключение» снимает только трек: тракт живёт неопубликованным, включение переиспользует.
+    assert_eq!(mic_action(false, true, true), MicAction::Unpublish);
+}
+
+#[test]
+fn orders_repeating_the_state_change_nothing() {
+    assert_eq!(mic_action(true, true, true), MicAction::Idle);
+    assert_eq!(mic_action(false, false, true), MicAction::Idle);
+    assert_eq!(mic_action(false, false, false), MicAction::Idle);
+}
+
+#[test]
+fn going_on_air_opens_the_missing_tap() {
+    let (frames, tap_rx) = std::sync::mpsc::channel::<Vec<i16>>();
+    let mut tap = None;
+    let mut meter = LevelMeter::default();
+    level_tap_follows(true, &mut tap, &mut meter, || tap_rx);
+    let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
+    frames.send(loud).unwrap();
+    assert!(drain_level(tap.as_ref(), &mut meter) > 0.9, "тап открыт: уровень идёт");
+}
+
+#[test]
+fn staying_on_air_keeps_the_open_tap() {
+    // Публикация продолжается: живой тап остаётся, новый не открывается.
     let (frames, tap_rx) = std::sync::mpsc::channel::<Vec<i16>>();
     let mut tap = Some(tap_rx);
     let mut meter = LevelMeter::default();
-    level_tap_follows(true, false, &mut tap, &mut meter, || {
-        panic!("живой тап не переоткрывается")
-    });
+    level_tap_follows(true, &mut tap, &mut meter, || panic!("живой тап не переоткрывается"));
     frames.send(vec![0i16; 480]).unwrap();
     assert_eq!(
         drain_level(tap.as_ref(), &mut meter),
         0.0,
         "кадр тишины — уровень нулевой, тап прежний"
     );
+}
+
+#[test]
+fn going_off_air_closes_the_tap_and_resets_the_meter() {
+    // Микрофон выключен, но тракт жив: индикатор показывает то, что в эфире, — ничего.
+    let (frames, tap_rx) = std::sync::mpsc::channel::<Vec<i16>>();
+    let mut tap = Some(tap_rx);
+    let mut meter = LevelMeter::default();
+    let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
+    frames.send(loud).unwrap();
+    assert!(drain_level(tap.as_ref(), &mut meter) > 0.9);
+    level_tap_follows(false, &mut tap, &mut meter, || panic!("вне эфира тап не открывается"));
+    assert!(tap.is_none(), "вне эфира тапа нет");
+    assert_eq!(meter.level(), 0.0, "накопитель сброшен");
 }
 
 #[test]

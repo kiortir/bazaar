@@ -132,7 +132,7 @@ pub(crate) async fn run(
             notices.push(MICROPHONE_UNAVAILABLE.to_string());
         }
     }
-    sync_level_tap(tract.as_ref(), false, &mut level_tap, &mut level_meter);
+    sync_level_tap(tract.as_ref(), published.is_some(), &mut level_tap, &mut level_meter);
 
     for notice in notices {
         let _ = tx.send(UiEvent::Notice(notice));
@@ -578,7 +578,6 @@ pub(crate) async fn run(
                     SessionCommand::SetMicrophone(on) => {
                         // Включение во время переподключения публикует трек в мёртвую комнату:
                         // после восстановления связи микрофон остаётся выключенным.
-                        let mut replaced = false;
                         if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
                             let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
                         } else {
@@ -589,16 +588,13 @@ pub(crate) async fn run(
                                 enhanced_failures: &enhanced_failed_tx,
                                 on,
                             };
-                            match set_microphone(&room, &mut tract, &mut published, switch).await {
-                                Ok(installed) => replaced = installed,
-                                Err(error) => {
-                                    log::warn!("микрофон: {error}");
-                                    let verb = if on { "включить" } else { "выключить" };
-                                    let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
-                                }
+                            if let Err(error) = set_microphone(&room, &mut tract, &mut published, switch).await {
+                                log::warn!("микрофон: {error}");
+                                let verb = if on { "включить" } else { "выключить" };
+                                let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
                             }
                         }
-                        sync_level_tap(tract.as_ref(), replaced, &mut level_tap, &mut level_meter);
+                        sync_level_tap(tract.as_ref(), published.is_some(), &mut level_tap, &mut level_meter);
                         send_participants!();
                     }
                     SessionCommand::SelectMicrophone(id) => {
@@ -744,7 +740,7 @@ pub(crate) async fn run(
                     let _ = room.local_participant().unpublish_track(&sid).await;
                 }
                 tract = None;
-                sync_level_tap(tract.as_ref(), false, &mut level_tap, &mut level_meter);
+                sync_level_tap(tract.as_ref(), published.is_some(), &mut level_tap, &mut level_meter);
                 let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
                 send_participants!();
             }

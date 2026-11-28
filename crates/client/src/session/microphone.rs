@@ -1,5 +1,6 @@
 //! Свой микрофон на стороне сессии: публикация тракта в комнату и тап уровня
-//! для индикатора окна.
+//! для индикатора окна. «Выключение» снимает только публикацию: тракт живёт
+//! неопубликованным, включение переиспользует его без старта захвата.
 
 use livekit::options::AudioEncoding;
 use livekit::prelude::*;
@@ -23,39 +24,36 @@ pub(crate) fn drain_level(tap: Option<&std::sync::mpsc::Receiver<Vec<i16>>>, met
     meter.level()
 }
 
-/// Тап уровня следует за трактом: у нового тракта новый тап, без тракта тапа нет и накопитель
-/// сброшен. `replaced` — тракт заменён новым при живом тапе (републикация микрофона после
-/// снятия): прежний тап смотрит на брошенный тракт и кадров больше не приносит. Вызывается
-/// после каждой смены тракта.
+/// Тап уровня следует за публикацией, а не за трактом: тракт живёт и после «выключения»,
+/// но индикатор показывает то, что в эфире. Вызывается после каждой смены публикации или тракта.
 #[expect(
     clippy::expect_used,
-    reason = "инвариант: замыкание зовётся только при живом тракте — разбор в level_tap_follows"
+    reason = "инвариант: публикация без живого тракта не бывает — разбор в тестах level_tap_follows"
 )]
 pub(crate) fn sync_level_tap(
     tract: Option<&MicTract>,
-    replaced: bool,
+    published: bool,
     tap: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>,
     meter: &mut LevelMeter,
 ) {
-    level_tap_follows(tract.is_some(), replaced, tap, meter, || {
-        tract.expect("тракт есть: тап открывается у него").add_tap()
+    level_tap_follows(published, tap, meter, || {
+        tract.expect("публикация есть — тракт жив").add_tap()
     });
 }
 
-/// Ядро «тап следует за трактом» без самого тракта (настоящий тракт для теста требует захват
-/// аудиоустройства): тап переоткрывается, когда его нет или когда тракт заменён (`replaced`);
-/// без тракта тапа нет, накопитель сброшен.
+/// Ядро «тап следует за публикацией» без самого тракта (настоящий тракт для теста требует захват
+/// аудиоустройства): тап переоткрывается, когда микрофон в эфире, а тапа нет; вне эфира тапа нет,
+/// накопитель сброшен.
 pub(crate) fn level_tap_follows(
-    has_tract: bool,
-    replaced: bool,
+    published: bool,
     tap: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>,
     meter: &mut LevelMeter,
     open: impl FnOnce() -> std::sync::mpsc::Receiver<Vec<i16>>,
 ) {
-    if !has_tract {
+    if !published {
         *tap = None;
         *meter = LevelMeter::default();
-    } else if replaced || tap.is_none() {
+    } else if tap.is_none() {
         *tap = Some(open());
     }
 }
@@ -70,15 +68,40 @@ pub(crate) struct MicSwitch<'a> {
     pub(crate) on: bool,
 }
 
-/// Публикует или снимает трек микрофона; `Ok(true)` — установлен новый тракт (републикация
-/// микрофона после снятия): прежний брошен, тапу уровня нужен новый. Трек создаётся из
-/// собственного тракта (`MicTract`): встроенная обработка SDK выключена, обработка — в тракте.
+/// Решение по приказу микрофона: чистая функция состояния — без `Room`, проверяется тестами.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MicAction {
+    /// Опубликовать живой тракт: новый `LocalAudioTrack` поверх существующего источника.
+    PublishExisting,
+    /// Стартовать новый тракт и опубликовать его.
+    StartAndPublish,
+    /// Снять трек; тракт остаётся живым неопубликованным — включение переиспользует его.
+    Unpublish,
+    /// Менять нечего: приказ повторяет состояние.
+    Idle,
+}
+
+/// Что делать с микрофоном по приказу `on` при текущем состоянии: `published` — трек в комнате,
+/// `has_tract` — живой тракт.
+pub(crate) fn mic_action(on: bool, published: bool, has_tract: bool) -> MicAction {
+    match (on, published, has_tract) {
+        (true, false, true) => MicAction::PublishExisting,
+        (true, false, false) => MicAction::StartAndPublish,
+        (false, true, _) => MicAction::Unpublish,
+        _ => MicAction::Idle,
+    }
+}
+
+/// Публикует или снимает трек микрофона по решению `mic_action`. «Выключение» снимает только
+/// публикацию: захват, обработка и прогретый `DFN` переживают выключение — включение
+/// переиспользует готовый тракт, оставаясь только на переговорке публикации. Трек создаётся
+/// из собственного тракта (`MicTract`): встроенная обработка SDK выключена, обработка — в тракте.
 pub(crate) async fn set_microphone(
     room: &Room,
     tract: &mut Option<MicTract>,
     published: &mut Option<TrackSid>,
     switch: MicSwitch<'_>,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let MicSwitch {
         device,
         enhanced_noise_suppression,
@@ -86,8 +109,29 @@ pub(crate) async fn set_microphone(
         enhanced_failures,
         on,
     } = switch;
-    let installed = match (on, published.clone()) {
-        (true, None) => {
+    match mic_action(on, published.is_some(), tract.is_some()) {
+        MicAction::Idle => Ok(()),
+        MicAction::Unpublish => {
+            let Some(sid) = published.as_ref() else { return Ok(()) }; // недостижимо по машине состояний
+            room.local_participant()
+                .unpublish_track(sid)
+                .await
+                .map_err(|error| error.to_string())?;
+            *published = None;
+            Ok(())
+        }
+        MicAction::PublishExisting => {
+            let Some(existing) = tract.as_ref() else { return Ok(()) }; // недостижимо по машине состояний
+            let audio_track = LocalAudioTrack::create_audio_track("microphone", existing.rtc_source());
+            let publication = room
+                .local_participant()
+                .publish_track(LocalTrack::Audio(audio_track), microphone_publish_options())
+                .await
+                .map_err(|error| error.to_string())?;
+            *published = Some(publication.sid());
+            Ok(())
+        }
+        MicAction::StartAndPublish => {
             let new_tract = MicTract::start(
                 device,
                 enhanced_noise_suppression,
@@ -95,33 +139,23 @@ pub(crate) async fn set_microphone(
                 enhanced_failures.clone(),
             )?;
             let audio_track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
-            let publication = match room
+            match room
                 .local_participant()
                 .publish_track(LocalTrack::Audio(audio_track), microphone_publish_options())
                 .await
             {
-                Ok(publication) => publication,
+                Ok(publication) => {
+                    *tract = Some(new_tract);
+                    *published = Some(publication.sid());
+                    Ok(())
+                }
                 Err(error) => {
                     drop(new_tract);
-                    return Err(error.to_string());
+                    Err(error.to_string())
                 }
-            };
-            *tract = Some(new_tract);
-            *published = Some(publication.sid());
-            true
+            }
         }
-        (false, Some(sid)) => {
-            room.local_participant()
-                .unpublish_track(&sid)
-                .await
-                .map_err(|error| error.to_string())?;
-            *tract = None;
-            *published = None;
-            false
-        }
-        _ => false,
-    };
-    Ok(installed)
+    }
 }
 
 /// Параметры публикации микрофона. DTX выключен: в тишине кодировщик работает и посылает,
