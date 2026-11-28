@@ -1,10 +1,13 @@
 //! Улучшенное шумоподавление (спека A9): `DeepFilterNet` 3 в собственной нити тракта.
 //!
 //! Модель нельзя переносить между потоками (не `Send`), а тракт живёт в tokio-задаче —
-//! DFN работает в своей нити, в ней нет ничего, кроме модели. Нить создаётся при
-//! включении тумблера и завершается при выключении, память освобождается. Тракт подаёт
-//! кадры за интерфейс `EnhancedStage`, машина состояний `DfnFilter` ведёт прогрев,
-//! задержку выхода и переходы без щелчков (спека A9, раздел 4).
+//! DFN работает в своей нити, в ней нет ничего, кроме модели. Нить резидентная
+//! (тёплый старт, OPEN_WORK, OW-9): создаётся со стартом тракта и прогревается до
+//! готовности, включение тумблера не ждёт постройки модели, выключение паркует нить
+//! до следующего включения, отказ выбрасывает её. Остановка тракта роняет нить вместе
+//! с машиной — память модели освобождается. Тракт подаёт кадры за интерфейс
+//! `EnhancedStage`, машина состояний `DfnFilter` ведёт задержку выхода и переходы
+//! без щелчков (спека A9, раздел 4).
 
 // Машина состояний держит инварианты («стадия при создании есть», «мьютекс не отравлен»):
 // expect с сообщением — их документация, ложное срабатывание = баг машины.
@@ -14,6 +17,7 @@
 )]
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use df::tract::RuntimeParams;
 
@@ -47,16 +51,15 @@ pub(crate) fn normalized_to_pcm(sample: f32) -> i16 {
 }
 
 /// Фаза машины состояний улучшенного шумоподавления (спека A9, раздел 4). Нить держится
-/// отдельно — так фазы меняются без заимствования стадии.
+/// отдельно — так фазы меняются без заимствования стадии. Прогрев живёт в самой нити
+/// (тихие кадры до готовности), поэтому у машины прогревной фазы нет: готовая нить
+/// сразу копит отставание.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
-    /// Улучшенное шумоподавление неактивно: воздух — как без него.
+    /// Улучшенное шумоподавление неактивно: воздух — как без него. Нить припаркована.
     Off,
     /// Нить создаёт модель; кадры нити не отдаются.
     Creating,
-    /// Кадры отдаются, выходы нити (первые 100 — прогрев) выбрасываются ею; в значении —
-    /// сколько уже подано.
-    Warmup(usize),
     /// Три кадра не уходят сразу: копятся выходы `RNNoise` для смесей перехода.
     Holding(usize),
     /// Три кадра смеси выходов `RNNoise` и DFN, вес DFN растёт.
@@ -98,34 +101,46 @@ fn mix(rn: &[i16], dfn: &[i16; FRAME], dfn_share: f32) -> Vec<i16> {
 /// которому соответствует выход DFN, то есть на `LAG_FRAMES` раньше.
 pub(crate) struct DfnFilter {
     phase: Phase,
-    /// Нить с моделью; `None` — улучшенное шумоподавление выключено или упало.
+    /// Нить с моделью в работе; `None` — нить припаркована или упала.
     stage: Option<Box<dyn EnhancedStage>>,
+    /// Припаркованная нить между включениями: тёплая и готовая, включение поднимает
+    /// её без постройки модели. `None` — парковки нет.
+    parked: Option<Box<dyn EnhancedStage>>,
     /// Выходы `RNNoise` с вероятностями речи поданных кадров, до `LAG_FRAMES` пар: выход
     /// DFN для кадра N смешивается с `RNNoise` кадра N, гейт берёт вероятность кадра N.
     history: VecDeque<(Vec<i16>, f32)>,
     /// Просьба владельца: галочка «Улучшенное шумоподавление».
     requested: bool,
+    /// Момент включения галочки — для замера тёплого старта в журнале.
+    requested_at: Option<Instant>,
+    /// Чем создать нить после отказа паркующейся: та же рабочая `ThreadStage::spawn`.
     factory: StageFactory,
     /// Ошибка нити, забирается `take_failure`.
     failure: Option<String>,
 }
 
 impl DfnFilter {
-    pub(crate) fn new(factory: StageFactory) -> Self {
+    /// Нить приходит готовой к старту машины — тракты создают её заранее, чтобы модель
+    /// строилась и грела до первого включения тумблера. Фабрика — путь восстановления
+    /// после отказа, когда парковки нет.
+    pub(crate) fn new(stage: Box<dyn EnhancedStage>, factory: StageFactory) -> Self {
         Self {
             phase: Phase::Off,
-            stage: None,
+            stage: Some(stage),
+            parked: None,
             history: VecDeque::new(),
             requested: false,
+            requested_at: None,
             factory,
             failure: None,
         }
     }
 
-    /// Галочка «Улучшенное шумоподавление». Нить создаётся при включении и завершается
-    /// при выключении; команды во время перехода вступают в силу после него.
+    /// Галочка «Улучшенное шумоподавление». Включение поднимает припаркованную нить,
+    /// выключение паркует её; команды во время перехода вступают в силу после него.
     pub(crate) fn set_requested(&mut self, on: bool) {
         self.requested = on;
+        self.requested_at = on.then(Instant::now);
     }
 
     /// Смена микрофона: нить продолжается, её состояние сходится за секунду; история
@@ -139,15 +154,17 @@ impl DfnFilter {
         self.failure.take()
     }
 
-    /// Путь ошибки: нить остановлена, тумблер считается выключенным, тракт остаётся
-    /// на `RNNoise` — эфир не менялся, текущий кадр уходит как обычно (спека A9, раздел 4).
+    /// Путь ошибки: нить выброшена вместе с парковкой, тумблер считается выключенным,
+    /// тракт остаётся на `RNNoise` — эфир не менялся, текущий кадр уходит как обычно
+    /// (спека A9, раздел 4).
     fn fail(&mut self, message: String, rn_out: &[i16], prob: f32) -> Vec<(Vec<i16>, f32)> {
-        if let Some(stage) = self.stage.take() {
-            stage.shutdown();
-        }
+        // Сломанная нить и её парковка умирают вместе: память модели освобождает Drop.
+        self.stage.take();
+        self.parked.take();
         self.history.clear();
         self.phase = Phase::Off;
         self.requested = false;
+        self.requested_at = None;
         self.failure = Some(message);
         vec![(rn_out.to_vec(), prob)]
     }
@@ -157,21 +174,23 @@ impl DfnFilter {
     /// «Улучшенное шумоподавление»; `RNNoise` работает всегда.
     pub(crate) fn process(&mut self, frame: &[i16; FRAME], rn_out: &[i16], prob: f32) -> Vec<(Vec<i16>, f32)> {
         let effective = self.requested;
-        // Включение: нить создаётся с приходом тумблера, модель — в ней.
-        if effective && self.stage.is_none() {
-            self.stage = Some((self.factory)());
+        // Включение: припаркованная нить переходит в работу, после отказа создаётся новая.
+        if effective && matches!(self.phase, Phase::Off) {
+            if self.stage.is_none() {
+                self.stage = Some(self.parked.take().unwrap_or_else(|| (self.factory)()));
+            }
             self.phase = Phase::Creating;
         }
-        // Выключение при создании модели и прогреве — сразу: в эфире ничего не менялось.
-        if !effective && matches!(self.phase, Phase::Creating | Phase::Warmup(_)) {
-            if let Some(stage) = self.stage.take() {
-                stage.shutdown();
+        // Выключение при создании модели — сразу: в эфире ничего не менялось, нить паркуется.
+        if !effective && matches!(self.phase, Phase::Creating) {
+            if let Some(mut stage) = self.stage.take() {
+                stage.reset_output();
+                self.parked = Some(stage);
             }
             self.phase = Phase::Off;
         }
         match self.phase {
             Phase::Off | Phase::Creating => self.process_off_or_creating(frame, rn_out, prob),
-            Phase::Warmup(submitted) => self.process_warmup(submitted, frame, rn_out, prob),
             Phase::Holding(held) => self.process_holding(held, frame, rn_out, prob),
             Phase::ToDfn(mixed) => self.process_to_dfn(mixed, frame, rn_out, prob),
             Phase::On => self.process_on(effective, frame, rn_out, prob),
@@ -179,45 +198,18 @@ impl DfnFilter {
         }
     }
 
-    /// Фазы «выключено» и «создание модели»: воздух — выход `RNNoise`; готовая модель
-    /// забирает кадр в прогрев в этом же вызове (спека A9, раздел 4).
-    fn process_off_or_creating(&mut self, frame: &[i16; FRAME], rn_out: &[i16], prob: f32) -> Vec<(Vec<i16>, f32)> {
+    /// Фазы «выключено» и «создание модели»: воздух — выход `RNNoise`; готовая (прогретая
+    /// в нити) модель сразу копит отставание — прогрев живёт в нити, машине он не нужен.
+    fn process_off_or_creating(&mut self, _frame: &[i16; FRAME], rn_out: &[i16], prob: f32) -> Vec<(Vec<i16>, f32)> {
         if let Phase::Creating = self.phase {
             let poll = self.stage.as_mut().expect("стадия при создании есть").poll();
             match poll {
                 StagePoll::Ready => {
-                    // Модель готова: кадр уходит в прогрев в этом же вызове — так прогрев
-                    // не теряет кадр на RNNoise-пути, а оракулы тестов сходятся по индексам.
-                    let stage = self.stage.as_mut().expect("стадия при создании есть");
-                    stage.feed(frame);
-                    self.phase = if WARMUP_FRAMES > 1 {
-                        Phase::Warmup(1)
-                    } else {
-                        Phase::Holding(0)
-                    };
-                    return vec![(rn_out.to_vec(), prob)];
+                    self.phase = Phase::Holding(0);
                 }
                 StagePoll::Building => {}
                 StagePoll::Failed(message) => return self.fail(message, rn_out, prob),
             }
-        }
-        vec![(rn_out.to_vec(), prob)]
-    }
-
-    /// Прогрев: кадры уходят в нить, в эфире — `RNNoise`; после `WARMUP_FRAMES` подач
-    /// машина переходит в накопление.
-    fn process_warmup(
-        &mut self,
-        submitted: usize,
-        frame: &[i16; FRAME],
-        rn_out: &[i16],
-        prob: f32,
-    ) -> Vec<(Vec<i16>, f32)> {
-        self.stage.as_mut().expect("стадия при прогреве есть").feed(frame);
-        if submitted + 1 >= WARMUP_FRAMES {
-            self.phase = Phase::Holding(0);
-        } else {
-            self.phase = Phase::Warmup(submitted + 1);
         }
         vec![(rn_out.to_vec(), prob)]
     }
@@ -261,6 +253,13 @@ impl DfnFilter {
                 self.history.push_back((rn_out.to_vec(), prob));
                 if mixed + 1 >= LAG_FRAMES {
                     self.phase = Phase::On;
+                    // Замер тёплого старта (OPEN_WORK, OW-9): от клика тумблера до воздуха DFN.
+                    if let Some(started) = self.requested_at.take() {
+                        log::debug!(
+                            "улучшенное шумоподавление включилось за {} мс",
+                            started.elapsed().as_millis()
+                        );
+                    }
                 } else {
                     self.phase = Phase::ToDfn(mixed + 1);
                 }
@@ -295,7 +294,8 @@ impl DfnFilter {
     }
 
     /// Переход на `RNNoise`: `LAG_FRAMES` кадров смеси с падающим весом DFN, затем
-    /// накопленные выходы `RNNoise` подряд; нить останавливается (спека A9, раздел 4).
+    /// накопленные выходы `RNNoise` подряд; нить паркуется до следующего включения
+    /// (спека A9, раздел 4).
     fn process_to_rn(&mut self, mixed: usize, frame: &[i16; FRAME], rn_out: &[i16], prob: f32) -> Vec<(Vec<i16>, f32)> {
         let stage = self.stage.as_mut().expect("стадия при переходе на RNNoise есть");
         stage.feed(frame);
@@ -308,11 +308,12 @@ impl DfnFilter {
                 self.history.push_back((rn_out.to_vec(), prob));
                 let mut aired = vec![(mix(&rn_old, &enhanced, dfn_weight(mixed, false)), prob_old)];
                 if mixed + 1 >= LAG_FRAMES {
-                    // Нить больше не нужна: после трёх смешанных накопленные
-                    // выходы RNNoise уходят подряд (спека A9, раздел 4).
-                    // `shutdown` владеет нитью — забираем её из машины.
-                    let stage = self.stage.take().expect("стадия при переходе на RNNoise есть");
-                    stage.shutdown();
+                    // Нить паркуется: после трёх смешанных накопленные выходы RNNoise
+                    // уходят подряд (спека A9, раздел 4). Хвост смешения сбрасывается,
+                    // чтобы повторное включение начинало с выходов новой подачи.
+                    let mut stage = self.stage.take().expect("стадия при переходе на RNNoise есть");
+                    stage.reset_output();
+                    self.parked = Some(stage);
                     self.phase = Phase::Off;
                     aired.extend(self.history.drain(..));
                 } else {
