@@ -29,6 +29,9 @@ pub(crate) mod window;
 mod tests;
 
 #[cfg(test)]
+mod scenarios;
+
+#[cfg(test)]
 mod testkit;
 
 /// Столько окно ждёт выхода из встречи после подтверждения: не отпустила — закрывается и так.
