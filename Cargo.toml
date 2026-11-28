@@ -6,6 +6,8 @@ members = ["crates/core", "crates/client", "crates/link-service", "crates/e2e"]
 kiotalk-core = { path = "crates/core" }
 anyhow = "1"
 base64 = "0.22"
+# Бенчи горячих путей (core: основы; client: кадр DFN, RNNoise, ресемплер).
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 env_logger = "0.11"
 futures-util = "0.3"
 humantime = "2"
@@ -27,6 +29,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 rust_2018_idioms = { level = "warn", priority = -1 }
 unused_qualifications = "warn"
 unsafe_op_in_unsafe_fn = "deny"
+# Cargo ставит `bench` бенч-целям, но в списке известных rustc его нет (OW-2).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bench)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

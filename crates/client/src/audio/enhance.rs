@@ -21,7 +21,7 @@ use crate::audio::enhance::stage::{EnhancedStage, StageFactory, StagePoll, Stage
 use crate::audio::tract::pcm_i16;
 
 /// Кадр тракта, отсчётов (10 мс при 48 кГц) — размер, которого ждёт модель.
-pub(crate) const FRAME: usize = 480;
+pub const FRAME: usize = 480;
 
 /// Кадров прогрева модели (1 с): холодная модель первую секунду ослабляет голос до 9 дБ.
 pub(crate) const WARMUP_FRAMES: usize = 100;
@@ -334,7 +334,7 @@ impl DfnFilter {
     }
 }
 
-pub(crate) mod engine;
+pub mod engine;
 pub(crate) mod stage;
 
 #[cfg(test)]

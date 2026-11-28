@@ -6,5 +6,7 @@
 pub mod capture;
 /// На фасаде: потребители — визуальная приёмка в `tests/` (`LobbyAudio::start`).
 pub mod devices;
-pub(crate) mod enhance;
-pub(crate) mod tract;
+/// На фасаде: бенчи кадра DFN (`audio::enhance::engine::DfEngine`, OW-2).
+pub mod enhance;
+/// На фасаде: бенчи кадра RNNoise (`process_frame`, OW-2).
+pub mod tract;
