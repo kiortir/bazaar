@@ -3,6 +3,7 @@
 //! 2026-11-28). Юнит-тесты `tests.rs` проверяют отдельные переходы; здесь — склейка
 //! и команды, ушедшие в сессию. Сеть не трогается: задачи сессии на
 //! `current_thread`-runtime не прокручиваются (conventions §5).
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::testkit::{app_at_launch, app_in_lobby, lookup, participants, server};
@@ -12,6 +13,7 @@ use crate::session::Sharing;
 use crate::share::capture::{CaptureKind, CaptureTarget};
 use crate::ui::screens::lobby::LobbyAction;
 use crate::ui::screens::room::RoomAction;
+use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::pickers::Picker;
 
 /// Микрофон, который сценарии выбирают в лобби: настоящий путь «действие лобби →
@@ -66,6 +68,22 @@ fn lookup_ok(app: &mut App, info: ServerInfo) {
 /// Выбор микрофона в лобби — тем же действием, что и селект экрана.
 fn select_microphone(app: &mut App) {
     app.handle_lobby_action(LobbyAction::SelectMicrophone(Some(SYNTHETIC_MIC.into())));
+}
+
+/// Запись включена: команда, которую окно шлёт после выбора папки в системном
+/// диалоге (`rfd` в сценарии не герметичен — спека, раздел 6), и событие записи
+/// от сессии.
+fn start_recording(app: &mut App, folder: &Path) {
+    app.send_command(SessionCommand::StartRecording {
+        parent: folder.to_path_buf(),
+    });
+    feed(
+        app,
+        UiEvent::Recording(RecordingState::Active {
+            folder: folder.to_path_buf(),
+            started_at: Instant::now(),
+        }),
+    );
 }
 
 #[test]
@@ -294,4 +312,118 @@ fn screen_share_starts_stops_and_survives_failure() {
         vec![] as Vec<SessionCommand>,
         "на отказ сессия команда не шлёт"
     );
+}
+
+#[test]
+fn recording_exit_asks_and_closes_after_left() {
+    let mut app = app_in_lobby();
+    let mut rx = join(&mut app);
+    let folder = PathBuf::from("C:/Записи/встреча");
+
+    // Запись включена: команда (как после выбора папки) и событие от сессии.
+    start_recording(&mut app, &folder);
+    assert_eq!(
+        drain(&mut rx),
+        vec![SessionCommand::StartRecording { parent: folder.clone() }]
+    );
+    assert!(matches!(
+        app.room_view().unwrap().recording,
+        RecordingState::Active { .. }
+    ));
+
+    // «Выйти» при записи: сначала вопрос, команды нет.
+    app.handle_room_action(RoomAction::Leave);
+    assert_eq!(app.question, Some(ExitQuestion::LeaveRoom));
+    assert_eq!(
+        drain(&mut rx),
+        vec![] as Vec<SessionCommand>,
+        "запись нельзя оборвать молча (6.5)"
+    );
+
+    // «Отмена»: вопрос закрыт, запись и встреча живы.
+    app.answer_exit(false);
+    assert_eq!(app.question, None);
+    assert!(app.room_view().is_some());
+    assert!(matches!(
+        app.room_view().unwrap().recording,
+        RecordingState::Active { .. }
+    ));
+    assert_eq!(drain(&mut rx), vec![] as Vec<SessionCommand>);
+
+    // Подтверждение: «Выйти» уходит, лобби открывается сразу.
+    app.handle_room_action(RoomAction::Leave);
+    app.answer_exit(true);
+    assert_eq!(drain(&mut rx), vec![SessionCommand::Leave]);
+    assert!(matches!(
+        app.screen,
+        Screen::Server(ServerState {
+            view: ServerView::Lobby(_),
+            ..
+        })
+    ));
+
+    // Сессия закрыла запись и отчиталась папкой — тост приходит уже в лобби (решение 23).
+    feed(
+        &mut app,
+        UiEvent::NoticeFolder {
+            text: "Запись остановлена. Файлы: C:/Записи/встреча".to_string(),
+            folder: folder.clone(),
+        },
+    );
+    assert!(
+        app.toasts
+            .texts(Instant::now())
+            .contains(&"Запись остановлена. Файлы: C:/Записи/встреча")
+    );
+
+    // Конец встречи закрывает канал; свой выход — новых тостов не добавляет.
+    let toasts_before = app.toasts.texts(Instant::now()).len();
+    feed(
+        &mut app,
+        UiEvent::Left {
+            notice: String::new(),
+            session: 1,
+        },
+    );
+    assert!(app.commands.is_none(), "канал встречи закрыт");
+    assert_eq!(
+        app.toasts.texts(Instant::now()).len(),
+        toasts_before,
+        "свой выход — без новых тостов"
+    );
+    let Screen::Server(state) = &app.screen else {
+        panic!("сервер открыт")
+    };
+    let ServerView::Lobby(lobby) = &state.view else {
+        panic!("лобби открыто")
+    };
+    assert!(lobby.exit_notice.is_none());
+}
+
+#[test]
+fn leave_server_from_room_asks_while_recording() {
+    let mut app = app_in_lobby();
+    let mut rx = join(&mut app);
+    start_recording(&mut app, &PathBuf::from("C:/Записи/встреча"));
+    drain(&mut rx); // команда записи учтена; дальше интересен только выход
+
+    // «Выйти с сервера» при записи: тот же вопрос о выходе (решение 11).
+    app.handle_room_action(RoomAction::ExitServer);
+    assert_eq!(app.question, Some(ExitQuestion::LeaveServer));
+    assert!(app.room_view().is_some(), "вопрос открыт — комната ещё жива");
+
+    // «Отмена»: всё живо.
+    app.answer_exit(false);
+    assert_eq!(app.question, None);
+    assert!(app.room_view().is_some());
+
+    // Подтверждение: встреча и сервер закрываются разом.
+    app.handle_room_action(RoomAction::ExitServer);
+    app.answer_exit(true);
+    assert!(
+        matches!(app.screen, Screen::Servers(_)),
+        "сервер закрыт — экран «Ваши серверы»"
+    );
+    assert!(app.commands.is_none(), "канал встречи брошен");
+    assert_eq!(drain(&mut rx), vec![] as Vec<SessionCommand>);
 }
