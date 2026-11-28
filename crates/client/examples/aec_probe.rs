@@ -1,0 +1,987 @@
+//! Зонд эхоподавления (спайк A8, `OPEN_WORK` OW-8): колонки играют речеподобную дорожку,
+//! WASAPI loopback даёт референс AEC3, микрофон пишет через `Capture` — зонд меряет
+//! подавление эха в дБ при нескольких задержках и оставляет WAV «до/после» для
+//! прослушки. Запуск: `cargo run -p kiotalk-client --example aec_probe -- [секунды на
+//! задержку] [задержки через запятую, мс]` — во время прогона слышен звук (~минута).
+
+// Отладочный инструмент: печатает в терминал и разворачивает ошибки настройки.
+#![expect(
+    clippy::print_stdout,
+    clippy::expect_used,
+    reason = "зонд живого звука: вывод в терминал и разворачивание ошибок настройки — его назначение"
+)]
+#![expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "метрики зонда и COM-вызовы: энергии в f64, задержки в i32, стороны буферов в u32/i32 — значения заведомо в диапазоне; приёмы из audio/capture.rs"
+)]
+#![expect(
+    clippy::borrow_as_ptr,
+    clippy::struct_field_names,
+    reason = "COM-функции принимают сырые указатели на локальные переменные; поля статистики — три уровня в дБ по смыслу спайка"
+)]
+#![expect(
+    clippy::cast_ptr_alignment,
+    reason = "буферы WASAPI выравниваются на границу выборки: u8-буфер читается как i16-стерео, как в аудио-тракте приложения"
+)]
+
+use std::{
+    collections::VecDeque,
+    ffi::c_void,
+    ptr,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use kiotalk_client::audio::capture::Capture;
+use livekit::webrtc::native::apm::AudioProcessingModule;
+use windows_sys::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+        Media::Audio::{
+            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, eCapture, eConsole, eRender,
+        },
+        System::{
+            Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree},
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
+    },
+    core::{GUID, HRESULT, PCWSTR, PWSTR},
+};
+
+const RATE: u32 = 48_000;
+/// Темп микса колонок на этой машине (`GetMixFormat`); при другом значении зонд
+/// сообщит отказ — ресемплер рассчитан на 44,1 кГц → 48 кГц.
+const SPEAKER_RATE: u32 = 44_100;
+const CHANNELS: u16 = 2;
+/// Кадр APM: 10 мс моно — столько ждут `process_reverse_stream` и `process_stream`.
+const FRAME: usize = 480;
+/// Буфер устройств: 200 мс в единицах по 100 нс.
+const BUFFER_100NS: i64 = 2_000_000;
+/// Столько нить ждёт событие устройства, прежде чем проверить флаг остановки.
+const WAIT_MS: u32 = 200;
+/// Дефолтный прогон: секунды на одну задержку и список задержек (мс).
+const DEFAULT_SECONDS: u64 = 4;
+const DEFAULT_DELAYS_MS: &[u32] = &[0, 20, 40, 60, 80, 100, 140, 180, 240];
+/// Первая секунда каждой задержки — адаптация AEC3, из замера выбрасывается.
+const SETTLE: Duration = Duration::from_secs(1);
+/// Порог активности референса: RMS отсчётов выше этого — фаза «эхо звучит».
+const ACTIVE_RMS: f64 = 500.0;
+/// Дорожки «до/после» — в temp, прослушку делает человек после прогона.
+const WAV_DIR: &str = "kiotalk-aec";
+
+// COM-интерфейсы объявлены вручную: windows-sys 0.61 интерфейсов не содержит.
+// Слот-раскладка и приёмы — те же, что в `audio/capture.rs`; добавляется
+// `IAudioRenderClient` и флаги loopback/autoconvert.
+
+type VtblSlot = usize;
+
+#[repr(C)]
+struct IMMDeviceEnumeratorVtbl {
+    query_interface: VtblSlot,
+    add_ref: VtblSlot,
+    release: unsafe extern "system" fn(this: *mut IMMDeviceEnumerator) -> u32,
+    enum_audio_endpoints: VtblSlot,
+    get_default_audio_endpoint:
+        unsafe extern "system" fn(*mut IMMDeviceEnumerator, i32, i32, *mut *mut IMMDevice) -> HRESULT,
+    get_device: VtblSlot,
+    register_callback: VtblSlot,
+    unregister_callback: VtblSlot,
+    reset_device: VtblSlot,
+}
+
+#[repr(C)]
+struct IMMDeviceEnumerator {
+    vtable: *const IMMDeviceEnumeratorVtbl,
+}
+
+#[repr(C)]
+struct IMMDeviceVtbl {
+    query_interface: VtblSlot,
+    add_ref: VtblSlot,
+    release: unsafe extern "system" fn(this: *mut IMMDevice) -> u32,
+    activate: unsafe extern "system" fn(*mut IMMDevice, *const GUID, u32, *mut c_void, *mut *mut c_void) -> HRESULT,
+    open_property_store: VtblSlot,
+    get_id: unsafe extern "system" fn(*mut IMMDevice, *mut PWSTR) -> HRESULT,
+    get_state: VtblSlot,
+}
+
+#[repr(C)]
+struct IMMDevice {
+    vtable: *const IMMDeviceVtbl,
+}
+
+#[repr(C)]
+struct IAudioClientVtbl {
+    query_interface: VtblSlot,
+    add_ref: VtblSlot,
+    release: unsafe extern "system" fn(this: *mut IAudioClient) -> u32,
+    initialize:
+        unsafe extern "system" fn(*mut IAudioClient, i32, u32, i64, i64, *const WAVEFORMATEX, PCWSTR) -> HRESULT,
+    get_buffer_size: VtblSlot,
+    get_stream_latency: VtblSlot,
+    get_current_padding: unsafe extern "system" fn(*mut IAudioClient, *mut u32) -> HRESULT,
+    is_format_supported: VtblSlot,
+    get_mix_format: unsafe extern "system" fn(*mut IAudioClient, *mut *mut WAVEFORMATEX) -> HRESULT,
+    get_device_period: VtblSlot,
+    start: unsafe extern "system" fn(*mut IAudioClient) -> HRESULT,
+    stop: unsafe extern "system" fn(*mut IAudioClient) -> HRESULT,
+    reset: VtblSlot,
+    set_event_handle: unsafe extern "system" fn(*mut IAudioClient, HANDLE) -> HRESULT,
+    get_service: unsafe extern "system" fn(*mut IAudioClient, *const GUID, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct IAudioClient {
+    vtable: *const IAudioClientVtbl,
+}
+
+#[repr(C)]
+struct IAudioCaptureClientVtbl {
+    query_interface: VtblSlot,
+    add_ref: VtblSlot,
+    release: unsafe extern "system" fn(this: *mut IAudioCaptureClient) -> u32,
+    get_buffer: unsafe extern "system" fn(
+        *mut IAudioCaptureClient,
+        *mut *mut u8,
+        *mut u32,
+        *mut u32,
+        *mut u64,
+        *mut u64,
+    ) -> HRESULT,
+    release_buffer: unsafe extern "system" fn(*mut IAudioCaptureClient, u32) -> HRESULT,
+    get_next_packet_size: unsafe extern "system" fn(*mut IAudioCaptureClient, *mut u32) -> HRESULT,
+}
+
+#[repr(C)]
+struct IAudioCaptureClient {
+    vtable: *const IAudioCaptureClientVtbl,
+}
+
+#[repr(C)]
+struct IAudioRenderClientVtbl {
+    query_interface: VtblSlot,
+    add_ref: VtblSlot,
+    release: unsafe extern "system" fn(this: *mut IAudioRenderClient) -> u32,
+    get_buffer: unsafe extern "system" fn(*mut IAudioRenderClient, u32, *mut *mut u8) -> HRESULT,
+    release_buffer: unsafe extern "system" fn(*mut IAudioRenderClient, u32) -> HRESULT,
+}
+
+#[repr(C)]
+struct IAudioRenderClient {
+    vtable: *const IAudioRenderClientVtbl,
+}
+
+const CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID {
+    data1: 0xBCDE_0395,
+    data2: 0xE52F,
+    data3: 0x467C,
+    data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+};
+const IID_MM_DEVICE_ENUMERATOR: GUID = GUID {
+    data1: 0xA956_64D2,
+    data2: 0x9614,
+    data3: 0x4F35,
+    data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+};
+const IID_IAUDIO_CLIENT: GUID = GUID {
+    data1: 0x1CB9_AD4C,
+    data2: 0xDBFA,
+    data3: 0x4C32,
+    data4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2],
+};
+const IID_IAUDIO_CAPTURE_CLIENT: GUID = GUID {
+    data1: 0xC8AD_BD64,
+    data2: 0xE71E,
+    data3: 0x48A0,
+    data4: [0x4A, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17],
+};
+const IID_IUNKNOWN: GUID = GUID {
+    data1: 0x0000_0000,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+const IID_IAUDIO_RENDER_CLIENT: GUID = GUID {
+    data1: 0xF294_ACFC,
+    data2: 0x3146,
+    data3: 0x4483,
+    data4: [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE9],
+};
+
+/// Диагностика спайка: матрица «устройство × флаги × сервис» — где именно WASAPI
+/// отказывает в `GetService`. Временная, удаляется по итогам прогона.
+fn service_experiment() {
+    // eCapture + EVENTCALLBACK: точная копия тракта приложения.
+    let capture_device = capture_flow_client();
+    println!("эксп. capture-устройство: клиент {}", capture_device.is_some());
+    if let Some(client) = &capture_device {
+        // Механика COM зонда: захват-сервис обязан выдаваться — как в приложении.
+        let mut out = ptr::null_mut();
+        // SAFETY: клиент валиден.
+        // SAFETY: копия валидного указателя клиента и его vtable — оба получены
+        // успешным Activate; разыменование и копия не вызывают код.
+        let (vtable, this) = unsafe { ((**client).vtable, *client) };
+        // SAFETY: вызов метода по vtable валидного клиента; out — владеющий указатель сервиса.
+        let hr = unsafe { ((*vtable).get_service)(this, &IID_IAUDIO_CAPTURE_CLIENT, &mut out) };
+        println!("эксп. capture-сервис: hr=0x{hr:08X}, out={}", !out.is_null());
+    }
+    // eRender без флагов (опрос) и с EVENTCALLBACK.
+    for (label, flags) in [
+        ("render без флагов", 0u32),
+        ("render с EVENTCALLBACK", AUDCLNT_STREAMFLAGS_EVENTCALLBACK),
+    ] {
+        let client = render_flow_client(flags);
+        println!("эксп. {label}: клиент {}", client.is_some());
+        if let Some(client) = client {
+            service_matrix(client);
+            // SAFETY: клиент валиден, release — парный к Activate.
+            unsafe { ((*(*client).vtable).release)(client) };
+        }
+    }
+}
+
+/// Активирует клиент на устройстве захвата и инициализирует как в тракте приложения.
+fn capture_flow_client() -> Option<*mut IAudioClient> {
+    // Точная копия `open_audio_client` capture.rs, только устройство eCapture.
+    let client = activate_default_device_flow(&IID_IAUDIO_CLIENT, eCapture)?;
+    let format = probe_format();
+    // SAFETY: клиент и формат валидны.
+    unsafe {
+        let hr = ((*(*client).vtable).initialize)(
+            client,
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            BUFFER_100NS,
+            0,
+            &format,
+            ptr::null(),
+        );
+        if hr != 0 {
+            println!("  Initialize (capture-flow): 0x{hr:08X}");
+            return None;
+        }
+    }
+    Some(client)
+}
+
+/// Активирует клиент на устройстве вывода и инициализирует с заданными флагами.
+fn render_flow_client(flags: u32) -> Option<*mut IAudioClient> {
+    let client = activate_default_device_flow(&IID_IAUDIO_CLIENT, eRender)?;
+    let format = probe_format();
+    // SAFETY: клиент и формат валидны.
+    unsafe {
+        let hr = ((*(*client).vtable).initialize)(
+            client,
+            AUDCLNT_SHAREMODE_SHARED,
+            flags,
+            BUFFER_100NS,
+            0,
+            &format,
+            ptr::null(),
+        );
+        if hr != 0 {
+            println!("  Initialize (render-flow): 0x{hr:08X}");
+            return None;
+        }
+    }
+    Some(client)
+}
+
+/// Формат запроса зонда: 48 кГц, стерео, 16 бит PCM (копия прежнего `probe_format`).
+fn probe_format() -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: 1, // PCM
+        nChannels: CHANNELS,
+        nSamplesPerSec: RATE,
+        wBitsPerSample: 16,
+        nBlockAlign: CHANNELS * 2,
+        nAvgBytesPerSec: RATE * u32::from(CHANNELS) * 2,
+        cbSize: 0,
+    }
+}
+
+/// Активация на устройстве по заданному потоку данных (render/capture).
+fn activate_default_device_flow(iid: &GUID, flow: i32) -> Option<*mut IAudioClient> {
+    init_com();
+    let enumerator = com_enumerator()?;
+    let mut device = ptr::null_mut();
+    // SAFETY: энумератор валиден; устройство возвращается владеющим указателем.
+    let hr = unsafe { ((*(*enumerator).vtable).get_default_audio_endpoint)(enumerator, flow, eConsole, &mut device) };
+    if hr != 0 || device.is_null() {
+        println!("GetDefaultAudioEndpoint: 0x{hr:08X}");
+        // SAFETY: энумератор валиден.
+        unsafe {
+            ((*(*enumerator).vtable).release)(enumerator);
+        }
+        return None;
+    }
+    let mut out = ptr::null_mut();
+    // SAFETY: устройство и энумератор валидны; release — сразу после последнего вызова.
+    unsafe {
+        ((*(*device).vtable).activate)(device, iid, CLSCTX_INPROC_SERVER, ptr::null_mut(), &mut out);
+        ((*(*device).vtable).release)(device);
+        ((*(*enumerator).vtable).release)(enumerator);
+    }
+    if out.is_null() {
+        None
+    } else {
+        Some(out.cast::<IAudioClient>())
+    }
+}
+
+fn main() {
+    env_logger::init();
+    // Диагностика среды (матрица устройство×флаги×сервис) — по запросу: значением
+    // переменной. В обычном прогоне не нужна: итак видно по отказам открытия.
+    if std::env::var_os("KIOTALK_AEC_EXPERIMENT").is_some() {
+        service_experiment();
+        return;
+    }
+    let mut args = std::env::args().skip(1);
+    let seconds: u64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_SECONDS);
+    let delays: Vec<u32> = match args.next() {
+        Some(v) => v.split(',').filter_map(|d| d.trim().parse().ok()).collect(),
+        None => DEFAULT_DELAYS_MS.to_vec(),
+    };
+    println!("прогон: {seconds} с на задержку, задержки {delays:?} — звук играет, можно говорить поверх");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let playing = Arc::new(AtomicBool::new(false));
+    // Дорожка «дальний конец» на весь прогон: всплески шума 2,5 с и паузы 1 с.
+    let far_end = Arc::new(Mutex::new(VecDeque::from(far_end_timeline(seconds, delays.len()))));
+    // Референс (loopback колонок): APM-цикл вычитывает под объём микрофона.
+    let reference = Arc::new(Mutex::new(VecDeque::<i16>::new()));
+
+    let render_thread = {
+        let stop = stop.clone();
+        let far_end = far_end.clone();
+        let playing = playing.clone();
+        thread::Builder::new()
+            .name("aec-render".into())
+            .spawn(move || render_loop(&stop, &far_end, &playing))
+            .expect("нить вывода запускается")
+    };
+    let loopback_thread = {
+        let stop = stop.clone();
+        let reference = reference.clone();
+        thread::Builder::new()
+            .name("aec-loopback".into())
+            .spawn(move || loopback_loop(&stop, &reference))
+            .expect("нить loopback запускается")
+    };
+    let (mic_tx, mut mic_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ended, _ended_rx) = tokio::sync::mpsc::unbounded_channel();
+    let capture = Capture::start(None, mic_tx, ended).expect("микрофон захвачен");
+    let _guard = capture; // живёт до конца прогона
+    // Вывод мог не открыться (нет колонок, занято устройство): ждём флаг с тайм-аутом,
+    // иначе зонд зависал бы в вечном ожидании.
+    let playing_deadline = Instant::now() + Duration::from_secs(5);
+    while !playing.load(Ordering::Relaxed) {
+        if Instant::now() >= playing_deadline {
+            println!("вывод звука не стартовал за 5 с — прогон невозможен");
+            stop.store(true, Ordering::Relaxed);
+            let _ = render_thread.join();
+            let _ = loopback_thread.join();
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut summary = Vec::new();
+    for &delay_ms in &delays {
+        let stats = run_delay(delay_ms, seconds, &mut mic_rx, &reference);
+        println!(
+            "задержка {delay_ms:>3} мс: подавление {:>5.1} дБ (эхо {:.1} дБ → остаток {:.1} дБ)",
+            stats.suppression_db, stats.echo_db, stats.residual_db
+        );
+        summary.push((delay_ms, stats));
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = render_thread.join();
+    let _ = loopback_thread.join();
+
+    if let Some((delay, stats)) = summary
+        .iter()
+        .max_by(|a, b| a.1.suppression_db.total_cmp(&b.1.suppression_db))
+    {
+        println!(
+            "\nитог: лучшее подавление {:.1} дБ на задержке {delay} мс; дорожки до/после — в %TEMP%\\{WAV_DIR}\\ по каждой задержке",
+            stats.suppression_db
+        );
+    }
+}
+
+/// Статистика одной задержки.
+struct DelayStats {
+    suppression_db: f64,
+    echo_db: f64,
+    residual_db: f64,
+}
+
+/// Прогон одной задержки: свежий APM (адаптация с нуля), первые `SETTLE` — на адаптацию,
+/// дальше суммы по активным фазам референса; WAV «до/после» пишется целиком.
+fn run_delay(
+    delay_ms: u32,
+    seconds: u64,
+    mic_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<i16>>,
+    reference: &Mutex<VecDeque<i16>>,
+) -> DelayStats {
+    let mut apm = AudioProcessingModule::new(true, false, true, false);
+    let dir = std::env::temp_dir().join(WAV_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut before = WavDump::create(&dir.join(format!("aec_{delay_ms}ms_before.wav")));
+    let mut after = WavDump::create(&dir.join(format!("aec_{delay_ms}ms_after.wav")));
+    let started = Instant::now();
+    let run_for = Duration::from_secs(seconds) + SETTLE;
+    let mut mic_assembler = MicAssembler::default();
+    let mut raw_energy = 0.0f64;
+    let mut processed_energy = 0.0f64;
+    let mut active_samples = 0usize;
+    while started.elapsed() < run_for {
+        let Ok(chunk) = mic_rx.try_recv() else {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        mic_assembler.push(&chunk);
+        while let Some(mut frame) = mic_assembler.next_frame() {
+            let reference_frame = pull_reference(reference, frame.len());
+            before.append(&frame);
+            // Обратный поток — до прямого, задержка — перед прямым (порядок APM).
+            let mut reverse = reference_frame;
+            let _ = apm.process_reverse_stream(&mut reverse, RATE as i32, 1);
+            let _ = apm.set_stream_delay_ms(delay_ms as i32);
+            let raw: f64 = frame.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64;
+            let _ = apm.process_stream(&mut frame, RATE as i32, 1);
+            after.append(&frame);
+            // Активная фаза: референс слышен — подавление считается только на нём.
+            let reference_rms =
+                (reverse.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64 / reverse.len() as f64).sqrt();
+            if reference_rms > ACTIVE_RMS && started.elapsed() >= SETTLE {
+                raw_energy += raw;
+                processed_energy += frame.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64;
+                active_samples += frame.len();
+            }
+        }
+    }
+    let rms = |energy: f64| (energy / (active_samples.max(1) as f64)).sqrt().max(1.0);
+    let echo_db = 20.0 * rms(raw_energy).log10();
+    let residual_db = 20.0 * rms(processed_energy).log10();
+    DelayStats {
+        suppression_db: echo_db - residual_db,
+        echo_db,
+        residual_db,
+    }
+}
+
+/// Сборщик кадров по 480 из чанков захвата произвольной длины.
+#[derive(Default)]
+struct MicAssembler {
+    leftover: Vec<i16>,
+}
+
+impl MicAssembler {
+    fn push(&mut self, chunk: &[i16]) {
+        self.leftover.extend_from_slice(chunk);
+    }
+
+    fn next_frame(&mut self) -> Option<Vec<i16>> {
+        if self.leftover.len() < FRAME {
+            return None;
+        }
+        Some(self.leftover.drain(..FRAME).collect())
+    }
+}
+
+/// Вычитывает из loopback столько же отсчётов, сколько пришло от микрофона; недостача —
+/// тишина (старт прогона, рассинхрон каналов — метрика на активных фазах устойчива).
+fn pull_reference(reference: &Mutex<VecDeque<i16>>, len: usize) -> Vec<i16> {
+    let mut queue = reference.lock().unwrap_or_else(PoisonError::into_inner);
+    // Очередь ограничена 2 с: если микрофон отстаёт, старое выбрасывается.
+    while queue.len() > RATE as usize * 2 {
+        queue.pop_front();
+    }
+    (0..len).map(|_| queue.pop_front().unwrap_or(0)).collect()
+}
+
+/// Дорожка «дальний конец» на весь прогон: моно f32 в темпе микса колонок
+/// (`SPEAKER_RATE`), всплески шума 2,5 с и паузы 1 с — широкополосный сигнал,
+/// на нём AEC3 адаптируется быстрее всего.
+fn far_end_timeline(seconds: u64, delays: usize) -> Vec<f32> {
+    let block_frames = SPEAKER_RATE as usize / 100; // 10 мс
+    let total_frames = block_frames * (seconds.max(1) as usize + 1) * delays;
+    let mut samples = Vec::with_capacity(total_frames);
+    let mut noise = 0x1234_5678_u64;
+    let mut next = || {
+        noise ^= noise << 13;
+        noise ^= noise >> 7;
+        noise ^= noise << 17;
+        ((noise & 0xFFFF) as i32 - 0x8000) as f32 / 98_304.0 // /32768/3
+    };
+    for block in 0..total_frames / 25 {
+        // Каждый пятый блок 250 мс — пауза.
+        let loud = block % 5 != 4;
+        for _ in 0..block_frames {
+            samples.push(if loud { next() } else { 0.0 });
+        }
+    }
+    samples
+}
+
+/// Вывод дорожки в колонки: shared-mode, 48 кГц стерео PCM с автопреобразованием,
+/// событийный цикл. Дорожка доигрывает до конца и сменяется тишиной.
+fn render_loop(stop: &AtomicBool, far_end: &Mutex<VecDeque<f32>>, playing: &AtomicBool) {
+    // Вывод открывается после loopback: одновременный Initialize двух клиентов
+    // одного устройства отвечает DEVICE_IN_USE.
+    thread::sleep(Duration::from_millis(500));
+    init_com();
+    let Some((client, render, event)) = open_render_client() else {
+        println!("вывод звука не открылся: зонд требует колонки");
+        return;
+    };
+    playing.store(true, Ordering::Relaxed);
+    while !stop.load(Ordering::Relaxed) {
+        // SAFETY: событие валидно; ожидание с тайм-аутом даёт проверку флага остановки.
+        unsafe { WaitForSingleObject(event, WAIT_MS) };
+        // SAFETY: событие валидно; нулевое ожидание — есть ли сигнал сейчас.
+        if unsafe { WaitForSingleObject(event, 0) } != WAIT_OBJECT_0 {
+            continue;
+        }
+        let mut padding = 0u32;
+        // SAFETY: клиент валиден; padding пишется в переданный указатель.
+        unsafe { ((*(*client).vtable).get_current_padding)(client, &mut padding) };
+        let buffer_frames = (BUFFER_100NS as u32 / 10_000) * RATE / 1000;
+        let free = buffer_frames.saturating_sub(padding) / (FRAME as u32) * (FRAME as u32);
+        if free == 0 {
+            continue;
+        }
+        // SAFETY: клиент и render-интерфейс валидны; буфер освобождается тем же числом кадров.
+        unsafe {
+            let mut buffer = ptr::null_mut();
+            if ((*(*render).vtable).get_buffer)(render, free, &mut buffer) != 0 || buffer.is_null() {
+                continue;
+            }
+            let out = std::slice::from_raw_parts_mut(buffer.cast::<f32>(), free as usize * CHANNELS as usize);
+            let mut queue = far_end.lock().unwrap_or_else(PoisonError::into_inner);
+            for slot in out.iter_mut() {
+                // Моно-дорожка в стерео микса дублированием.
+                let sample = queue.pop_front().unwrap_or(0.0);
+                *slot = sample;
+            }
+            drop(queue);
+            ((*(*render).vtable).release_buffer)(render, free);
+        }
+    }
+    // SAFETY: клиент валиден.
+    unsafe { ((*(*client).vtable).stop)(client) };
+    // SAFETY: хэндл создан этой нитью и закрывается ровно один раз.
+    unsafe { CloseHandle(event) };
+}
+
+/// Loopback колонок: тот же устройство-вывод с флагом `LOOPBACK` — в референс идёт
+/// ровно то, что играется из колонок, в моно i16.
+fn loopback_loop(stop: &AtomicBool, reference: &Mutex<VecDeque<i16>>) {
+    let mut resampler = LinearUpsample::new(SPEAKER_RATE, RATE);
+    init_com();
+    let Some((client, capture, event)) = open_loopback_client() else {
+        println!("loopback колонок не открылся: референс недоступен, подавление не измерить");
+        return;
+    };
+    while !stop.load(Ordering::Relaxed) {
+        // SAFETY: событие валидно; ожидание с тайм-аутом даёт проверку флага остановки.
+        unsafe { WaitForSingleObject(event, WAIT_MS) };
+        loop {
+            let mut packet = 0u32;
+            // SAFETY: capture-интерфейс валиден.
+            unsafe { ((*(*capture).vtable).get_next_packet_size)(capture, &mut packet) };
+            if packet == 0 {
+                break;
+            }
+            let mut data = ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            // SAFETY: capture-интерфейс валиден; буфер освобождается сразу после копии.
+            unsafe {
+                ((*(*capture).vtable).get_buffer)(
+                    capture,
+                    &mut data,
+                    &mut frames,
+                    &mut flags,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if data.is_null() {
+                break;
+            }
+            // SAFETY: data указывает на frames×2 каналов i16 и живёт до ReleaseBuffer ниже.
+            let stereo = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), frames as usize * CHANNELS as usize) };
+            let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT as u32) != 0;
+            {
+                let mut queue = reference.lock().unwrap_or_else(PoisonError::into_inner);
+                for pair in stereo.chunks_exact(CHANNELS as usize) {
+                    // Float32 микс в моно усреднением каналов.
+                    let mono = if silent { 0.0 } else { f32::midpoint(pair[0], pair[1]) };
+                    // Ресемплер микса (44,1 кГц) в темп APM (48 кГц) линейной интерполяцией.
+                    for converted in resampler.push(mono) {
+                        queue.push_back((converted * 32_767.0).clamp(-32_767.0, 32_767.0) as i16);
+                    }
+                }
+            }
+            // SAFETY: см. get_buffer выше.
+            unsafe { ((*(*capture).vtable).release_buffer)(capture, frames) };
+        }
+    }
+    // SAFETY: клиент валиден.
+    unsafe { ((*(*client).vtable).stop)(client) };
+    // SAFETY: хэндл создан этой нитью.
+    unsafe { CloseHandle(event) };
+}
+
+/// Рендер-клиент (48 кГц стерео PCM, shared + autoconvert) и его `IAudioRenderClient`.
+fn open_render_client() -> Option<(*mut IAudioClient, *mut IAudioRenderClient, HANDLE)> {
+    println!("открываю вывод");
+    let client = activate_default_device(&IID_IAUDIO_CLIENT)?;
+    println!("устройство активировано");
+    let event = event_handle()?;
+    let format = mix_format(client)?;
+    // SAFETY: клиент валиден; формат — владеющий указатель GetMixFormat, живёт до
+    // возврата из Initialize и освобождается сразу после него.
+    unsafe {
+        let mut hr = 0;
+        for attempt in 0..5 {
+            hr = ((*(*client).vtable).initialize)(
+                client,
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                BUFFER_100NS,
+                0,
+                format,
+                ptr::null(),
+            );
+            if hr != 0x8889_0008_u32 as HRESULT {
+                break;
+            }
+            // AUDCLNT_E_DEVICE_IN_USE: устройство ещё отпускает прежнего владельца.
+            thread::sleep(Duration::from_millis(300));
+            let _ = attempt;
+        }
+        CoTaskMemFree(format.cast::<c_void>());
+        if hr != 0 {
+            println!("Initialize (render): 0x{hr:08X}");
+            return None;
+        }
+    }
+    // Событие ставится ДО GetService: при флаге EVENTCALLBACK клиент выдаёт
+    // сервисы только с установленным обработчиком (как в audio/capture.rs).
+    // SAFETY: клиент и событие валидны.
+    unsafe {
+        if ((*(*client).vtable).set_event_handle)(client, event) != 0 {
+            println!("обработчик события не поставлен");
+            CloseHandle(event);
+            return None;
+        }
+        if ((*(*client).vtable).start)(client) != 0 {
+            println!("вывод не стартовал");
+            CloseHandle(event);
+            return None;
+        }
+    }
+    service_matrix(client);
+    let render = service(client, &IID_IAUDIO_RENDER_CLIENT)?.cast::<IAudioRenderClient>();
+    Some((client, render, event))
+}
+
+/// Loopback-клиент: тот же вывод, флаг `LOOPBACK`, тот же формат прогона; сервис —
+/// `IAudioCaptureClient`.
+fn open_loopback_client() -> Option<(*mut IAudioClient, *mut IAudioCaptureClient, HANDLE)> {
+    println!("открываю loopback");
+    let client = activate_default_device(&IID_IAUDIO_CLIENT)?;
+    println!("loopback устройство активировано");
+    let event = event_handle()?;
+    let Some(format) = mix_format(client) else {
+        // SAFETY: парное освобождение к CreateEventW.
+        unsafe { CloseHandle(event) };
+        return None;
+    };
+    // SAFETY: клиент валиден; формат — владеющий указатель GetMixFormat, живёт до
+    // возврата из Initialize; флаг LOOPBACK снимает поток вывода как capture.
+    unsafe {
+        let mut hr = 0;
+        for attempt in 0..5 {
+            hr = ((*(*client).vtable).initialize)(
+                client,
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                BUFFER_100NS,
+                0,
+                format,
+                ptr::null(),
+            );
+            if hr != 0x8889_0008_u32 as HRESULT {
+                break;
+            }
+            thread::sleep(Duration::from_millis(300));
+            let _ = attempt;
+        }
+        CoTaskMemFree(format.cast::<c_void>());
+        if hr != 0 {
+            println!("Initialize (loopback): 0x{hr:08X}");
+            CloseHandle(event);
+            return None;
+        }
+        // Событие ставится ДО GetService: при флаге EVENTCALLBACK клиент выдаёт
+        // сервисы только с установленным обработчиком (как в audio/capture.rs).
+        if ((*(*client).vtable).set_event_handle)(client, event) != 0 {
+            println!("обработчик события loopback не поставлен");
+            CloseHandle(event);
+            return None;
+        }
+        if ((*(*client).vtable).start)(client) != 0 {
+            println!("loopback не стартовал");
+            CloseHandle(event);
+            return None;
+        }
+    }
+    service_matrix(client);
+    let capture = service(client, &IID_IAUDIO_CAPTURE_CLIENT)?.cast::<IAudioCaptureClient>();
+    Some((client, capture, event))
+}
+
+/// Формат устройства вывода через `GetMixFormat` (как в тракте приложения): зонд
+/// играется и пишется в родном формате микса (float32, обычно 44,1 кГц стерео),
+/// конверсия в i16 моно 48 кГц — на местах. Возвращает владеющий указатель:
+/// вызывающий передаёт его в `Initialize` и освобождает `CoTaskMemFree`.
+fn mix_format(client: *mut IAudioClient) -> Option<*mut WAVEFORMATEX> {
+    let mut format = ptr::null_mut();
+    // SAFETY: клиент валиден; формат возвращается владеющим (CoTaskMemFree).
+    let hr = unsafe { ((*(*client).vtable).get_mix_format)(client, &mut format) };
+    if hr != 0 || format.is_null() {
+        println!("GetMixFormat: 0x{hr:08X}");
+        return None;
+    }
+    // SAFETY: чтение полей пакед-структуры копированием в локальные.
+    let (rate, channels, bits, tag) = unsafe {
+        let read = format.read_unaligned();
+        (
+            read.nSamplesPerSec,
+            read.nChannels,
+            read.wBitsPerSample,
+            read.wFormatTag,
+        )
+    };
+    println!("формат микса: {rate} Гц, {channels} каналов, {bits} бит");
+    if tag != 3 && !(tag == 0xFFFE && bits == 32) {
+        // 3 = IEEE float: микс Windows практически всегда float32; иначе конверсию не пишем.
+        println!("формат микса не float32 (тег {tag}, {bits} бит) — зонд его не конвертирует");
+        // SAFETY: парное освобождение к GetMixFormat.
+        unsafe { CoTaskMemFree(format.cast::<c_void>()) };
+        return None;
+    }
+    Some(format)
+}
+
+/// Активирует `IAudioClient` на устройстве вывода по умолчанию (консольная роль).
+fn activate_default_device(iid: &GUID) -> Option<*mut IAudioClient> {
+    let enumerator = com_enumerator()?;
+    let mut device = ptr::null_mut();
+    // SAFETY: энумератор валиден; устройство возвращается владеющим указателем.
+    let hr =
+        unsafe { ((*(*enumerator).vtable).get_default_audio_endpoint)(enumerator, eRender, eConsole, &mut device) };
+    // SAFETY: энумератор валиден; release — сразу после последнего вызова.
+    unsafe {
+        if hr != 0 || device.is_null() {
+            println!("GetDefaultAudioEndpoint: 0x{hr:08X}");
+            ((*(*enumerator).vtable).release)(enumerator);
+            return None;
+        }
+    }
+    let mut out = ptr::null_mut();
+    // SAFETY: устройство валидно; результат — интерфейс с одним счётчиком ссылок.
+    let hr = unsafe { ((*(*device).vtable).activate)(device, iid, CLSCTX_INPROC_SERVER, ptr::null_mut(), &mut out) };
+    // SAFETY: устройство и энумератор валидны; release — сразу после последнего вызова.
+    unsafe {
+        ((*(*device).vtable).release)(device);
+        ((*(*enumerator).vtable).release)(enumerator);
+    }
+    if out.is_null() {
+        println!("Activate: 0x{hr:08X}");
+        None
+    } else {
+        Some(out.cast::<IAudioClient>())
+    }
+}
+
+/// Сервис клиента по IID; указатель без типизации — приводится на месте вызова.
+/// Диагностика спайка: какие сервисы выдаёт клиент (матрица по двум IID).
+fn service_matrix(client: *mut IAudioClient) {
+    for (name, iid) in [
+        ("capture", &IID_IAUDIO_CAPTURE_CLIENT),
+        ("render", &IID_IAUDIO_RENDER_CLIENT),
+    ] {
+        let mut out = ptr::null_mut();
+        // SAFETY: клиент валиден.
+        let hr = unsafe { ((*(*client).vtable).get_service)(client, iid, &mut out) };
+        println!("  сервис {name}: hr=0x{:08X}, out={}", hr, !out.is_null());
+    }
+}
+
+fn service(client: *mut IAudioClient, iid: &GUID) -> Option<*mut c_void> {
+    // Контроль механики: адреса слотов 3/8/14 — 14 обязан жить в том же модуле кода.
+    // SAFETY: чтение vtable валидного COM-объекта (клиент получен успешным Activate).
+    unsafe {
+        let vtbl = &*(*client).vtable;
+        println!(
+            "слоты: initialize {:016X}, get_mix_format {:016X}, get_service {:016X}",
+            vtbl.initialize as usize, vtbl.get_mix_format as usize, vtbl.get_service as usize
+        );
+    }
+    let mut unknown = ptr::null_mut();
+    // SAFETY: клиент валиден.
+    let hr_unknown = unsafe { ((*(*client).vtable).get_service)(client, &IID_IUNKNOWN, &mut unknown) };
+    let mut out = ptr::null_mut();
+    // SAFETY: клиент валиден.
+    let hr = unsafe { ((*(*client).vtable).get_service)(client, iid, &mut out) };
+    println!(
+        "GetService IUnknown: 0x{hr_unknown:08X} ({}), запрошенный: 0x{hr:08X}",
+        !unknown.is_null()
+    );
+    if out.is_null() { None } else { Some(out) }
+}
+
+/// Энумератор устройств в MTA-квартире текущего потока.
+fn com_enumerator() -> Option<*mut IMMDeviceEnumerator> {
+    init_com();
+    let mut out = ptr::null_mut();
+    // SAFETY: CLSID и IID парные, out владеющий.
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_MM_DEVICE_ENUMERATOR,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_MM_DEVICE_ENUMERATOR,
+            &mut out,
+        )
+    };
+    if out.is_null() {
+        println!("CoCreateInstance: 0x{hr:08X}");
+        None
+    } else {
+        Some(out.cast::<IMMDeviceEnumerator>())
+    }
+}
+
+/// COM MTA на текущем потоке: вывод и loopback живут в собственных нитях зонда.
+fn init_com() {
+    // SAFETY: lpvReserved при инициализации — ровно null; RpcEChangedMode не мешает:
+    // MTA-квартира уже есть у потока примера.
+    unsafe {
+        CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32);
+    }
+}
+
+/// Событие с автосбросом для событийного цикла устройства.
+fn event_handle() -> Option<HANDLE> {
+    // SAFETY: атрибуты и имя не задаются — null допустим.
+    let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+    if event.is_null() { None } else { Some(event) }
+}
+
+/// Минимальный WAV-писатель (16 бит, моно, 48 кГц): заголовок правится при падении
+/// владения — прослушку записей делает человек; собственный, чтобы не тянуть
+/// зависимость в отладочный пример.
+struct WavDump {
+    file: Option<std::fs::File>,
+    samples: u64,
+}
+
+impl WavDump {
+    fn create(path: &std::path::Path) -> Self {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(path).ok();
+        if let Some(open) = file.as_mut() {
+            let _ = open.write_all(&wav_header());
+        }
+        Self { file, samples: 0 }
+    }
+
+    fn append(&mut self, samples: &[i16]) {
+        use std::io::Write as _;
+        if let Some(file) = self.file.as_mut() {
+            let mut bytes = Vec::with_capacity(samples.len() * 2);
+            for sample in samples {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            let _ = file.write_all(&bytes);
+            self.samples += samples.len() as u64;
+        }
+    }
+}
+
+impl Drop for WavDump {
+    fn drop(&mut self) {
+        use std::io::{Seek, SeekFrom, Write as _};
+        if let Some(file) = self.file.as_mut() {
+            let data_bytes = self.samples * 2;
+            let _ = file.seek(SeekFrom::Start(4));
+            let _ = file.write_all(&(36 + data_bytes).to_le_bytes());
+            let _ = file.seek(SeekFrom::Start(40));
+            let _ = file.write_all(&data_bytes.to_le_bytes());
+        }
+    }
+}
+
+/// Линейный интерполятор темпа: вход моно f32 по одному отсчёту, выход — пачками
+/// по мере накопления. Шаг = вход/выход (147/160 для 44,1 к → 48 к).
+struct LinearUpsample {
+    ratio: f64,
+    position: f64,
+    prev: f32,
+}
+
+impl LinearUpsample {
+    fn new(input_rate: u32, output_rate: u32) -> Self {
+        Self {
+            ratio: f64::from(input_rate) / f64::from(output_rate),
+            position: 0.0,
+            prev: 0.0,
+        }
+    }
+
+    /// Подаёт входной отсчёт и выдаёт все выходные, чьи позиции покрылись.
+    fn push(&mut self, sample: f32) -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut position = self.position + self.ratio;
+        while position >= 1.0 {
+            position -= 1.0;
+            let t = position as f32;
+            out.push(self.prev + (sample - self.prev) * t);
+        }
+        self.position = position;
+        self.prev = sample;
+        out
+    }
+}
+
+/// WAV-заголовок PCM 16 бит моно 48 кГц с нулевыми размерами (правит `Drop`).
+fn wav_header() -> [u8; 44] {
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes());
+    header[22..24].copy_from_slice(&1u16.to_le_bytes());
+    header[24..28].copy_from_slice(&RATE.to_le_bytes());
+    header[28..32].copy_from_slice(&(RATE * 2).to_le_bytes());
+    header[32..34].copy_from_slice(&2u16.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header
+}
