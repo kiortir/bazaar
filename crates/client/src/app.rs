@@ -84,7 +84,9 @@ pub(crate) struct DesiredWindow {
 }
 
 pub struct App {
-    rt: tokio::runtime::Runtime,
+    /// Runtime в `Option`: при выходе он выключается с тайм-аутом (`Drop`), а не ждёт
+    /// зависшую задачу вечно. `None` — только после `Drop`.
+    rt: Option<tokio::runtime::Runtime>,
     /// Просит окно перерисоваться, когда из сессии пришёл кадр экрана; буфер обмена.
     ctx: egui::Context,
     /// Кадры показа и курсор, общие с сессией: у каждой встречи свои.
@@ -133,6 +135,9 @@ pub struct App {
     exit_by: Option<Instant>,
     /// Окно закрывается: записи больше нет, файлы закрыты.
     closing: bool,
+    /// Номер текущей встречи: конечные события (`Left`, `JoinFailed`) несут его, и поздний
+    /// конец прежней встречи отбрасывается, а не выкидывает из новой.
+    session_seq: u64,
 }
 
 impl App {
@@ -165,7 +170,7 @@ impl App {
             Err(error) => (Settings::default(), Some(error.to_string())),
         };
         let mut app = Self {
-            rt,
+            rt: Some(rt),
             ctx,
             media: RoomMedia::default(),
             question: None,
@@ -192,6 +197,7 @@ impl App {
             window: None,
             exit_by: None,
             closing: false,
+            session_seq: 0,
         };
         // Файл настроек не читается: пользователь узнаёт об этом тостом, дальше — пустой список.
         if let Some(error) = settings_error {
@@ -200,6 +206,16 @@ impl App {
         }
         app.launch();
         app
+    }
+
+    /// Runtime приложения. `None` — только внутри `Drop` (после `take`), при живом
+    /// приложении runtime есть всегда.
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        #[expect(
+            clippy::expect_used,
+            reason = "инвариант: None появляется только в Drop, когда приложение уже умирает"
+        )]
+        self.rt.as_ref().expect("runtime жив, пока живо приложение")
     }
 
     /// Запуск (8.4, решение 3): пустой список — «Ваши серверы»; с серверами — окно
@@ -223,7 +239,7 @@ impl App {
             servers.status = Status::Checking;
         }
         let tx = self.lookup_tx.clone();
-        self.rt.spawn(async move {
+        self.rt().spawn(async move {
             let checked = link.clone();
             let result = tokio::task::spawn_blocking(move || crate::api::fetch_server(&checked))
                 .await
@@ -283,7 +299,7 @@ impl App {
         if let Some(audio) = &self.shared_audio {
             return Some(Arc::clone(audio));
         }
-        let _guard = self.rt.enter();
+        let _guard = self.rt().enter();
         match livekit::prelude::PlatformAudio::new() {
             Ok(audio) => {
                 log::info!("аудиоподсистема запущена");
@@ -302,7 +318,7 @@ impl App {
     fn lobby_audio(&mut self) -> LobbyAudio {
         let audio = self.platform_audio();
         // Guard держим до конца start: тракт спавнит задачи из текущего контекста.
-        let _guard = self.rt.enter();
+        let _guard = self.rt().enter();
         let mut lobby = LobbyAudio::start(
             self.settings.microphone_on,
             self.settings.enhanced_noise_suppression_on,
@@ -329,6 +345,17 @@ impl App {
         if let Err(error) = self.settings.save(&self.settings_path) {
             log::warn!("{error}");
         }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Встреча, зависшая в синхронном вызове ADM (инцидент 2026-11-27), иначе держит
+        // выключение runtime вечно — процесс не завершается после закрытия окна. Даём
+        // задачам срок на предсказуемый конец (conventions.md §13), остальных бросаем:
+        // окно закрыто, дособиравшиеся задачи свои концы уже не покажут.
+        let Some(rt) = self.rt.take() else { return };
+        rt.shutdown_timeout(Duration::from_secs(2));
     }
 }
 

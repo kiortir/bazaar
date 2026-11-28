@@ -10,6 +10,10 @@ use super::dialogs::{CANCEL, item, section};
 
 const LOADING: &str = "Собираем список мониторов и окон…";
 const SHOW: &str = "Показывать";
+/// Резерв высоты под список и кнопки, пока список собирается: диалог не «прыгает»
+/// размером, когда список приходит. Максимум списка — 320 (прокрутка), под ним
+/// отступ и ряд кнопок.
+const PICKER_RESERVED: f32 = 360.0;
 
 #[cfg(test)]
 mod tests;
@@ -141,6 +145,8 @@ pub fn show_what_to_show(ctx: &egui::Context, picker: &mut SourcePicker) -> Opti
                     ui.add(egui::Spinner::new().size(14.0));
                     ui.label(egui::RichText::new(LOADING).small().color(theme::TEXT_TERTIARY));
                 });
+                // Диалог сразу размером «со списком»: появление списка не растягивает его.
+                ui.set_min_height(PICKER_RESERVED);
             }
             Picker::Failed(error) => {
                 ui.label(

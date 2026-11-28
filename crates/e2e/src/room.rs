@@ -44,6 +44,7 @@ impl Member {
             preview_target: Arc::new(ScreenTarget::default()),
         };
         // Handle не держится — как в окне (`app/actions.rs`): конец приходит событием.
+        // Номер встречи 0: у приёмки одна сессия на клиента, тег ни с чем не путается.
         drop(session::spawn(
             target.clone(),
             name.to_string(),
@@ -52,6 +53,7 @@ impl Member {
             None,
             sink,
             commands_rx,
+            0,
             rt.handle(),
         ));
         Self { commands, events, rt }
@@ -201,9 +203,10 @@ impl Member {
     }
 
     /// Ждёт `Left`; в значении — заметка выхода (пустая при самостоятельном выходе).
+    /// Тег сессии не проверяется: у приёмки одна сессия на клиента.
     pub fn left(&mut self) -> String {
         self.expect("Left", Duration::from_secs(15), |event| match event {
-            UiEvent::Left { notice } => Some(notice.clone()),
+            UiEvent::Left { notice, .. } => Some(notice.clone()),
             _ => None,
         })
     }

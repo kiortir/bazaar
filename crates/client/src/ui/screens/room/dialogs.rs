@@ -72,25 +72,28 @@ impl ExitQuestion {
 
 /// Пункт списка поповера и диалога: строка 34 px, текст слева, галочка справа у выбранного.
 pub(crate) fn item(ui: &mut egui::Ui, id: egui::Id, text: &str, chosen: bool) -> bool {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
-    // Подсветка наведения с прошлого кадра: рисуется до содержимого, чтобы не закрыть текст.
-    if ui.ctx().read_response(id).is_some_and(|previous| previous.hovered()) {
+    let (rect, hover) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
+    // Подсветка наведения по ответу выделения строки: rect прошлого кадра отставал
+    // при сдвиге списка. Содержимое не прилипает к краям строки.
+    if hover.hovered() {
         ui.painter()
             .rect_filled(rect, 8.0, egui::Color32::from_white_alpha(0x0F));
     }
-    let mut row = ui.new_child(
+    let mut line = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(10.0, 0.0)))
+            .max_rect(rect.shrink2(egui::vec2(widgets::ROW_INSET, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     let color = if chosen { theme::TEXT } else { theme::TEXT_SECONDARY };
-    row.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(color)).truncate());
-    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    line.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(color)).truncate());
+    line.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if chosen {
             let (mark, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
             check_mark(ui.painter(), mark.center(), theme::IVORY);
         }
     });
+    // Строка регистрируется последней: хит-тест egui отдаёт клик нарисованному позже,
+    // и клик по любому месту строки, включая текст, доходит до неё, а не мимо.
     ui.interact(rect, id, egui::Sense::click()).clicked()
 }
 

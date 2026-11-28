@@ -94,3 +94,8 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.matrixmultiply]
 opt-level = 3
+# RNNoise работает на каждом кадре воздушного пути всегда (tract.rs): без оптимизации
+# отладочная сборка подходит к бюджету реального времени на кадр 10 мс — отсюда
+# вялый индикатор уровня и подползающая задержка в dev-сборке.
+[profile.dev.package.nnnoiseless]
+opt-level = 3

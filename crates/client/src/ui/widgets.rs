@@ -15,6 +15,11 @@ use std::time::Duration;
 use crate::ui::theme;
 use egui::{Color32, FontId, RichText, Sense, Stroke, StrokeKind, WidgetText};
 
+/// Единый горизонтальный отступ содержимого кастомных строк от их краёв (строка сервера,
+/// шапка сервера, строка комнаты, строка пользователя, строка участника). Подсветка
+/// наведения и активная подложка остаются на всю строку — содержимое не прилипает к краям.
+pub const ROW_INSET: f32 = 12.0;
+
 /// Кнопка-действие («Войти», «Создать»): слоновая кость, тёмный текст, радиус 10.
 pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
@@ -233,11 +238,14 @@ pub fn mic_off_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, colo
     painter.line_segment([center - offset, center + offset], stroke);
 }
 
-/// Индикатор уровня микрофона: рамка `LINE`, заливка `GREEN` на `level` ширины.
-/// `enabled == false` — рамка остаётся пустой.
+/// Индикатор уровня микрофона: фон `SURFACE`, рамка `LINE`, заливка `GREEN` на `level`
+/// ширины. `enabled == false` — рамка остаётся пустой.
 pub fn level_bar(ui: &mut egui::Ui, level: f32, enabled: bool) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), Sense::hover());
     let painter = ui.painter();
+    // Фон чуть светлее `MAIN`: шкала читается как шкала и на тишине, а не как пустая
+    // полоска вёрстки рядом с селектами.
+    painter.rect_filled(rect, 3.0, theme::SURFACE);
     painter.rect_stroke(rect, 3.0, Stroke::new(1.0, theme::LINE), StrokeKind::Inside);
     if enabled {
         let inner = rect.shrink(2.0);

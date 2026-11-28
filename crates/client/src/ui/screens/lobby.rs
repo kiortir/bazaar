@@ -111,6 +111,12 @@ impl Lobby {
 const JOIN: &str = "Присоединиться";
 const NO_ONE: &str = "В комнате пока никого нет";
 const MICROPHONE_OFF: &str = "Микрофон выключен";
+/// Пустой поповер селекта — не пустой прямоугольник: списки ещё собираются фоновым
+/// запросом (`devices_pending`) или устройств не нашлось вовсе.
+const DEVICES_PENDING: &str = "Список устройств обновляется…";
+const DEVICES_MISSING: &str = "Устройства не найдены";
+/// Устройство вывода не переключилось: строка под селектами, в значении — причина.
+const OUTPUT_SWITCH_FAILED: &str = "Устройство вывода не переключилось";
 
 /// Рисует лобби: сайдбар (`shell.rs`), шапку над основной областью и саму основную область.
 pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<LobbyAction> {
@@ -335,6 +341,11 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
         .audio
         .as_ref()
         .map_or_else(|| (Vec::new(), Vec::new()), |audio| audio.devices().clone());
+    let devices_pending = state.audio.as_ref().is_some_and(LobbyAudio::devices_pending);
+    let output_error = state
+        .audio
+        .as_ref()
+        .and_then(|audio| audio.output_error().map(str::to_string));
     let level = state.audio.as_mut().map_or(0.0, LobbyAudio::poll_level);
     let microphone_on = state.audio.as_ref().is_some_and(LobbyAudio::microphone_on);
     let choice = state
@@ -351,6 +362,7 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
                 "Микрофон",
                 &microphones,
                 choice.0.as_deref(),
+                devices_pending,
                 &mut |id| LobbyAction::SelectMicrophone(Some(id.to_owned())),
                 actions,
             );
@@ -366,29 +378,56 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
             "Выход",
             &outputs,
             choice.1.as_deref(),
+            devices_pending,
             &mut |id| LobbyAction::SelectOutput(Some(id.to_owned())),
             actions,
         );
-        // Ширина шкалы по прототипу: узкая полоска рядом с селектами.
-        ui.scope(|ui| {
-            ui.set_max_width(140.0);
-            crate::ui::widgets::level_bar(ui, level, microphone_on);
-        });
+        // Ширина шкалы по прототипу: узкая полоска рядом с селектами. Без живого микрофона
+        // шкалы нет: пустая полоска читается как элемент вёрстки, а не индикатор.
+        if microphone_on {
+            ui.scope(|ui| {
+                ui.set_max_width(140.0);
+                crate::ui::widgets::level_bar(ui, level, microphone_on);
+            });
+        }
     });
+    // Не переключившееся устройство вывода — строкой под селектами, пока не сменилось.
+    if let Some(error) = output_error {
+        ui.label(
+            egui::RichText::new(format!("{OUTPUT_SWITCH_FAILED}: {error}"))
+                .small()
+                .color(crate::ui::theme::TEXT_TERTIARY),
+        );
+    }
 }
 
 /// Селект устройства — поповер со списком и галочкой у выбранного (спека 10: не `ComboBox`).
+/// Пустой список — не пустой прямоугольник: показывается причина (`devices_pending` —
+/// списки ещё собираются фоновым запросом).
 fn device_select(
     ui: &mut egui::Ui,
     caption: &str,
     devices: &[crate::session::Device],
     chosen: Option<&str>,
+    devices_pending: bool,
     action: &mut dyn FnMut(&str) -> LobbyAction,
     actions: &mut Vec<LobbyAction>,
 ) {
     let button = crate::ui::widgets::button(ui, caption);
     egui::Popup::from_toggle_button_response(&button).show(|ui| {
         ui.set_min_width(200.0);
+        if devices.is_empty() {
+            ui.label(
+                egui::RichText::new(if devices_pending {
+                    DEVICES_PENDING
+                } else {
+                    DEVICES_MISSING
+                })
+                .small()
+                .color(crate::ui::theme::TEXT_TERTIARY),
+            );
+            return;
+        }
         for device in devices {
             ui.horizontal(|ui| {
                 let selected = chosen == Some(device.id.as_str());
@@ -582,5 +621,49 @@ mod tests {
         assert!(text("Штаб"), "имя сервера в шапке сайдбара");
         assert!(text("Комнаты"));
         assert!(text("Анна"), "кто в комнате — под строкой комнаты");
+    }
+
+    /// Клик по кнопке с подписью: кадр поиска прямоугольника, нажатие и отпускание.
+    fn click_by_label(ctx: &egui::Context, state: &mut Lobby, label: &str) -> Vec<LobbyAction> {
+        for _ in 0..2 {
+            let _ = show_offscreen(ctx, state);
+        }
+        let (_, texts) = show_offscreen(ctx, state);
+        let target = texts
+            .iter()
+            .find(|(t, _)| t == label)
+            .map_or_else(|| panic!("«{label}» не нарисован"), |(_, pos)| *pos);
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let mut actions = Vec::new();
+        for event in [press(target, true), press(target, false)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state));
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            let _ = shapes;
+        }
+        actions
+    }
+
+    #[test]
+    fn empty_output_select_names_the_reason_instead_of_an_empty_rectangle() {
+        let ctx = egui::Context::default();
+        let mut state = lobby(vec![], true);
+        click_by_label(&ctx, &mut state, "Выход");
+        let (_, texts) = show_offscreen(&ctx, &mut state);
+        // Устройств нет, запрос в тестах не ходит: причина — «не найдены», а не пустой поповер.
+        assert!(
+            texts.iter().any(|(t, _)| t == DEVICES_MISSING),
+            "плейсхолдер пустого списка нарисован"
+        );
     }
 }

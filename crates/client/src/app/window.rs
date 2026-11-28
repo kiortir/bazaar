@@ -26,6 +26,10 @@ impl App {
             self.question = Some(ExitQuestion::CloseWindow);
             return true;
         }
+        // Встрече «Выйти» уходит сразу, не дожидаясь разборки окна: закрытие комнаты и
+        // прощание с сервером идут параллельно с закрытием окна, и процесс завершается
+        // без заметной паузы на уборке в `Drop`.
+        self.send_command(SessionCommand::Leave);
         false
     }
 
