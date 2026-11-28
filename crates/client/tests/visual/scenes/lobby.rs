@@ -2,12 +2,12 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::api::{ApiParticipant, RoomInfo};
-use crate::audio::devices::LobbyAudio;
-use crate::ui::screens::lobby::{self, Lobby, Poll};
-use crate::ui::screens::shell;
-use crate::ui::toasts::{MARGIN, Toasts};
-use crate::ui::visual::scenes::Scene;
+use crate::scenes::Scene;
+use kiotalk_client::api::{ApiParticipant, RoomInfo};
+use kiotalk_client::audio::devices::LobbyAudio;
+use kiotalk_client::ui::screens::lobby::{self, Lobby, Poll};
+use kiotalk_client::ui::screens::shell;
+use kiotalk_client::ui::toasts::{MARGIN, Toasts};
 
 /// Тосты живут 3,6 с от момента появления, а `Instant` подделать нельзя. Ставим
 /// тосты на час вперёд от реального «сейчас»: сколько бы кадров ни гонял харнесс
@@ -132,7 +132,7 @@ fn lobby_with_toasts_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     })
 }
 
-pub(crate) fn inventory() -> Vec<Scene> {
+pub fn inventory() -> Vec<Scene> {
     vec![
         Scene {
             name: "lobby_empty",

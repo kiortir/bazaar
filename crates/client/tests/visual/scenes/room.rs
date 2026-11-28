@@ -1,12 +1,12 @@
 //! Сцены комнаты (спека, раздел 6): плитки, выключенный микрофон, показ экрана,
 //! пикер «Что показать» и диалоги комнаты.
-use crate::api::RoomInfo;
-use crate::session::{Device, ParticipantRow};
-use crate::share::capture::{CaptureKind, CaptureTarget};
-use crate::ui::screens::room::dialogs::{self, Devices, ExitQuestion};
-use crate::ui::screens::room::pickers::{self, SourcePicker};
-use crate::ui::screens::room::{self, Room, RoomMedia};
-use crate::ui::visual::scenes::Scene;
+use crate::scenes::Scene;
+use kiotalk_client::api::RoomInfo;
+use kiotalk_client::session::{Device, ParticipantRow};
+use kiotalk_client::share::capture::{CaptureKind, CaptureTarget};
+use kiotalk_client::ui::screens::room::dialogs::{self, Devices, ExitQuestion};
+use kiotalk_client::ui::screens::room::pickers::{self, SourcePicker};
+use kiotalk_client::ui::screens::room::{self, Room, RoomMedia};
 
 /// Участник комнаты — копия фикстур `mod tests` экрана («почему»: тестовые
 /// хелперы экрана наружу не видны, дублирование фикстур принято
@@ -197,7 +197,7 @@ fn room_exit_question_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     })
 }
 
-pub(crate) fn inventory() -> Vec<Scene> {
+pub fn inventory() -> Vec<Scene> {
     vec![
         Scene {
             name: "room_with_participants",

@@ -116,6 +116,7 @@ impl LinkCheck {
     }
 
     /// Состояние для экрана.
+    #[must_use]
     pub fn state(&self) -> LinkState {
         self.state.clone()
     }

@@ -1,9 +1,9 @@
 //! Сцены сайдбара (спека, раздел 6): сервер с occupant'ами, открытое меню сервера
 //! и поповер «Имя» над строкой пользователя.
-use crate::api::RoomInfo;
-use crate::ui::screens::shell::{self, Chrome, Occupant, RoomFlags, Server, StatusLine};
-use crate::ui::theme;
-use crate::ui::visual::scenes::Scene;
+use crate::scenes::Scene;
+use kiotalk_client::api::RoomInfo;
+use kiotalk_client::ui::screens::shell::{self, Chrome, Occupant, RoomFlags, Server, StatusLine};
+use kiotalk_client::ui::theme;
 
 /// Комната по умолчанию — копия хелпера `room()` из `mod tests` экрана
 /// («почему»: тестовые хелперы экрана наружу не видны, дублирование фикстур
@@ -117,7 +117,7 @@ fn shell_user_popover_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     Box::new(move |ui| draw_sidebar(ui, &mut chrome))
 }
 
-pub(crate) fn inventory() -> Vec<Scene> {
+pub fn inventory() -> Vec<Scene> {
     vec![
         Scene {
             name: "shell_sidebar_with_occupants",

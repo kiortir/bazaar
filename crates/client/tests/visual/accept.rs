@@ -2,7 +2,7 @@
 use egui::epaint::ClippedShape;
 
 /// Нарушение правила: что, где, с чем и на сколько (спека, разделы 3 и 7).
-pub(crate) struct Violation {
+pub struct Violation {
     /// Имя правила: `no_overlaps` | `text_fits_container` | `within_viewport`.
     pub rule: &'static str,
     /// Текст субъекта.
@@ -16,7 +16,7 @@ pub(crate) struct Violation {
 }
 
 /// Текст кадра: строка, прямоугольник и clip-прямоугольник контейнера.
-pub(crate) struct TextBox {
+pub struct TextBox {
     /// Нарисованный текст.
     pub text: String,
     /// Прямоугольник галлеи.
@@ -26,7 +26,7 @@ pub(crate) struct TextBox {
 }
 
 /// Тексты кадра из фигур.
-pub(crate) fn text_boxes(shapes: &[ClippedShape]) -> Vec<TextBox> {
+pub fn text_boxes(shapes: &[ClippedShape]) -> Vec<TextBox> {
     shapes
         .iter()
         .filter_map(|clipped| match &clipped.shape {
@@ -49,7 +49,7 @@ fn empty(boxed: &TextBox) -> bool {
 }
 
 /// Пересечение текст-текст в одном clip-слое; `allowed` — пары намеренно наложенных.
-pub(crate) fn no_overlaps(texts: &[TextBox], allowed: &[(&str, &str)]) -> Vec<Violation> {
+pub fn no_overlaps(texts: &[TextBox], allowed: &[(&str, &str)]) -> Vec<Violation> {
     let mut violations = Vec::new();
     for (i, a) in texts.iter().enumerate() {
         if empty(a) {
@@ -93,7 +93,7 @@ pub(crate) fn no_overlaps(texts: &[TextBox], allowed: &[(&str, &str)]) -> Vec<Vi
 
 /// Текст вылезает из clip-контейнера вправо (горизонталь; вертикаль — нормальный
 /// скролл, спека, раздел 7).
-pub(crate) fn text_fits_container(texts: &[TextBox]) -> Vec<Violation> {
+pub fn text_fits_container(texts: &[TextBox]) -> Vec<Violation> {
     texts
         .iter()
         // Полпикселя допуска: попадание в целевой пиксель — не нарушение.
@@ -128,7 +128,7 @@ fn scroll_layer(clip: &egui::Rect, viewport: &egui::Rect) -> bool {
 /// Текст за пределами вьюпорта. Слои, обрезанные контейнером строго внутри
 /// вьюпорта (скролл-контент), не проверяются: их обрезали нарочно
 /// (спека, раздел 7); корневой слой окна проверяется.
-pub(crate) fn within_viewport(texts: &[TextBox], viewport: egui::Rect) -> Vec<Violation> {
+pub fn within_viewport(texts: &[TextBox], viewport: egui::Rect) -> Vec<Violation> {
     texts
         .iter()
         // Скролл-слой пропускаем: его clip строго внутри вьюпорта, контент
@@ -152,7 +152,7 @@ pub(crate) fn within_viewport(texts: &[TextBox], viewport: egui::Rect) -> Vec<Vi
 }
 
 /// Отчёт: строка на нарушение; пустая строка — нарушений нет.
-pub(crate) fn report(violations: &[Violation]) -> String {
+pub fn report(violations: &[Violation]) -> String {
     let mut lines: Vec<String> = Vec::new();
     for violation in violations {
         let line = match violation.rule {
@@ -217,12 +217,9 @@ mod tests {
     /// Рисует подписи в заданных прямоугольниках и возвращает тексты кадра.
     fn frame(labels: &[(egui::Rect, &str)]) -> Vec<TextBox> {
         let ctx = egui::Context::default();
-        crate::ui::theme::install(&ctx);
+        kiotalk_client::ui::theme::install(&ctx);
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                crate::ui::visual::harness::VIEWPORT,
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, crate::harness::VIEWPORT)),
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
@@ -255,7 +252,7 @@ mod tests {
     #[test]
     fn disjoint_texts_produce_no_violations() {
         let texts = frame(&[(INSIDE_A, "A"), (INSIDE_B, "B")]);
-        let viewport = crate::ui::visual::harness::viewport_rect();
+        let viewport = crate::harness::viewport_rect();
         assert_eq!(texts.len(), 2, "обе подписи в кадре");
         assert_eq!(texts[0].clip, viewport, "clip подписи — вьюпорт");
         assert!(no_overlaps(&texts, &[]).is_empty(), "без наложений");
@@ -332,7 +329,7 @@ mod tests {
     #[test]
     fn text_outside_viewport_is_reported() {
         let texts = frame(&[(OUTSIDE_A, "A")]);
-        let viewport = crate::ui::visual::harness::viewport_rect();
+        let viewport = crate::harness::viewport_rect();
         assert_eq!(texts[0].clip, viewport, "корневой слой: clip совпадает с вьюпортом");
         let violations = within_viewport(&texts, viewport);
         assert_eq!(violations.len(), 1, "текст за правым краем ловится");
@@ -351,7 +348,7 @@ mod tests {
         // Галлея ниже нижнего края вьюпорта (800), как в скролл-контенте.
         let below_viewport = egui::Rect::from_min_max(egui::pos2(20.0, 790.0), egui::pos2(120.0, 810.0));
         let mut texts = frame(&[(below_viewport, "строка в скролле")]);
-        let viewport = crate::ui::visual::harness::viewport_rect();
+        let viewport = crate::harness::viewport_rect();
         // ScrollArea обрезает контент строго внутри вьюпорта.
         texts[0].clip = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(600.0, 700.0));
         assert!(

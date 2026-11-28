@@ -36,11 +36,13 @@ pub const INK_ON_BLUE: Color32 = Color32::from_rgb(0x0B, 0x1A, 0x2A);
 pub const RED_TEXT: Color32 = Color32::from_rgb(0xFF, 0x9A, 0x96);
 
 /// Подложка показа: синий с прозрачностью 16 % (прототип, `--live-t`).
+#[must_use]
 pub fn blue_tint() -> Color32 {
     BLUE.gamma_multiply(0.16)
 }
 
 /// Подложка записи и выключенного микрофона: красный с прозрачностью 15 % (прототип, `--rec-t`).
+#[must_use]
 pub fn red_tint() -> Color32 {
     RED.gamma_multiply(0.15)
 }
@@ -59,6 +61,7 @@ pub const AVATAR_COLORS: [Color32; 8] = [
 
 /// Семейство с начертанием 600: заголовки экранов и диалогов, имена, сервер в шапке (7.2).
 /// `RichText::strong()` в egui 0.37 меняет только цвет, поэтому вес — отдельным семейством.
+#[must_use]
 pub fn heavy_family() -> FontFamily {
     FontFamily::Name("golos-heavy".into())
 }
@@ -142,6 +145,7 @@ fn apply_palette(visuals: &mut Visuals) {
 
 /// Системная настройка «уменьшить движение»: TRUE, когда анимации окон отключены.
 /// Параметра в egui нет — читается напрямую (зонтик, «Что сверено»).
+#[must_use]
 pub fn reduced_motion() -> bool {
     #[cfg(windows)]
     {

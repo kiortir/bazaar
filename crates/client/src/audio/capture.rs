@@ -44,6 +44,11 @@ impl Capture {
     /// приёмки вместо WASAPI: `synthetic:sine-<Гц>` — тон, `synthetic:silence` —
     /// тишина. Кадры — 48 кГц, моно, i16. Ошибка возникает до возврата: захват либо
     /// пошёл, либо сообщено, что не смог.
+    ///
+    /// # Errors
+    ///
+    /// `Err` — устройство не открылось или вид синтетики неизвестен: WASAPI
+    /// отказался стартовать либо спецификация после `synthetic:` не распознана.
     pub fn start(
         device: Option<String>,
         frames: UnboundedSender<Vec<i16>>,

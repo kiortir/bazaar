@@ -43,6 +43,7 @@ pub enum Picker {
 }
 
 impl SourcePicker {
+    #[must_use]
     pub fn is_closed(&self) -> bool {
         self.state == Picker::Closed
     }
@@ -71,14 +72,8 @@ impl SourcePicker {
         };
     }
 
-    /// Клик по источнику в списке.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "интерфейс для тестов «Что показать»: в проде выбор делает show_what_to_show напрямую"
-        )
-    )]
+    /// Клик по источнику в списке. Интерфейс для тестов «Что показать»: в проде
+    /// выбор делает `show_what_to_show` напрямую.
     pub fn choose(&mut self, target: &CaptureTarget) {
         if let Picker::Listed { chosen, .. } = &mut self.state {
             *chosen = Some(target.clone());
