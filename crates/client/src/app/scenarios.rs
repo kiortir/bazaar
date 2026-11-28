@@ -5,11 +5,14 @@
 //! `current_thread`-runtime не прокручиваются (conventions §5).
 use std::time::Instant;
 
-use super::testkit::{app_at_launch, lookup, participants, server};
+use super::testkit::{app_at_launch, app_in_lobby, lookup, participants, server};
 use super::*;
+use crate::session::JoinError;
 use crate::session::Sharing;
+use crate::share::capture::{CaptureKind, CaptureTarget};
 use crate::ui::screens::lobby::LobbyAction;
 use crate::ui::screens::room::RoomAction;
+use crate::ui::screens::room::pickers::Picker;
 
 /// Микрофон, который сценарии выбирают в лобби: настоящий путь «действие лобби →
 /// `choice` → сессия». Тракт в лобби не стартует, генератор кадров не нужен.
@@ -101,13 +104,16 @@ fn enter_server_join_room_leave_and_rejoin() {
 
     // «Выйти»: лобби открывается сразу, не дожидаясь сети (8.8).
     app.handle_room_action(RoomAction::Leave);
-    assert!(matches!(
-        app.screen,
-        Screen::Server(ServerState {
-            view: ServerView::Lobby(_),
-            ..
-        })
-    ));
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Lobby(_),
+                ..
+            })
+        ),
+        "лобби открывается сразу, не дожидаясь сети (8.8)"
+    );
     assert_eq!(drain(&mut rx), vec![SessionCommand::Leave]);
 
     // Свой выход: конец встречи закрывает канал; заметок и тостов нет.
@@ -148,4 +154,144 @@ fn enter_server_join_room_leave_and_rejoin() {
     assert!(app.commands.is_some(), "канал второй встречи жив");
     assert!(app.room_view().is_some(), "комната открыта");
     assert!(app.toasts.texts(Instant::now()).is_empty(), "чужой конец — без тоста");
+}
+
+#[test]
+fn join_failure_recovers_with_retry() {
+    let mut app = app_in_lobby();
+    app.join_room();
+    capture_commands(&mut app);
+    assert_eq!(app.session_seq, 1, "первая попытка — первый номер");
+
+    // Сессия не подключилась (сеть): лобби показывает отказ и готово к повтору.
+    feed(
+        &mut app,
+        UiEvent::JoinFailed {
+            error: JoinError::Unavailable,
+            session: 1,
+        },
+    );
+    let Screen::Server(state) = &mut app.screen else {
+        panic!("сервер открыт")
+    };
+    let ServerView::Lobby(lobby) = &mut state.view else {
+        panic!("лобби открыто")
+    };
+    assert!(!lobby.joining, "вход сброшен");
+    assert_eq!(lobby.join_error, Some(JoinError::Unavailable));
+    assert!(
+        lobby.audio.is_some(),
+        "тракт лобби пересобран поверх того же платформенного аудио"
+    );
+    assert!(lobby.poll.due(Instant::now()), "опрос перезапущен с начала расписания");
+
+    // Повторный вход: новая встреча со своим номером и свежим каналом.
+    let mut rx = join(&mut app);
+    assert_eq!(app.session_seq, 2, "новая попытка — новый номер встречи");
+    assert!(app.room_view().is_some(), "после повтора — комната");
+    assert_eq!(
+        drain(&mut rx),
+        vec![] as Vec<SessionCommand>,
+        "выбор устройств пуст — применять к сессии нечего"
+    );
+}
+
+#[test]
+fn screen_share_starts_stops_and_survives_failure() {
+    let mut app = app_in_lobby();
+    let mut rx = join(&mut app);
+    let monitor = CaptureTarget {
+        kind: CaptureKind::Screen,
+        id: 1,
+        label: "Монитор 1".to_string(),
+    };
+
+    // «Показать экран»: список собирается, команда уходит сессии.
+    app.handle_room_action(RoomAction::PickScreenSource);
+    assert_eq!(drain(&mut rx), vec![SessionCommand::ListCaptureSources]);
+    assert_eq!(app.room_view().unwrap().picker.state, Picker::Loading);
+
+    // Список пришёл: мониторы и окна в диалоге.
+    feed(&mut app, UiEvent::CaptureSources(Ok(vec![monitor.clone()])));
+    assert_eq!(
+        app.room_view().unwrap().picker.state,
+        Picker::Listed {
+            sources: vec![monitor.clone()],
+            chosen: None,
+            error: None,
+        }
+    );
+
+    // «Показывать»: выбор и подтверждение — как это делает `ui()` через `show_what_to_show`.
+    let target = {
+        let view = app.room_view().unwrap();
+        view.picker.choose(&monitor);
+        view.picker.confirm().expect("источник выбран")
+    };
+    app.start_share(target);
+    assert_eq!(app.room_view().unwrap().sharing, Sharing::Starting);
+    assert_eq!(
+        drain(&mut rx),
+        vec![SessionCommand::StartScreenShare {
+            target: monitor.clone()
+        }]
+    );
+
+    // Сессия опубликовала захват: окно показывает «идёт показ» с названием источника.
+    feed(&mut app, UiEvent::Sharing(Sharing::Active("Монитор 1".to_string())));
+    assert_eq!(
+        app.room_view().unwrap().sharing,
+        Sharing::Active("Монитор 1".to_string())
+    );
+
+    // «Остановить»: команда уходит, сессия снимает состояние.
+    app.handle_room_action(RoomAction::StopScreenShare);
+    assert_eq!(drain(&mut rx), vec![SessionCommand::StopScreenShare]);
+    feed(&mut app, UiEvent::Sharing(Sharing::Idle));
+    assert_eq!(app.room_view().unwrap().sharing, Sharing::Idle);
+
+    // Повторная попытка: список снова собирается, показ снова запускается.
+    app.handle_room_action(RoomAction::PickScreenSource);
+    assert_eq!(drain(&mut rx), vec![SessionCommand::ListCaptureSources]);
+    feed(&mut app, UiEvent::CaptureSources(Ok(vec![monitor.clone()])));
+    let target = {
+        let view = app.room_view().unwrap();
+        view.picker.choose(&monitor);
+        view.picker.confirm().expect("источник выбран")
+    };
+    app.start_share(target);
+    assert_eq!(
+        drain(&mut rx),
+        vec![SessionCommand::StartScreenShare {
+            target: monitor.clone()
+        }]
+    );
+
+    // Захват не начался: сессия сначала снимает «запускается», потом называет
+    // причину — диалог открывается снова с прежним выбором и причиной.
+    feed(&mut app, UiEvent::Sharing(Sharing::Idle));
+    feed(
+        &mut app,
+        UiEvent::ShareFailed {
+            reason: "захватчик не смог начать захват".to_string(),
+        },
+    );
+    let view = app.room_view().unwrap();
+    assert_eq!(view.sharing, Sharing::Idle);
+    assert!(
+        matches!(
+            &view.picker.state,
+            Picker::Listed {
+                error: Some(reason),
+                chosen: Some(chosen),
+                ..
+            } if reason == "захватчик не смог начать захват" && *chosen == monitor
+        ),
+        "диалог открыт снова с причиной и прежним выбором"
+    );
+    assert_eq!(
+        drain(&mut rx),
+        vec![] as Vec<SessionCommand>,
+        "на отказ сессия команда не шлёт"
+    );
 }
