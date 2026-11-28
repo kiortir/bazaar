@@ -20,7 +20,9 @@ pub const LINE: Color32 = Color32::from_rgba_premultiplied(0x13, 0x13, 0x13, 0x1
 pub const LINE_STRONG: Color32 = Color32::from_rgba_premultiplied(0x21, 0x21, 0x21, 0x21);
 pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF0, 0xEB);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xAF, 0xB3, 0xB9);
-pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(0x86, 0x8A, 0x92);
+/// Третий уровень поднят с `#868A92` прототипа: на Поверхности тот давал 4,37:1 —
+/// ниже 4,5:1 WCAG (контраст по токенам, приёмка v2 2026-11-28).
+pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(0x8B, 0x8F, 0x97);
 pub const TEXT_TERTIARY_RAISED: Color32 = Color32::from_rgb(0xA0, 0xA4, 0xAC);
 /// Слоновая кость: основные кнопки и рамка фокуса; текст на ней — тёмный.
 pub const IVORY: Color32 = Color32::from_rgb(0xF2, 0xF0, 0xEB);
@@ -188,6 +190,104 @@ mod tests {
         assert_eq!(INK_ON_BLUE, Color32::from_rgb(0x0B, 0x1A, 0x2A));
         assert_eq!(RED_TEXT, Color32::from_rgb(0xFF, 0x9A, 0x96));
         assert_eq!(AVATAR_COLORS.len(), 8);
+    }
+
+    // ---- контраст по токенам (приёмка v2, спека 2026-11-28) ----
+
+    /// Относительная яркость по WCAG 2.1: линейализация каналов и сумма с весами.
+    fn relative_luminance(color: Color32) -> f64 {
+        // Гамма-пространство sRGB: канал к [0;1], линейализация по формуле WCAG.
+        let channel = |value: u8| {
+            let c = f64::from(value) / 255.0;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.212_6 * channel(color.r()) + 0.715_2 * channel(color.g()) + 0.072_2 * channel(color.b())
+    }
+
+    /// Отношение контраста WCAG: от 1:1 (неразличимо) до 21:1 (чёрный на белом).
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let (light, dark) = {
+            let (la, lb) = (relative_luminance(a), relative_luminance(b));
+            if la >= lb { (la, lb) } else { (lb, la) }
+        };
+        (light + 0.05) / (dark + 0.05)
+    }
+
+    /// Накладывает полупрозрачный слой на подложку в гамма-пространстве — так egui
+    /// смешивает цвета на экране (подложки-tint рисуются поверх панелей).
+    fn tint_over(tint: Color32, bg: Color32) -> Color32 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "округлённая альфа-смесь неотрицательна и не выше 255 — приведение к u8 без потерь"
+        )]
+        let mix = |fg: u8, bg: u8| {
+            let alpha = f32::from(tint.a()) / 255.0;
+            (f32::from(fg) * alpha + f32::from(bg) * (1.0 - alpha)).round() as u8
+        };
+        Color32::from_rgb(mix(tint.r(), bg.r()), mix(tint.g(), bg.g()), mix(tint.b(), bg.b()))
+    }
+
+    /// Канонические пары «текст на подложке», которые рисует интерфейс: тёмные панели,
+    /// кнопки, слоновая кость, синяя кнопка, пилюля записи на красной подложке и
+    /// инициалы на дисках аватаров.
+    fn contrast_pairs() -> Vec<(String, Color32, Color32)> {
+        let mut pairs: Vec<(String, Color32, Color32)> = Vec::new();
+        let mut push = |name: String, text: Color32, bg: Color32| pairs.push((name, text, bg));
+        for bg in [WINDOW, SIDEBAR, MAIN, SURFACE, RAISED, FIELD] {
+            push(format!("TEXT на {bg:?}"), TEXT, bg);
+            push(format!("TEXT_SECONDARY на {bg:?}"), TEXT_SECONDARY, bg);
+        }
+        for bg in [WINDOW, SIDEBAR, MAIN, SURFACE, FIELD] {
+            push(format!("TEXT_TERTIARY на {bg:?}"), TEXT_TERTIARY, bg);
+        }
+        push("TEXT_TERTIARY_RAISED на RAISED".into(), TEXT_TERTIARY_RAISED, RAISED);
+        push("IVORY_TEXT на IVORY".into(), IVORY_TEXT, IVORY);
+        push("INK_ON_BLUE на BLUE".into(), INK_ON_BLUE, BLUE);
+        for bg in [WINDOW, SIDEBAR, MAIN, SURFACE, RAISED] {
+            push(format!("BLUE_TEXT на {bg:?}"), BLUE_TEXT, bg);
+        }
+        push("RED_TEXT на MAIN".into(), RED_TEXT, MAIN);
+        // Пилюля «Запись ведёт …»: красная подложка 15 % поверх основной области.
+        push(
+            "RED_TEXT на красной подложке".into(),
+            RED_TEXT,
+            tint_over(red_tint(), MAIN),
+        );
+        for (index, avatar) in AVATAR_COLORS.iter().enumerate() {
+            // Инициал имени на диске аватара — тот же тёмный, что на слоновой кости.
+            push(format!("Инициал на аватаре {index}"), IVORY_TEXT, *avatar);
+        }
+        pairs
+    }
+
+    #[test]
+    fn palette_contrast_passes_wcag() {
+        for (name, text, bg) in contrast_pairs() {
+            let ratio = contrast_ratio(text, bg);
+            assert!(ratio >= 4.5, "{name}: {ratio:.2}:1 — ниже 4,5:1 WCAG");
+        }
+    }
+
+    #[test]
+    fn every_text_token_is_covered_by_a_contrast_pair() {
+        let covered: Vec<Color32> = contrast_pairs().into_iter().map(|(_, text, _)| text).collect();
+        for (name, token) in [
+            ("TEXT", TEXT),
+            ("TEXT_SECONDARY", TEXT_SECONDARY),
+            ("TEXT_TERTIARY", TEXT_TERTIARY),
+            ("TEXT_TERTIARY_RAISED", TEXT_TERTIARY_RAISED),
+            ("IVORY_TEXT", IVORY_TEXT),
+            ("INK_ON_BLUE", INK_ON_BLUE),
+            ("BLUE_TEXT", BLUE_TEXT),
+            ("RED_TEXT", RED_TEXT),
+        ] {
+            assert!(covered.contains(&token), "токен {name} не закрыт парой контраста");
+        }
     }
 
     #[test]

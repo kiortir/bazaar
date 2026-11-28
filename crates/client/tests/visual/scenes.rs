@@ -6,7 +6,7 @@ pub mod servers;
 pub mod shell;
 
 use crate::accept::{no_overlaps, report, text_boxes, text_fits_container, within_viewport};
-use crate::harness::{VisualHarness, viewport_rect};
+use crate::harness::{NARROW_VIEWPORT, VisualHarness, viewport_rect};
 
 /// Замыкание отрисовки одного кадра сцены.
 /// («почему»: без алиаса поле `Scene::ui` ловит pedantic `type_complexity` —
@@ -46,6 +46,23 @@ pub fn run_scene(scene: &Scene) {
     harness.snapshot();
 }
 
+/// Узкий прогон сцены (приёмка v2): те же правила в 800×600, без снапшота —
+/// эталоны не растут, вёрстка на маленьком окне держится правилами.
+pub fn run_scene_narrow(scene: &Scene) {
+    let mut harness = VisualHarness::scene_at(scene.name, (scene.ui)(), NARROW_VIEWPORT);
+    harness.run();
+    let texts = text_boxes(&harness.shapes());
+    let mut violations = no_overlaps(&texts, scene.allowed_overlaps);
+    violations.extend(text_fits_container(&texts));
+    violations.extend(within_viewport(&texts, crate::harness::narrow_viewport_rect()));
+    let report = report(&violations);
+    assert!(
+        report.is_empty(),
+        "сцена `{}` на 800×600: нарушения правил:\n{report}",
+        scene.name
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,40 +90,74 @@ mod tests {
     /// Все сцены экрана servers.
     #[test]
     fn visual_servers_scenes() {
-        for scene in inventory().iter().filter(|s| s.name.starts_with("servers_")) {
-            run_scene(scene);
-        }
+        run_screen("servers_");
+    }
+
+    /// Все сцены экрана servers на узком вьюпорте (приёмка v2).
+    #[test]
+    fn visual_servers_scenes_narrow() {
+        run_screen_narrow("servers_");
     }
 
     /// Все сцены экрана connect («Добавить сервер» и проверка ссылки).
     #[test]
     fn visual_connect_scenes() {
-        for scene in inventory().iter().filter(|s| s.name.starts_with("connect_")) {
-            run_scene(scene);
-        }
+        run_screen("connect_");
+    }
+
+    /// Все сцены экрана connect на узком вьюпорте (приёмка v2).
+    #[test]
+    fn visual_connect_scenes_narrow() {
+        run_screen_narrow("connect_");
     }
 
     /// Все сцены экрана лобби.
     #[test]
     fn visual_lobby_scenes() {
-        for scene in inventory().iter().filter(|s| s.name.starts_with("lobby_")) {
-            run_scene(scene);
-        }
+        run_screen("lobby_");
+    }
+
+    /// Все сцены экрана лобби на узком вьюпорте (приёмка v2).
+    #[test]
+    fn visual_lobby_scenes_narrow() {
+        run_screen_narrow("lobby_");
     }
 
     /// Все сцены экрана комнаты.
     #[test]
     fn visual_room_scenes() {
-        for scene in inventory().iter().filter(|s| s.name.starts_with("room_")) {
-            run_scene(scene);
-        }
+        run_screen("room_");
+    }
+
+    /// Все сцены экрана комнаты на узком вьюпорте (приёмка v2).
+    #[test]
+    fn visual_room_scenes_narrow() {
+        run_screen_narrow("room_");
     }
 
     /// Все сцены сайдбара: список с occupant'ами, меню сервера, popover «Имя».
     #[test]
     fn visual_shell_scenes() {
-        for scene in inventory().iter().filter(|s| s.name.starts_with("shell_")) {
+        run_screen("shell_");
+    }
+
+    /// Все сцены сайдбара на узком вьюпорте (приёмка v2).
+    #[test]
+    fn visual_shell_scenes_narrow() {
+        run_screen_narrow("shell_");
+    }
+
+    /// Прогоняет все сцены экрана с заданным префиксом.
+    fn run_screen(prefix: &str) {
+        for scene in inventory().iter().filter(move |s| s.name.starts_with(prefix)) {
             run_scene(scene);
+        }
+    }
+
+    /// Узкий прогон всех сцен экрана с заданным префиксом (приёмка v2).
+    fn run_screen_narrow(prefix: &str) {
+        for scene in inventory().iter().filter(move |s| s.name.starts_with(prefix)) {
+            run_scene_narrow(scene);
         }
     }
 
