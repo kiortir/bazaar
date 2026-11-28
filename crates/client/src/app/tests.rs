@@ -4,7 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::testkit::{SERVICE, URL, app, app_at_launch, app_in_lobby, lookup, me, participants, room, server};
+use super::testkit::{
+    SERVICE, URL, app, app_at_launch, app_in_lobby, lookup, me, participants, room, server, settings_path,
+};
 use super::*;
 use crate::api::{ApiParticipant, ServerBrief};
 use crate::session::{self, JoinError, Sharing};
@@ -138,6 +140,10 @@ fn remembered_server_with_an_unreadable_url_shows_the_status_line() {
 #[test]
 fn checked_link_remembers_the_server_and_hands_the_room_to_the_session() {
     let path = settings_path();
+    assert!(
+        path.starts_with(std::env::temp_dir()),
+        "настройки теста — только во временном каталоге"
+    );
     let mut app = app_at_launch();
     app.settings_path = path.clone();
     let _ = app.lookup_tx.send(lookup(&app, Ok(server())));

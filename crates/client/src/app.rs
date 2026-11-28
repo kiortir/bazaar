@@ -170,7 +170,7 @@ impl App {
         let (participants_tx, participants_rx) = mpsc::unbounded_channel();
         let (created_tx, created_rx) = mpsc::unbounded_channel();
 
-        let settings_path = settings_path();
+        let settings_path = user_config_path();
         let (settings, settings_error) = match Settings::load(&settings_path) {
             Ok(settings) => (settings, None),
             Err(error) => (Settings::default(), Some(error.to_string())),
@@ -397,7 +397,7 @@ impl Drop for App {
 }
 
 /// `%APPDATA%\kiotalk\config.toml`; на других системах — каталог настроек пользователя.
-fn settings_path() -> PathBuf {
+fn user_config_path() -> PathBuf {
     if cfg!(windows) {
         let base = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
         return base.join(APP_NAME).join("config.toml");
