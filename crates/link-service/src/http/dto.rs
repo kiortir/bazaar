@@ -27,6 +27,13 @@ pub struct LoginRequestDto {
     pub password: String,
 }
 
+/// Тело `POST /api/me/password`: старый и новый пароль.
+#[derive(Deserialize)]
+pub struct ChangePasswordRequestDto {
+    pub old: String,
+    pub new: String,
+}
+
 #[derive(Serialize)]
 pub struct RoomDto {
     pub id: String,

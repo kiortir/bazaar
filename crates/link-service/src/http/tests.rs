@@ -109,6 +109,7 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>, auth: 
 }
 
 const PASSWORD: &str = "parol-12345";
+const NEW_PASSWORD: &str = "новый-пароль-123";
 
 /// Учётка для сеяния: логин и хеш пароля на выбор теста.
 fn account(username: &str, password_hash: &str) -> StoredAccount {
@@ -621,6 +622,61 @@ async fn logout_revokes_the_session_token() {
     assert_eq!(status, StatusCode::OK);
     let (after, _) = call(&app, "GET", "/api/me", None, Some(&token)).await;
     assert_eq!(after, StatusCode::UNAUTHORIZED, "токен отозван");
+}
+
+#[tokio::test]
+async fn password_change_with_wrong_old_password_is_refused() {
+    let (app, _, _, _) = seeded_app("anna");
+    let token = login_token(&app, "anna", PASSWORD).await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/me/password",
+        Some(json!({ "old": "wrong", "new": NEW_PASSWORD })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn password_change_with_a_short_new_password_is_refused() {
+    let (app, _, _, _) = seeded_app("anna");
+    let token = login_token(&app, "anna", PASSWORD).await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/me/password",
+        // «короткий» из плана — ровно 8 символов и проходит валидацию; берём 7, как в тестах store.
+        Some(json!({ "old": PASSWORD, "new": "1234567" })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn password_change_revokes_every_session_including_the_current_one() {
+    let (app, _, _, _) = seeded_app("anna");
+    let first = login_token(&app, "anna", PASSWORD).await;
+    let second = login_token(&app, "anna", PASSWORD).await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/me/password",
+        Some(json!({ "old": PASSWORD, "new": NEW_PASSWORD })),
+        Some(&first),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (first_after, _) = call(&app, "GET", "/api/me", None, Some(&first)).await;
+    assert_eq!(first_after, StatusCode::UNAUTHORIZED, "текущая сессия тоже отозвана");
+    let (second_after, _) = call(&app, "GET", "/api/me", None, Some(&second)).await;
+    assert_eq!(second_after, StatusCode::UNAUTHORIZED, "остальные — тоже");
+    let (relogin, _) = login(&app, "anna", NEW_PASSWORD).await;
+    assert_eq!(relogin, StatusCode::OK, "вход с новым паролем работает");
+    let (old_login, _) = login(&app, "anna", PASSWORD).await;
+    assert_eq!(old_login, StatusCode::UNAUTHORIZED, "старый больше не подходит");
 }
 
 #[test]

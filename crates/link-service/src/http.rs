@@ -16,8 +16,8 @@ use crate::{
     auth::{self, Identity, LoginLimiter},
     config::Config,
     http::dto::{
-        AccountDto, ApiError, CreateServerRequestDto, CreatedServerResponse, LoginRequestDto, LoginResponse,
-        ParticipantDto, ParticipantsResponse, RoomDto, ServerDto, ServerResponse, TokenRequestDto,
+        AccountDto, ApiError, ChangePasswordRequestDto, CreateServerRequestDto, CreatedServerResponse, LoginRequestDto,
+        LoginResponse, ParticipantDto, ParticipantsResponse, RoomDto, ServerDto, ServerResponse, TokenRequestDto,
     },
     http::gate::RoomGate,
     ident::{random_id, random_key, random_link_secret, random_session_token},
@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/login", post(login))
         .route("/api/me", get(me))
         .route("/api/logout", post(logout))
+        .route("/api/me/password", post(change_password))
         .route("/api/servers", post(create_server))
         .route("/api/server", get(server))
         .route("/api/rooms/{room}/participants", get(participants))
@@ -282,6 +283,30 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Sta
     state
         .store
         .revoke_session(&store::session_token_hash(token))
+        .map_err(|error| storage_error(&error))?;
+    Ok(StatusCode::OK)
+}
+
+/// Смена пароля: старый проверяется, новый валидируется; все сессии учётки
+/// отзываются — включая текущую (зонтик: клиент перелогинивается сам).
+async fn change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let account = session_account(&state, &headers)?;
+    let request: ChangePasswordRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    if !auth::verify_password(&account.password_hash, &request.old) || !store::password_is_valid(&request.new) {
+        return Err(ApiError::BadRequest);
+    }
+    let hash = auth::hash_password(&request.new).map_err(ApiError::RoomUnavailable)?;
+    state
+        .store
+        .set_password(&account.id, &hash)
+        .map_err(|error| storage_error(&error))?;
+    state
+        .store
+        .revoke_account_sessions(&account.id)
         .map_err(|error| storage_error(&error))?;
     Ok(StatusCode::OK)
 }
