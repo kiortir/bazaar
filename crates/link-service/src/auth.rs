@@ -2,7 +2,11 @@
 //! способа входа не видит: рядом с «паролем» позже встанет «внешний провайдер»
 //! (зонтик, раздел 4).
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use argon2::{
     Argon2, PasswordHash, PasswordVerifier,
@@ -93,6 +97,63 @@ impl Identity for PasswordIdentity {
     }
 }
 
+/// Пауза перед попыткой входа: `failures` неудач подряд — ждать с попытки
+/// `threshold + 1`, пауза удваивается от `base` до `cap`.
+#[must_use]
+pub fn delay_for(failures: u32, threshold: u32, base: Duration, cap: Duration) -> Duration {
+    if failures < threshold {
+        return Duration::ZERO;
+    }
+    let doublings = failures - threshold;
+    base.saturating_mul(2u32.saturating_pow(doublings.min(30))).min(cap)
+}
+
+/// Счётчик неудачных входов по логину — в памяти сервиса. Перезапуск сбрасывает:
+/// главный тормоз, медленный хеш, остаётся (спека У1, раздел 4).
+pub struct LoginLimiter {
+    threshold: u32,
+    base: Duration,
+    cap: Duration,
+    failures: Mutex<HashMap<String, u32>>,
+}
+
+impl LoginLimiter {
+    #[must_use]
+    pub fn new(threshold: u32, base: Duration, cap: Duration) -> Self {
+        Self {
+            threshold,
+            base,
+            cap,
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Пауза перед следующей попыткой логина: ноль — ждать не нужно.
+    #[must_use]
+    pub fn delay(&self, username: &str) -> Duration {
+        let failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(username)
+            .copied()
+            .unwrap_or(0);
+        delay_for(failures, self.threshold, self.base, self.cap)
+    }
+
+    pub fn record_failure(&self, username: &str) {
+        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        *failures.entry(username.to_string()).or_insert(0) += 1;
+    }
+
+    pub fn reset(&self, username: &str) {
+        self.failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(username);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -158,5 +219,34 @@ mod tests {
             identity.verify("ghost", "parol-12345").unwrap().is_none(),
             "чужой логин"
         );
+    }
+
+    #[test]
+    fn delay_grows_after_threshold_and_caps() {
+        let base = Duration::from_millis(500);
+        let cap = Duration::from_secs(5);
+        assert_eq!(delay_for(0, 3, base, cap), Duration::ZERO);
+        assert_eq!(
+            delay_for(2, 3, base, cap),
+            Duration::ZERO,
+            "до трёх неудач ждать не нужно"
+        );
+        assert_eq!(delay_for(3, 3, base, cap), base, "четвёртая попытка ждёт базу");
+        assert_eq!(delay_for(4, 3, base, cap), Duration::from_secs(1));
+        assert_eq!(delay_for(5, 3, base, cap), Duration::from_secs(2));
+        assert_eq!(delay_for(100, 3, base, cap), cap, "потолок");
+    }
+
+    #[test]
+    fn limiter_counts_by_username_and_resets_on_success() {
+        let limiter = LoginLimiter::new(3, Duration::from_millis(10), Duration::from_millis(50));
+        assert_eq!(limiter.delay("anna"), Duration::ZERO);
+        for _ in 0..3 {
+            limiter.record_failure("anna");
+        }
+        assert_eq!(limiter.delay("anna"), Duration::from_millis(10));
+        assert_eq!(limiter.delay("peter"), Duration::ZERO, "счёт по логину раздельный");
+        limiter.reset("anna");
+        assert_eq!(limiter.delay("anna"), Duration::ZERO, "успех обнуляет");
     }
 }
