@@ -3,6 +3,8 @@
 //! подавление эха в дБ при нескольких задержках и оставляет WAV «до/после» для
 //! прослушки. Запуск: `cargo run -p kiotalk-client --example aec_probe -- [секунды на
 //! задержку] [задержки через запятую, мс]` — во время прогона слышен звук (~минута).
+//! `KIOTALK_AEC_BYPASS=1` — абляция: тот же прогон с выключенным эхоподавителем
+//! (WAV пишутся с пометкой `_ablation`), подавление должно схлопнуться в ноль.
 
 // Отладочный инструмент: печатает в терминал и разворачивает ошибки настройки.
 #![expect(
@@ -18,8 +20,7 @@
 )]
 #![expect(
     clippy::borrow_as_ptr,
-    clippy::struct_field_names,
-    reason = "COM-функции принимают сырые указатели на локальные переменные; поля статистики — три уровня в дБ по смыслу спайка"
+    reason = "COM-функции принимают сырые указатели на локальные переменные"
 )]
 #![expect(
     clippy::cast_ptr_alignment,
@@ -386,6 +387,10 @@ fn main() {
         None => DEFAULT_DELAYS_MS.to_vec(),
     };
     println!("прогон: {seconds} с на задержку, задержки {delays:?} — звук играет, можно говорить поверх");
+    let bypass = std::env::var_os("KIOTALK_AEC_BYPASS").is_some();
+    if bypass {
+        println!("абляция: эхоподавитель выключен (KIOTALK_AEC_BYPASS) — подавление должно уйти в ноль");
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let playing = Arc::new(AtomicBool::new(false));
@@ -431,10 +436,10 @@ fn main() {
 
     let mut summary = Vec::new();
     for &delay_ms in &delays {
-        let stats = run_delay(delay_ms, seconds, &mut mic_rx, &mut ended_rx, &reference);
+        let stats = run_delay(delay_ms, seconds, bypass, &mut mic_rx, &mut ended_rx, &reference);
         println!(
-            "задержка {delay_ms:>3} мс: подавление {:>5.1} дБ (эхо {:.1} дБ → остаток {:.1} дБ)",
-            stats.suppression_db, stats.echo_db, stats.residual_db
+            "задержка {delay_ms:>3} мс: подавление {:>5.1} дБ (эхо {:.1} дБ → остаток {:.1} дБ; корреляция с референсом {:.2} → {:.2})",
+            stats.suppression_db, stats.echo_db, stats.residual_db, stats.correlation_raw, stats.correlation_after
         );
         summary.push((delay_ms, stats));
     }
@@ -458,28 +463,79 @@ struct DelayStats {
     suppression_db: f64,
     echo_db: f64,
     residual_db: f64,
+    correlation_raw: f64,
+    correlation_after: f64,
+}
+
+/// Накопитель корреляции Пирсона по парам отсчётов (микрофон, референс): падение
+/// корреляции после обработки — прямое свидетельство, что удаляется именно
+/// коррелированное с референсом эхо, а не весь сигнал разом.
+#[derive(Default)]
+struct CorrelationAccum {
+    pairs: f64,
+    sum_mic: f64,
+    sum_ref: f64,
+    sum_mic_sq: f64,
+    sum_ref_sq: f64,
+    sum_product: f64,
+}
+
+impl CorrelationAccum {
+    fn push(&mut self, mic: &[i16], reference: &[i16]) {
+        for (&m, &r) in mic.iter().zip(reference) {
+            let (m, r) = (f64::from(m), f64::from(r));
+            self.pairs += 1.0;
+            self.sum_mic += m;
+            self.sum_ref += r;
+            self.sum_mic_sq += m * m;
+            self.sum_ref_sq += r * r;
+            self.sum_product += m * r;
+        }
+    }
+
+    fn coefficient(&self) -> f64 {
+        if self.pairs < 2.0 {
+            return 0.0;
+        }
+        let covariance = self.sum_product - self.sum_mic * self.sum_ref / self.pairs;
+        let mic_variance = self.sum_mic_sq - self.sum_mic * self.sum_mic / self.pairs;
+        let ref_variance = self.sum_ref_sq - self.sum_ref * self.sum_ref / self.pairs;
+        let denominator = (mic_variance * ref_variance).sqrt();
+        if denominator <= 0.0 {
+            0.0
+        } else {
+            (covariance / denominator).clamp(-1.0, 1.0)
+        }
+    }
 }
 
 /// Прогон одной задержки: свежий APM (адаптация с нуля), первые `SETTLE` — на адаптацию,
 /// дальше суммы по активным фазам референса; WAV «до/после» пишется целиком.
+/// `bypass` выключает только эхоподавитель, остальные обработки тракта работают —
+/// абляция показывает, откуда берётся подавление.
 fn run_delay(
     delay_ms: u32,
     seconds: u64,
+    bypass: bool,
     mic_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<i16>>,
     ended_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     reference: &Mutex<VecDeque<i16>>,
 ) -> DelayStats {
-    let mut apm = AudioProcessingModule::new(true, false, true, false);
+    let mut apm = AudioProcessingModule::new(!bypass, false, true, false);
     let dir = std::env::temp_dir().join(WAV_DIR);
     let _ = std::fs::create_dir_all(&dir);
-    let mut before = WavDump::create(&dir.join(format!("aec_{delay_ms}ms_before.wav")));
-    let mut after = WavDump::create(&dir.join(format!("aec_{delay_ms}ms_after.wav")));
+    // WAV абляции не затирают записи основного прогона — прослушка сравнивает обе.
+    let label = if bypass { "_ablation" } else { "" };
+    let mut before = WavDump::create(&dir.join(format!("aec_{delay_ms}ms{label}_before.wav")));
+    let mut after = WavDump::create(&dir.join(format!("aec_{delay_ms}ms{label}_after.wav")));
     let started = Instant::now();
     let run_for = Duration::from_secs(seconds) + SETTLE;
     let mut mic_assembler = MicAssembler::default();
     let mut raw_energy = 0.0f64;
     let mut processed_energy = 0.0f64;
     let mut active_samples = 0usize;
+    let mut correlation_raw = CorrelationAccum::default();
+    let mut correlation_after = CorrelationAccum::default();
     while started.elapsed() < run_for {
         // Смерть тракта захвата приходит каналом: печать причины — диагностика спайка.
         if let Ok(reason) = ended_rx.try_recv() {
@@ -488,6 +544,8 @@ fn run_delay(
                 suppression_db: 0.0,
                 echo_db: 0.0,
                 residual_db: 0.0,
+                correlation_raw: 0.0,
+                correlation_after: 0.0,
             };
         }
         let Ok(chunk) = mic_rx.try_recv() else {
@@ -503,6 +561,7 @@ fn run_delay(
             let _ = apm.process_reverse_stream(&mut reverse, RATE as i32, 1);
             let _ = apm.set_stream_delay_ms(delay_ms as i32);
             let raw: f64 = frame.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64;
+            let raw_frame = frame.clone();
             let _ = apm.process_stream(&mut frame, RATE as i32, 1);
             after.append(&frame);
             // Активная фаза: референс слышен — подавление считается только на нём.
@@ -512,6 +571,8 @@ fn run_delay(
                 raw_energy += raw;
                 processed_energy += frame.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64;
                 active_samples += frame.len();
+                correlation_raw.push(&raw_frame, &reverse);
+                correlation_after.push(&frame, &reverse);
             }
         }
     }
@@ -523,6 +584,8 @@ fn run_delay(
         suppression_db: echo_db - residual_db,
         echo_db,
         residual_db,
+        correlation_raw: correlation_raw.coefficient(),
+        correlation_after: correlation_after.coefficient(),
     }
 }
 
@@ -1100,5 +1163,77 @@ mod tests {
         let mut out = vec![0.0f32; RATE as usize * CHANNELS as usize];
         fill_stereo(&mut out, &mut queue);
         assert_eq!(queue.len(), run_samples - RATE as usize);
+    }
+
+    /// Синтетическая проверка самого эхоподавителя, без устройств и без звука:
+    /// «микрофон» — ослабленная задержанная копия дальнего конца плюс независимый
+    /// шум собственного тракта. С эхоподавителем остаток уходит в уровень шума,
+    /// без него — подавления нет: так видно, что метрика пробы меряет именно
+    /// эхоподавление, а не побочные обработки тракта.
+    fn synthetic_suppression_db(echo_canceller: bool) -> f64 {
+        const ECHO_DELAY_MS: u32 = 30;
+        const ECHO_GAIN: f32 = 0.1;
+        const SELF_NOISE: f32 = 0.002;
+        let far = far_end_timeline(2, 2); // 6 с сигнала: 1 с адаптация + 5 с замер
+        let delay_samples = RATE as usize * ECHO_DELAY_MS as usize / 1000;
+        let mut noise = 0x9E37_79B9_7F4A_7C15_u64;
+        let mic: Vec<i16> = far
+            .iter()
+            .enumerate()
+            .map(|(index, &far_sample)| {
+                noise ^= noise << 13;
+                noise ^= noise >> 7;
+                noise ^= noise << 17;
+                let self_noise = ((noise & 0xFFFF) as i32 - 0x8000) as f32 / 98_304.0 * SELF_NOISE;
+                let echo = if index >= delay_samples {
+                    far[index - delay_samples] * ECHO_GAIN
+                } else {
+                    0.0
+                };
+                ((echo + self_noise) * 32_767.0).clamp(-32_767.0, 32_767.0) as i16
+            })
+            .collect();
+        let reference: Vec<i16> = far
+            .iter()
+            .map(|&sample| (sample * 32_767.0).clamp(-32_767.0, 32_767.0) as i16)
+            .collect();
+
+        let mut apm = AudioProcessingModule::new(echo_canceller, false, true, false);
+        let settle = RATE as usize;
+        let mut raw_energy = 0.0f64;
+        let mut processed_energy = 0.0f64;
+        let mut active_samples = 0usize;
+        for start in (0..mic.len() / FRAME * FRAME).step_by(FRAME) {
+            let mut mic_frame = mic[start..start + FRAME].to_vec();
+            let mut reverse = reference[start..start + FRAME].to_vec();
+            let _ = apm.process_reverse_stream(&mut reverse, RATE as i32, 1);
+            let _ = apm.set_stream_delay_ms(ECHO_DELAY_MS as i32);
+            let raw: f64 = mic_frame.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64;
+            let _ = apm.process_stream(&mut mic_frame, RATE as i32, 1);
+            let reference_rms =
+                (reverse.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64 / reverse.len() as f64).sqrt();
+            if reference_rms > ACTIVE_RMS && start >= settle {
+                raw_energy += raw;
+                processed_energy += mic_frame.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>() as f64;
+                active_samples += FRAME;
+            }
+        }
+        let rms = |energy: f64| (energy / (active_samples.max(1) as f64)).sqrt().max(1.0);
+        20.0 * (rms(raw_energy) / rms(processed_energy)).log10()
+    }
+
+    #[test]
+    fn aec3_cancels_synthetic_echo_and_suppression_collapses_without_canceller() {
+        let with = synthetic_suppression_db(true);
+        let without = synthetic_suppression_db(false);
+        println!("синтетика AEC3: с подавителем {with:.1} дБ, без — {without:.1} дБ");
+        assert!(
+            with >= 15.0,
+            "эхоподавитель должен давить синтетическое эхо глубже 15 дБ, получено {with:.1} дБ"
+        );
+        assert!(
+            without <= 5.0,
+            "без эхоподавителя подавление должно схлопнуться (не выше 5 дБ), получено {without:.1} дБ"
+        );
     }
 }
