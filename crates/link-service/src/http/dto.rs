@@ -9,7 +9,7 @@ use axum::{
 use livekit_protocol as proto;
 use serde::{Deserialize, Serialize};
 
-use crate::store::StoredRoom;
+use crate::store::{StoredAccount, StoredRoom};
 
 #[derive(Deserialize)]
 pub struct CreateServerRequestDto {
@@ -19,6 +19,33 @@ pub struct CreateServerRequestDto {
 #[derive(Deserialize)]
 pub struct TokenRequestDto {
     pub name: String,
+}
+
+#[derive(Deserialize)]
+pub struct LoginRequestDto {
+    pub username: String,
+    pub password: String,
+}
+
+/// Тело `POST /api/me/password`: старый и новый пароль.
+#[derive(Deserialize)]
+pub struct ChangePasswordRequestDto {
+    pub old: String,
+    pub new: String,
+}
+
+/// Тело `POST /api/accounts`: логин, отображаемое имя и пароль новой учётки.
+#[derive(Deserialize)]
+pub struct CreateAccountRequestDto {
+    pub username: String,
+    pub display_name: String,
+    pub password: String,
+}
+
+/// Тело `POST /api/accounts/<логин>/password`: новый пароль учётки.
+#[derive(Deserialize)]
+pub struct SetPasswordRequestDto {
+    pub password: String,
 }
 
 #[derive(Serialize)]
@@ -85,11 +112,40 @@ impl From<proto::ParticipantInfo> for ParticipantDto {
     }
 }
 
+/// Учётная запись в ответах API. Хеш пароля наружу не выходит (спека У1, раздел 6).
+#[derive(Serialize)]
+pub struct AccountDto {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+}
+
+impl From<&StoredAccount> for AccountDto {
+    fn from(account: &StoredAccount) -> Self {
+        Self {
+            id: account.id.clone(),
+            username: account.username.clone(),
+            display_name: account.display_name.clone(),
+            is_admin: account.is_admin,
+        }
+    }
+}
+
+/// Ответ `POST /api/login`.
+#[derive(Serialize)]
+pub struct LoginResponse {
+    pub token: String,
+    pub account: AccountDto,
+}
+
 pub enum ApiError {
     Unauthorized,
     BadRequest,
     InvalidLink,
     UnknownRoom,
+    Forbidden,      // 403 "forbidden": сессия есть, прав нет
+    UnknownAccount, // 404 "unknown_account": логина нет
     /// `LiveKit` или база не ответили; в значении — причина.
     RoomUnavailable(String),
 }
@@ -101,6 +157,8 @@ impl IntoResponse for ApiError {
             Self::BadRequest => (StatusCode::BAD_REQUEST, "bad_request", String::new()),
             Self::InvalidLink => (StatusCode::FORBIDDEN, "invalid_link", String::new()),
             Self::UnknownRoom => (StatusCode::NOT_FOUND, "unknown_room", String::new()),
+            Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden", String::new()),
+            Self::UnknownAccount => (StatusCode::NOT_FOUND, "unknown_account", String::new()),
             Self::RoomUnavailable(detail) => (StatusCode::SERVICE_UNAVAILABLE, "room_unavailable", detail),
         };
         let body = if detail.is_empty() {

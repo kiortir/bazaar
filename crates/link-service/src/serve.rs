@@ -1,12 +1,13 @@
 //! Запуск сервиса библиотекой: общий путь для `main` и приёмки `E2E` (спека
 //! 2026-11-27-e2e). Настоящие `router`, база и шлюз `LiveKit`; различаются только конфиги.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use livekit_api::services::LiveKitApi;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
 use crate::{
+    auth::{Identity, LoginLimiter, PasswordIdentity},
     config::Config,
     http::gate::{LiveKitGate, RoomGate},
     http::{AppState, router},
@@ -49,10 +50,18 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         .map_err(|error| format!("адрес слушателя: {error}"))?;
     let (shutdown, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
+        let identity: Arc<dyn Identity> = Arc::new(PasswordIdentity::new(Arc::clone(&store)));
         let state = AppState {
             cfg: Arc::new(cfg),
             gate,
             store,
+            identity,
+            limiter: Arc::new(LoginLimiter::new(
+                3,
+                Duration::from_millis(500),
+                Duration::from_secs(5),
+                10_000,
+            )),
         };
         // Ошибка приёма после начала работы — не место для паники: запросы уже шли.
         let _ = axum::serve(listener, router(state))

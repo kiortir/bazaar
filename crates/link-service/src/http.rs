@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, header},
+    http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -13,14 +13,16 @@ use kiotalk_core::APP_NAME;
 use kiotalk_core::link::Link;
 
 use crate::{
+    auth::{self, Identity, LoginLimiter},
     config::Config,
     http::dto::{
-        ApiError, CreateServerRequestDto, CreatedServerResponse, ParticipantDto, ParticipantsResponse, RoomDto,
-        ServerDto, ServerResponse, TokenRequestDto,
+        AccountDto, ApiError, ChangePasswordRequestDto, CreateAccountRequestDto, CreateServerRequestDto,
+        CreatedServerResponse, LoginRequestDto, LoginResponse, ParticipantDto, ParticipantsResponse, RoomDto,
+        ServerDto, ServerResponse, SetPasswordRequestDto, TokenRequestDto,
     },
     http::gate::RoomGate,
-    ident::{random_id, random_key, random_link_secret},
-    store::{self, DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, Store, StoredRoom, StoredServer},
+    ident::{random_account_id, random_id, random_key, random_link_secret, random_session_token},
+    store::{self, DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, Store, StoredAccount, StoredRoom, StoredServer, StoredSession},
     tokens::{TokenConfig, TokenError, TokenResponse, issue_token},
 };
 
@@ -29,11 +31,21 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub gate: Arc<dyn RoomGate>,
     pub store: Arc<dyn Store>,
+    /// Способ входа: сейчас «пароль», позже — «внешний провайдер» (зонтик, раздел 4).
+    pub identity: Arc<dyn Identity>,
+    /// Счётчик неудачных входов: пауза при переборе.
+    pub limiter: Arc<LoginLimiter>,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/j", get(page))
+        .route("/api/login", post(login))
+        .route("/api/me", get(me))
+        .route("/api/logout", post(logout))
+        .route("/api/me/password", post(change_password))
+        .route("/api/accounts", post(create_account))
+        .route("/api/accounts/{username}/password", post(admin_set_password))
         .route("/api/servers", post(create_server))
         .route("/api/server", get(server))
         .route("/api/rooms/{room}/participants", get(participants))
@@ -205,6 +217,204 @@ async fn token(
             TokenError::TokenSigning => ApiError::RoomUnavailable("не удалось подписать токен".to_string()),
         })?;
     Ok(Json(response))
+}
+
+/// Единый отказ входа: по телу и статусу нельзя отличить несуществующий логин
+/// от неверного пароля (спека У1, раздел 6).
+fn wrong_credentials() -> ApiError {
+    ApiError::Unauthorized
+}
+
+/// Вход: верные данные — токен сессии и учётная запись, иные — один и тот же 401.
+async fn login(State(state): State<AppState>, body: Bytes) -> Result<Json<LoginResponse>, ApiError> {
+    let request: LoginRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    let Some(username) = store::normalize_username(&request.username) else {
+        // Логин вне набора символов не совпадёт ни с одной учёткой — тот же отказ.
+        return Err(wrong_credentials());
+    };
+    // Пауза при переборе — по нормализованному логину, до проверки данных.
+    let delay = state.limiter.delay(&username);
+    if delay > Duration::ZERO {
+        tokio::time::sleep(delay).await;
+    }
+    let identity = Arc::clone(&state.identity);
+    let user = username.clone();
+    let password = request.password.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let account = tokio::task::spawn_blocking(move || identity.verify(&user, &password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("проверка входа: {error}")))?
+        .map_err(|error| storage_error(&error))?;
+    if let Some(account) = account {
+        state.limiter.reset(&username);
+        let token = random_session_token();
+        let now = store::now_unix();
+        state
+            .store
+            .create_session(&StoredSession {
+                token_hash: store::session_token_hash(&token),
+                account_id: account.id.clone(),
+                created_at: now,
+                last_used: now,
+            })
+            .map_err(|error| storage_error(&error))?;
+        Ok(Json(LoginResponse {
+            token,
+            account: AccountDto::from(&account),
+        }))
+    } else {
+        state.limiter.record_failure(&username);
+        Err(wrong_credentials())
+    }
+}
+
+/// Учётка сессии из `Authorization: Bearer …`. Нет или просрочена — 401.
+fn session_account(state: &AppState, headers: &HeaderMap) -> Result<StoredAccount, ApiError> {
+    let token = bearer(headers).ok_or(ApiError::Unauthorized)?;
+    auth::account_by_session(state.store.as_ref(), token, store::now_unix())
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::Unauthorized)
+}
+
+async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<AccountDto>, ApiError> {
+    let account = session_account(&state, &headers)?;
+    Ok(Json(AccountDto::from(&account)))
+}
+
+/// Выход: токен отзывается на сервисе; клиент свой стирает.
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<StatusCode, ApiError> {
+    let token = bearer(&headers).ok_or(ApiError::Unauthorized)?;
+    auth::account_by_session(state.store.as_ref(), token, store::now_unix())
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::Unauthorized)?;
+    state
+        .store
+        .revoke_session(&store::session_token_hash(token))
+        .map_err(|error| storage_error(&error))?;
+    Ok(StatusCode::OK)
+}
+
+/// Смена пароля: старый проверяется, новый валидируется; все сессии учётки
+/// отзываются — включая текущую (зонтик: клиент перелогинивается сам).
+async fn change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let account = session_account(&state, &headers)?;
+    let request: ChangePasswordRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    let password_hash = account.password_hash.clone();
+    let old = request.old.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let old_is_correct = tokio::task::spawn_blocking(move || auth::verify_password(&password_hash, &old))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("проверка пароля: {error}")))?;
+    if !old_is_correct || !store::password_is_valid(&request.new) {
+        return Err(ApiError::BadRequest);
+    }
+    let password = request.new.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("хеширование пароля: {error}")))?
+        .map_err(ApiError::RoomUnavailable)?;
+    state
+        .store
+        .set_password(&account.id, &hash)
+        .map_err(|error| storage_error(&error))?;
+    state
+        .store
+        .revoke_account_sessions(&account.id)
+        .map_err(|error| storage_error(&error))?;
+    Ok(StatusCode::OK)
+}
+
+/// Создание учётки администратором. API создаёт только участников (спека У1, раздел 6).
+async fn create_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<AccountDto>, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let request: CreateAccountRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    let Some(username) = store::normalize_username(&request.username) else {
+        return Err(ApiError::BadRequest);
+    };
+    if !store::display_name_is_valid(&request.display_name) || !store::password_is_valid(&request.password) {
+        return Err(ApiError::BadRequest);
+    }
+    if state
+        .store
+        .account_by_username(&username)
+        .map_err(|error| storage_error(&error))?
+        .is_some()
+    {
+        return Err(ApiError::BadRequest); // логин занят
+    }
+    let password = request.password.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("хеширование пароля: {error}")))?
+        .map_err(ApiError::RoomUnavailable)?;
+    let account = StoredAccount {
+        id: random_account_id(),
+        username,
+        display_name: request.display_name.trim().to_string(),
+        password_hash: hash,
+        is_admin: false,
+    };
+    state
+        .store
+        .create_account(&account, store::now_unix())
+        .map_err(|error| storage_error(&error))?;
+    Ok(Json(AccountDto::from(&account)))
+}
+
+/// Сброс потерянного пароля учётки. Почты нет — сам человек восстановиться не
+/// может, пароль задаёт администратор (зонтик, раздел 6).
+async fn admin_set_password(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let request: SetPasswordRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    if !store::password_is_valid(&request.password) {
+        return Err(ApiError::BadRequest);
+    }
+    let Some(username) = store::normalize_username(&username) else {
+        return Err(ApiError::BadRequest);
+    };
+    let Some(target) = state
+        .store
+        .account_by_username(&username)
+        .map_err(|error| storage_error(&error))?
+    else {
+        return Err(ApiError::UnknownAccount);
+    };
+    let password = request.password.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("хеширование пароля: {error}")))?
+        .map_err(ApiError::RoomUnavailable)?;
+    state
+        .store
+        .set_password(&target.id, &hash)
+        .map_err(|error| storage_error(&error))?;
+    state
+        .store
+        .revoke_account_sessions(&target.id)
+        .map_err(|error| storage_error(&error))?;
+    Ok(StatusCode::OK)
 }
 
 pub mod dto;
