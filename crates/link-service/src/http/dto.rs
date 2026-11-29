@@ -34,6 +34,20 @@ pub struct ChangePasswordRequestDto {
     pub new: String,
 }
 
+/// Тело `POST /api/accounts`: логин, отображаемое имя и пароль новой учётки.
+#[derive(Deserialize)]
+pub struct CreateAccountRequestDto {
+    pub username: String,
+    pub display_name: String,
+    pub password: String,
+}
+
+/// Тело `POST /api/accounts/<логин>/password`: новый пароль учётки.
+#[derive(Deserialize)]
+pub struct SetPasswordRequestDto {
+    pub password: String,
+}
+
 #[derive(Serialize)]
 pub struct RoomDto {
     pub id: String,
@@ -130,6 +144,8 @@ pub enum ApiError {
     BadRequest,
     InvalidLink,
     UnknownRoom,
+    Forbidden,      // 403 "forbidden": сессия есть, прав нет
+    UnknownAccount, // 404 "unknown_account": логина нет
     /// `LiveKit` или база не ответили; в значении — причина.
     RoomUnavailable(String),
 }
@@ -141,6 +157,8 @@ impl IntoResponse for ApiError {
             Self::BadRequest => (StatusCode::BAD_REQUEST, "bad_request", String::new()),
             Self::InvalidLink => (StatusCode::FORBIDDEN, "invalid_link", String::new()),
             Self::UnknownRoom => (StatusCode::NOT_FOUND, "unknown_room", String::new()),
+            Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden", String::new()),
+            Self::UnknownAccount => (StatusCode::NOT_FOUND, "unknown_account", String::new()),
             Self::RoomUnavailable(detail) => (StatusCode::SERVICE_UNAVAILABLE, "room_unavailable", detail),
         };
         let body = if detail.is_empty() {

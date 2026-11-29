@@ -16,11 +16,12 @@ use crate::{
     auth::{self, Identity, LoginLimiter},
     config::Config,
     http::dto::{
-        AccountDto, ApiError, ChangePasswordRequestDto, CreateServerRequestDto, CreatedServerResponse, LoginRequestDto,
-        LoginResponse, ParticipantDto, ParticipantsResponse, RoomDto, ServerDto, ServerResponse, TokenRequestDto,
+        AccountDto, ApiError, ChangePasswordRequestDto, CreateAccountRequestDto, CreateServerRequestDto,
+        CreatedServerResponse, LoginRequestDto, LoginResponse, ParticipantDto, ParticipantsResponse, RoomDto,
+        ServerDto, ServerResponse, SetPasswordRequestDto, TokenRequestDto,
     },
     http::gate::RoomGate,
-    ident::{random_id, random_key, random_link_secret, random_session_token},
+    ident::{random_account_id, random_id, random_key, random_link_secret, random_session_token},
     store::{self, DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, Store, StoredAccount, StoredRoom, StoredServer, StoredSession},
     tokens::{TokenConfig, TokenError, TokenResponse, issue_token},
 };
@@ -43,6 +44,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me", get(me))
         .route("/api/logout", post(logout))
         .route("/api/me/password", post(change_password))
+        .route("/api/accounts", post(create_account))
+        .route("/api/accounts/{username}/password", post(admin_set_password))
         .route("/api/servers", post(create_server))
         .route("/api/server", get(server))
         .route("/api/rooms/{room}/participants", get(participants))
@@ -307,6 +310,83 @@ async fn change_password(
     state
         .store
         .revoke_account_sessions(&account.id)
+        .map_err(|error| storage_error(&error))?;
+    Ok(StatusCode::OK)
+}
+
+/// Создание учётки администратором. API создаёт только участников (спека У1, раздел 6).
+async fn create_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<AccountDto>, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let request: CreateAccountRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    let Some(username) = store::normalize_username(&request.username) else {
+        return Err(ApiError::BadRequest);
+    };
+    if !store::display_name_is_valid(&request.display_name) || !store::password_is_valid(&request.password) {
+        return Err(ApiError::BadRequest);
+    }
+    if state
+        .store
+        .account_by_username(&username)
+        .map_err(|error| storage_error(&error))?
+        .is_some()
+    {
+        return Err(ApiError::BadRequest); // логин занят
+    }
+    let account = StoredAccount {
+        id: random_account_id(),
+        username,
+        display_name: request.display_name.trim().to_string(),
+        password_hash: auth::hash_password(&request.password).map_err(ApiError::RoomUnavailable)?,
+        is_admin: false,
+    };
+    state
+        .store
+        .create_account(&account, store::now_unix())
+        .map_err(|error| storage_error(&error))?;
+    Ok(Json(AccountDto::from(&account)))
+}
+
+/// Сброс потерянного пароля учётки. Почты нет — сам человек восстановиться не
+/// может, пароль задаёт администратор (зонтик, раздел 6).
+async fn admin_set_password(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let request: SetPasswordRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    if !store::password_is_valid(&request.password) {
+        return Err(ApiError::BadRequest);
+    }
+    let Some(username) = store::normalize_username(&username) else {
+        return Err(ApiError::BadRequest);
+    };
+    let Some(target) = state
+        .store
+        .account_by_username(&username)
+        .map_err(|error| storage_error(&error))?
+    else {
+        return Err(ApiError::UnknownAccount);
+    };
+    let hash = auth::hash_password(&request.password).map_err(ApiError::RoomUnavailable)?;
+    state
+        .store
+        .set_password(&target.id, &hash)
+        .map_err(|error| storage_error(&error))?;
+    state
+        .store
+        .revoke_account_sessions(&target.id)
         .map_err(|error| storage_error(&error))?;
     Ok(StatusCode::OK)
 }

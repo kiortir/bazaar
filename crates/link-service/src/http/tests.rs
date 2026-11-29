@@ -132,6 +132,25 @@ fn seeded_app(username: &str) -> (Router, Arc<FakeGate>, Arc<SqliteStore>, Arc<L
     (app, gate, store, limiter)
 }
 
+/// Приложение с сеянным администратором `root`; возвращает его токен сессии.
+async fn admin_app() -> (Router, String) {
+    let (app, _, store, _) = test_app();
+    store
+        .create_account(
+            &StoredAccount {
+                id: "019543c0-0000-7000-8000-000000000002".to_string(),
+                username: "root".to_string(),
+                display_name: "Админ".to_string(),
+                password_hash: hash_password(PASSWORD).unwrap(),
+                is_admin: true,
+            },
+            0,
+        )
+        .unwrap();
+    let token = login_token(&app, "root", PASSWORD).await;
+    (app, token)
+}
+
 /// Запрос входа: статус и тело.
 async fn login(app: &Router, username: &str, password: &str) -> (StatusCode, Value) {
     call(
@@ -677,6 +696,125 @@ async fn password_change_revokes_every_session_including_the_current_one() {
     assert_eq!(relogin, StatusCode::OK, "вход с новым паролем работает");
     let (old_login, _) = login(&app, "anna", PASSWORD).await;
     assert_eq!(old_login, StatusCode::UNAUTHORIZED, "старый больше не подходит");
+}
+
+#[tokio::test]
+async fn admin_creates_an_account_which_can_log_in() {
+    let (app, admin_token) = admin_app().await;
+    let (status, json) = call(
+        &app,
+        "POST",
+        "/api/accounts",
+        Some(json!({ "username": "peter@example.com", "display_name": "Пётр", "password": "parol-12345" })),
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["username"], "peter@example.com");
+    assert_eq!(json["is_admin"], false, "API создаёт только участников");
+    assert!(json.get("password_hash").is_none());
+    // Регистр логина не различается: вошли с большой буквы.
+    let (login_status, _) = login(&app, "PETER@example.com", "parol-12345").await;
+    assert_eq!(login_status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn duplicate_username_is_bad_request() {
+    let (app, admin_token) = admin_app().await;
+    let payload = json!({ "username": "peter", "display_name": "Пётр", "password": "parol-12345" });
+    let (first, _) = call(&app, "POST", "/api/accounts", Some(payload.clone()), Some(&admin_token)).await;
+    assert_eq!(first, StatusCode::OK);
+    let (second, _) = call(&app, "POST", "/api/accounts", Some(payload), Some(&admin_token)).await;
+    assert_eq!(second, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn broken_username_weak_password_and_bad_display_name_are_bad_requests() {
+    let (app, admin_token) = admin_app().await;
+    let cases = [
+        json!({ "username": "pe ter", "display_name": "Пётр", "password": "parol-12345" }), // пробел
+        json!({ "username": "p@e@t", "display_name": "Пётр", "password": "parol-12345" }),  // два @
+        // «короткий» из плана — ровно 8 символов и проходит валидацию; берём 7, как в тестах store.
+        json!({ "username": "peter", "display_name": "Пётр", "password": "1234567" }), // слабый пароль
+        json!({ "username": "peter", "display_name": "  ", "password": "parol-12345" }), // пустое имя
+    ];
+    for payload in cases {
+        let (status, _) = call(&app, "POST", "/api/accounts", Some(payload), Some(&admin_token)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn non_admin_cannot_create_accounts() {
+    let (app, _, _, _) = seeded_app("anna");
+    let token = login_token(&app, "anna", PASSWORD).await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/accounts",
+        Some(json!({ "username": "peter", "display_name": "Пётр", "password": "parol-12345" })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_password_reset_revokes_target_sessions() {
+    let (app, admin_token) = admin_app().await;
+    let _ = call(
+        &app,
+        "POST",
+        "/api/accounts",
+        Some(json!({ "username": "peter", "display_name": "Пётр", "password": "parol-12345" })),
+        Some(&admin_token),
+    )
+    .await;
+    let target_token = login_token(&app, "peter", "parol-12345").await;
+    let (before, _) = call(&app, "GET", "/api/me", None, Some(&target_token)).await;
+    assert_eq!(before, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/accounts/peter/password",
+        Some(json!({ "password": "новый-пароль-123" })),
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (after, _) = call(&app, "GET", "/api/me", None, Some(&target_token)).await;
+    assert_eq!(after, StatusCode::UNAUTHORIZED, "сессии учётки отозваны");
+    let (relogin, _) = login(&app, "peter", "новый-пароль-123").await;
+    assert_eq!(relogin, StatusCode::OK, "вход с новым паролем");
+}
+
+#[tokio::test]
+async fn password_reset_of_unknown_username_is_not_found() {
+    let (app, admin_token) = admin_app().await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/accounts/ghost/password",
+        Some(json!({ "password": "новый-пароль-123" })),
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn non_admin_cannot_reset_passwords() {
+    let (app, _, _, _) = seeded_app("anna");
+    let token = login_token(&app, "anna", PASSWORD).await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/accounts/anna/password",
+        Some(json!({ "password": "новый-пароль-123" })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[test]
