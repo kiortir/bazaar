@@ -76,6 +76,8 @@ impl SqliteStore {
     /// Журнал и синхронизация — по умолчанию SQLite: один файл и полная синхронизация,
     /// сбои переживает из коробки.
     fn connect(conn: Connection) -> rusqlite::Result<Self> {
+        // Внешние ключи — явное включение: не зависим от флагов сборки SQLite.
+        conn.execute_batch("PRAGMA foreign_keys = ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             0 => {
