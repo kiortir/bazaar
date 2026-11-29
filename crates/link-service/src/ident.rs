@@ -33,6 +33,21 @@ pub fn random_identity() -> String {
     format!("p_{}", B64.encode(bytes))
 }
 
+/// Идентификатор учётной записи: `UUIDv7` — упорядочен по времени заводки (RFC 9562).
+#[must_use]
+pub fn random_account_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+/// Токен сессии: 32 случайных байта в base64url без заполнения — 43 символа.
+/// В базе остаётся только его SHA-256.
+#[must_use]
+pub fn random_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    B64.encode(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +90,31 @@ mod tests {
     #[test]
     fn identity_has_prefix() {
         assert!(random_identity().starts_with("p_"));
+    }
+
+    #[test]
+    fn account_id_is_uuidv7() {
+        let id = random_account_id();
+        let parsed = uuid::Uuid::parse_str(&id).unwrap();
+        assert_eq!(parsed.get_version_num(), 7, "{id}");
+        assert_ne!(random_account_id(), random_account_id());
+    }
+
+    #[test]
+    fn consecutive_account_ids_are_ordered_by_creation() {
+        let first = random_account_id();
+        let second = random_account_id();
+        assert!(
+            first < second,
+            "UUIDv7 упорядочен по времени заводки: {first} !< {second}"
+        );
+    }
+
+    #[test]
+    fn session_token_is_43_base64url_chars() {
+        let token = random_session_token();
+        assert_eq!(token.len(), 43, "{token}");
+        assert!(is_base64url(&token), "{token}");
+        assert_ne!(random_session_token(), random_session_token());
     }
 }

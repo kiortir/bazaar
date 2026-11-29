@@ -22,6 +22,8 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+# Идентификаторы учётных записей: UUIDv7 упорядочен по времени заводки (У1).
+uuid = { version = "1", features = ["std", "v7", "rng"] }
 
 # Линты воркспейса (conventions.md, раздел 19). Всё — предупреждения, чтобы долг
 # был виден при разработке; гейт «ноль предупреждений» включается командой
