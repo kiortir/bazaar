@@ -303,7 +303,13 @@ async fn change_password(
 ) -> Result<StatusCode, ApiError> {
     let account = session_account(&state, &headers)?;
     let request: ChangePasswordRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
-    if !auth::verify_password(&account.password_hash, &request.old) || !store::password_is_valid(&request.new) {
+    let password_hash = account.password_hash.clone();
+    let old = request.old.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let old_is_correct = tokio::task::spawn_blocking(move || auth::verify_password(&password_hash, &old))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("проверка пароля: {error}")))?;
+    if !old_is_correct || !store::password_is_valid(&request.new) {
         return Err(ApiError::BadRequest);
     }
     let password = request.new.clone();
