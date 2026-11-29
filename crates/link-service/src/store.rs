@@ -36,6 +36,16 @@ pub struct StoredAccount {
     pub is_admin: bool,
 }
 
+/// Сессия клиента. В базе — только хеш токена: утечка базы не даёт готовых
+/// пропусков (зонтик, раздел 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredSession {
+    pub token_hash: [u8; 32],
+    pub account_id: String,
+    pub created_at: u64,
+    pub last_used: u64,
+}
+
 /// Логин: 1–254 символа, без пробелов; латиница, цифры, `._-+@`, не более
 /// одного `@`. Может быть адресом почты — сервис её не проверяет и письма
 /// не шлёт (спека У1, раздел 6). Регистр не различается: возвращается
@@ -105,6 +115,37 @@ pub trait Store: Send + Sync {
     /// Возвращает `StoreError`, если учётки с таким идентификатором нет или база
     /// недоступна.
     fn set_password(&self, account_id: &str, password_hash: &str) -> Result<(), StoreError>;
+    /// Создаёт сессию. Учётка должна существовать: внешний ключ.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если учётки нет или база недоступна.
+    fn create_session(&self, session: &StoredSession) -> Result<(), StoreError>;
+    /// Учётка сессии и время последнего использования. `None` — токена нет.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна или ответила ошибкой.
+    fn session_by_token(&self, token_hash: &[u8; 32]) -> Result<Option<(StoredAccount, u64)>, StoreError>;
+    /// Отмечает использование сессии. Пишет ли и когда — решает вызывающий:
+    /// отметка ленивая, не чаще раза в час (спека У1, раздел 5).
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна.
+    fn touch_session(&self, token_hash: &[u8; 32], last_used: u64) -> Result<(), StoreError>;
+    /// Отзывает одну сессию: «выйти из учётной записи». Отсутствующий токен — не ошибка.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна.
+    fn revoke_session(&self, token_hash: &[u8; 32]) -> Result<(), StoreError>;
+    /// Отзывает все сессии учётки: смена пароля и сброс пароля администратором.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна.
+    fn revoke_account_sessions(&self, account_id: &str) -> Result<(), StoreError>;
 }
 
 /// В базе лежит не секрет ссылки, а его хеш: вернуть потерянную ссылку сервис не может,
@@ -112,6 +153,12 @@ pub trait Store: Send + Sync {
 #[must_use]
 pub fn link_hash(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
+}
+
+/// SHA-256 токена сессии: сам токен есть только у клиента.
+#[must_use]
+pub fn session_token_hash(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
 }
 
 #[must_use]
@@ -133,6 +180,15 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_ne!(link_hash("abd"), link_hash("abc"));
+    }
+
+    #[test]
+    fn session_token_hash_is_sha256_of_the_token_text() {
+        assert_eq!(
+            session_token_hash("abc").map(|byte| format!("{byte:02x}")).concat(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_ne!(session_token_hash("abd"), session_token_hash("abc"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::store::{Store, StoreError, StoredAccount, StoredRoom, StoredServer};
+use crate::store::{Store, StoreError, StoredAccount, StoredRoom, StoredServer, StoredSession};
 
 /// Версия схемы в `PRAGMA user_version`: проверяется при старте.
 const SCHEMA_VERSION: i64 = 2;
@@ -237,6 +237,79 @@ impl Store for SqliteStore {
         }
         Ok(())
     }
+
+    #[expect(clippy::cast_possible_wrap, reason = "unix-секунды укладываются в i64 до 2262 года")]
+    fn create_session(&self, session: &StoredSession) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO sessions (token_hash, account_id, created_at, last_used) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                session.token_hash.as_slice(),
+                session.account_id,
+                session.created_at as i64,
+                session.last_used as i64
+            ],
+        )
+        .map(|_| ())
+        .map_err(error)
+    }
+
+    fn session_by_token(&self, token_hash: &[u8; 32]) -> Result<Option<(StoredAccount, u64)>, StoreError> {
+        let conn = self.lock();
+        let found = conn
+            .query_row(
+                "SELECT a.id, a.username, a.display_name, a.password_hash, a.is_admin, s.last_used \
+                 FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE s.token_hash = ?1",
+                params![token_hash.as_slice()],
+                |row| {
+                    Ok((
+                        StoredAccount {
+                            id: row.get(0)?,
+                            username: row.get(1)?,
+                            display_name: row.get(2)?,
+                            password_hash: row.get(3)?,
+                            is_admin: row.get::<_, i64>(4)? != 0,
+                        },
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(error)?;
+        Ok(found.map(|(account, last_used)| {
+            #[expect(clippy::cast_sign_loss, reason = "unix-секунды неотрицательны")]
+            let last_used = last_used as u64;
+            (account, last_used)
+        }))
+    }
+
+    #[expect(clippy::cast_possible_wrap, reason = "unix-секунды укладываются в i64 до 2262 года")]
+    fn touch_session(&self, token_hash: &[u8; 32], last_used: u64) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE sessions SET last_used = ?2 WHERE token_hash = ?1",
+            params![token_hash.as_slice(), last_used as i64],
+        )
+        .map(|_| ())
+        .map_err(error)
+    }
+
+    fn revoke_session(&self, token_hash: &[u8; 32]) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM sessions WHERE token_hash = ?1",
+            params![token_hash.as_slice()],
+        )
+        .map(|_| ())
+        .map_err(error)
+    }
+
+    fn revoke_account_sessions(&self, account_id: &str) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM sessions WHERE account_id = ?1", params![account_id])
+            .map(|_| ())
+            .map_err(error)
+    }
 }
 
 #[cfg(test)]
@@ -247,7 +320,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::store::{DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, link_hash};
+    use crate::store::{DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, StoredSession, link_hash};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -473,5 +546,62 @@ mod tests {
         );
         drop(store);
         remove_file_wait(&path);
+    }
+
+    fn session(account: &StoredAccount, token_hash: [u8; 32]) -> StoredSession {
+        StoredSession {
+            token_hash,
+            account_id: account.id.clone(),
+            created_at: 100,
+            last_used: 100,
+        }
+    }
+
+    #[test]
+    fn sessions_round_trip_by_token_hash() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let anna = user("anna");
+        store.create_account(&anna, 0).unwrap();
+        let token_hash = [1u8; 32];
+        store.create_session(&session(&anna, token_hash)).unwrap();
+        let (found, last_used) = store.session_by_token(&token_hash).unwrap().unwrap();
+        assert_eq!(found.username, "anna");
+        assert_eq!(last_used, 100);
+        assert_eq!(store.session_by_token(&[2; 32]).unwrap(), None, "чужой токен");
+    }
+
+    #[test]
+    fn touch_updates_last_used_and_revocation_removes_the_session() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let anna = user("anna");
+        store.create_account(&anna, 0).unwrap();
+        let token_hash = [1u8; 32];
+        store.create_session(&session(&anna, token_hash)).unwrap();
+        store.touch_session(&token_hash, 200).unwrap();
+        assert_eq!(store.session_by_token(&token_hash).unwrap().unwrap().1, 200);
+        store.revoke_session(&token_hash).unwrap();
+        assert_eq!(store.session_by_token(&token_hash).unwrap(), None, "сессия отозвана");
+    }
+
+    #[test]
+    fn revoking_account_sessions_removes_all_of_them() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let anna = user("anna");
+        store.create_account(&anna, 0).unwrap();
+        for byte in 1..=3u8 {
+            store.create_session(&session(&anna, [byte; 32])).unwrap();
+        }
+        store.revoke_account_sessions(&anna.id).unwrap();
+        for byte in 1..=3u8 {
+            assert_eq!(store.session_by_token(&[byte; 32]).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn session_of_missing_account_is_refused() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let ghost = user("ghost");
+        let orphan = session(&ghost, [9; 32]);
+        assert!(store.create_session(&orphan).is_err(), "нет учётки — нет сессии");
     }
 }
