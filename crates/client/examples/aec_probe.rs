@@ -560,7 +560,8 @@ fn pull_reference(reference: &Mutex<VecDeque<i16>>, len: usize) -> Vec<i16> {
 /// число задержек` секунд, блоки шума по 250 мс, каждый пятый — пауза. Широкополосный
 /// сигнал, на нём AEC3 адаптируется быстрее всего. Темп дорожки не обязан совпадать
 /// с темпом микса: референсом служит сам поток loopback, который ресемплер приводит
-/// к 48 кГц — вместе со всеми искажениями воспроизведения.
+/// к 48 кГц — вместе со всеми искажениями воспроизведения. Потребление — отсчёт на
+/// кадр (`fill_stereo` дублирует моно в оба канала).
 fn far_end_timeline(seconds: u64, delays: usize) -> Vec<f32> {
     // Длина — в отсчётах: весь прогон. Путаница блоков и отсчётов давала дорожку
     // 8,6 с на 45-секундный прогон — после её конца колонки играли тишину
@@ -588,7 +589,7 @@ fn far_end_timeline(seconds: u64, delays: usize) -> Vec<f32> {
 }
 
 /// Вывод дорожки в колонки: shared-mode, 48 кГц стерео PCM с автопреобразованием,
-/// событийный цикл. Дорожка доигрывает до конца и сменяется тишиной.
+/// событийный цикл. Дорожка длиной в прогон доигрывает до его конца.
 fn render_loop(stop: &AtomicBool, far_end: &Mutex<VecDeque<f32>>, playing: &AtomicBool) {
     // Вывод открывается после loopback: одновременный Initialize двух клиентов
     // одного устройства отвечает DEVICE_IN_USE.
@@ -599,7 +600,9 @@ fn render_loop(stop: &AtomicBool, far_end: &Mutex<VecDeque<f32>>, playing: &Atom
         return;
     };
     playing.store(true, Ordering::Relaxed);
+    let started = Instant::now();
     let mut consumed = 0usize;
+    let mut drained_reported = false;
     while !stop.load(Ordering::Relaxed) {
         // SAFETY: событие валидно; ожидание с тайм-аутом даёт проверку флага остановки.
         // Событие автосбрасываемое: первое ожидание потребляет сигнал — второй проверки
@@ -620,15 +623,21 @@ fn render_loop(stop: &AtomicBool, far_end: &Mutex<VecDeque<f32>>, playing: &Atom
                 continue;
             }
             let out = std::slice::from_raw_parts_mut(buffer.cast::<f32>(), free as usize * CHANNELS as usize);
-            let mut queue = far_end.lock().unwrap_or_else(PoisonError::into_inner);
-            for slot in out.iter_mut() {
-                // Моно-дорожка в стерео микса дублированием.
-                let sample = queue.pop_front().unwrap_or(0.0);
-                *slot = sample;
-            }
-            drop(queue);
-            consumed += free as usize;
+            let taken = {
+                let mut queue = far_end.lock().unwrap_or_else(PoisonError::into_inner);
+                fill_stereo(out, &mut queue)
+            };
             ((*(*render).vtable).release_buffer)(render, free, 0);
+            consumed += free as usize;
+            // Дорожка короче прогона — колонки молчат до конца: момент виден сразу,
+            // а не по разнице чисел после прогона (затухание на 22,5 с, прогон 2026-11-29).
+            if !drained_reported && taken < free as usize {
+                drained_reported = true;
+                println!(
+                    "render: дорожка кончилась на {:.1} с — дальше до конца прогона тишина",
+                    started.elapsed().as_secs_f64()
+                );
+            }
         }
     }
     println!("render: проиграно {consumed} отсчётов");
@@ -636,6 +645,32 @@ fn render_loop(stop: &AtomicBool, far_end: &Mutex<VecDeque<f32>>, playing: &Atom
     unsafe { ((*(*client).vtable).stop)(client) };
     // SAFETY: хэндл создан этой нитью и закрывается ровно один раз.
     unsafe { CloseHandle(event) };
+}
+
+/// Заполняет стерео-буфер из моно-дорожки: один отсчёт на кадр — дублируется в оба
+/// канала, после конца дорожки — тишина. Возвращает число взятых отсчётов.
+/// Заполнение по слотам (два pop на кадр, отсчёты попеременно L/R) исчерпывало
+/// дорожку вдвое быстрее реального времени: на 22,5 с прогона она кончалась, и
+/// колонки играли тишину до конца — так выглядело «затухание вывода»
+/// (прогон 2026-11-29, разбор OW-8).
+fn fill_stereo(out: &mut [f32], queue: &mut VecDeque<f32>) -> usize {
+    let mut taken = 0usize;
+    for frame in out.chunks_exact_mut(CHANNELS as usize) {
+        match queue.pop_front() {
+            Some(sample) => {
+                taken += 1;
+                for slot in frame.iter_mut() {
+                    *slot = sample;
+                }
+            }
+            None => {
+                for slot in frame.iter_mut() {
+                    *slot = 0.0;
+                }
+            }
+        }
+    }
+    taken
 }
 
 /// Loopback колонок: тот же устройство-вывод с флагом `LOOPBACK` — в референс идёт
@@ -1028,4 +1063,42 @@ fn wav_header() -> [u8; 44] {
     header[34..36].copy_from_slice(&16u16.to_le_bytes());
     header[36..40].copy_from_slice(b"data");
     header
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stereo_fill_duplicates_mono_sample_across_channels_and_pads_silence() {
+        let mut queue = VecDeque::from(vec![0.1, 0.2, 0.3]);
+        let mut out = vec![0.0f32; 5 * CHANNELS as usize];
+        let taken = fill_stereo(&mut out, &mut queue);
+        assert_eq!(taken, 3);
+        // Кадры 0–2 — дорожка в обоих каналах одинаково, кадры 3–4 — тишина.
+        for (index, frame) in out.chunks_exact(CHANNELS as usize).enumerate() {
+            let expected = match index {
+                0 => 0.1,
+                1 => 0.2,
+                2 => 0.3,
+                _ => 0.0,
+            };
+            assert_eq!(frame[0], expected);
+            assert_eq!(frame[1], expected);
+        }
+    }
+
+    #[test]
+    fn stereo_fill_takes_one_sample_per_frame_so_track_covers_whole_run() {
+        // Регрессия затухания на 22-й секунде: заполнение по слотам брало по два
+        // отсчёта на кадр, и дорожка выгорала вдвое быстрее реального времени.
+        let track = far_end_timeline(DEFAULT_SECONDS, DEFAULT_DELAYS_MS.len());
+        let run_samples = RATE as usize * (DEFAULT_SECONDS as usize + 1) * DEFAULT_DELAYS_MS.len();
+        assert_eq!(track.len(), run_samples);
+        let mut queue = VecDeque::from(track.clone());
+        // Секунда воспроизведения (RATE кадров) съедает ровно RATE отсчётов дорожки.
+        let mut out = vec![0.0f32; RATE as usize * CHANNELS as usize];
+        fill_stereo(&mut out, &mut queue);
+        assert_eq!(queue.len(), run_samples - RATE as usize);
+    }
 }
