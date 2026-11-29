@@ -8,11 +8,12 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::store::{Store, StoreError, StoredRoom, StoredServer};
+use crate::store::{Store, StoreError, StoredAccount, StoredRoom, StoredServer};
 
-/// Версия схемы в `PRAGMA user_version`: проверяется при старте, пока одна.
-const SCHEMA_VERSION: i64 = 1;
+/// Версия схемы в `PRAGMA user_version`: проверяется при старте.
+const SCHEMA_VERSION: i64 = 2;
 
+/// Свежая схема (версия 2): серверы и комнаты плюс учётные записи и сессии.
 const SCHEMA: &str = "
     CREATE TABLE servers (
         id         TEXT PRIMARY KEY,
@@ -26,6 +27,20 @@ const SCHEMA: &str = "
         id        TEXT NOT NULL,
         name      TEXT NOT NULL,
         PRIMARY KEY (server_id, id)
+    );
+    CREATE TABLE accounts (
+        id            TEXT PRIMARY KEY,
+        username      TEXT NOT NULL UNIQUE,
+        display_name  TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        is_admin      INTEGER NOT NULL,
+        created_at    INTEGER NOT NULL
+    );
+    CREATE TABLE sessions (
+        token_hash BLOB NOT NULL UNIQUE,
+        account_id TEXT NOT NULL REFERENCES accounts(id),
+        created_at INTEGER NOT NULL,
+        last_used  INTEGER NOT NULL
     );
 ";
 
@@ -60,6 +75,27 @@ impl SqliteStore {
         match version {
             0 => {
                 conn.execute_batch(SCHEMA)?;
+                conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+            }
+            1 => {
+                // Доработка базы версии 1: таблицы учётных записей и сессий.
+                // Серверы и комнаты остаются — старый клиент работает до шага У2.
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS accounts (
+                        id            TEXT PRIMARY KEY,
+                        username      TEXT NOT NULL UNIQUE,
+                        display_name  TEXT NOT NULL,
+                        password_hash TEXT NOT NULL,
+                        is_admin      INTEGER NOT NULL,
+                        created_at    INTEGER NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        token_hash BLOB NOT NULL UNIQUE,
+                        account_id TEXT NOT NULL REFERENCES accounts(id),
+                        created_at INTEGER NOT NULL,
+                        last_used  INTEGER NOT NULL
+                    );",
+                )?;
                 conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             }
             SCHEMA_VERSION => {}
@@ -145,6 +181,61 @@ impl Store for SqliteStore {
                 .map_err(error)?;
         }
         transaction.commit().map_err(error)
+    }
+
+    #[expect(clippy::cast_possible_wrap, reason = "unix-секунды укладываются в i64 до 2262 года")]
+    fn create_account(&self, account: &StoredAccount, created_at: u64) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO accounts (id, username, display_name, password_hash, is_admin, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                account.id,
+                account.username,
+                account.display_name,
+                account.password_hash,
+                i64::from(account.is_admin),
+                created_at as i64
+            ],
+        )
+        .map(|_| ())
+        .map_err(error)
+    }
+
+    fn account_by_username(&self, username: &str) -> Result<Option<StoredAccount>, StoreError> {
+        let conn = self.lock();
+        let found = conn
+            .query_row(
+                "SELECT id, username, display_name, password_hash, is_admin \
+                 FROM accounts WHERE username = ?1",
+                params![username],
+                |row| {
+                    Ok(StoredAccount {
+                        id: row.get(0)?,
+                        username: row.get(1)?,
+                        display_name: row.get(2)?,
+                        password_hash: row.get(3)?,
+                        is_admin: row.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(error)?;
+        Ok(found)
+    }
+
+    fn set_password(&self, account_id: &str, password_hash: &str) -> Result<(), StoreError> {
+        let conn = self.lock();
+        let updated = conn
+            .execute(
+                "UPDATE accounts SET password_hash = ?2 WHERE id = ?1",
+                params![account_id, password_hash],
+            )
+            .map_err(error)?;
+        if updated == 0 {
+            return Err(StoreError(format!("учётной записи {account_id} нет")));
+        }
+        Ok(())
     }
 }
 
@@ -281,10 +372,106 @@ mod tests {
         let path = temp_path();
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("PRAGMA user_version = 2").unwrap();
+            conn.execute_batch("PRAGMA user_version = 3").unwrap();
         }
         let error = SqliteStore::open(&path).unwrap_err();
-        assert!(error.to_string().contains("версии 2"), "{error}");
+        assert!(error.to_string().contains("версии 3"), "{error}");
+        remove_file_wait(&path);
+    }
+
+    fn user(username: &str) -> StoredAccount {
+        StoredAccount {
+            id: "019543c0-0000-7000-8000-000000000001".to_string(),
+            username: username.to_string(),
+            display_name: "Анна".to_string(),
+            password_hash: "$argon2id$placeholder".to_string(),
+            is_admin: false,
+        }
+    }
+
+    #[test]
+    fn accounts_round_trip_by_username() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.create_account(&user("anna"), 1_700_000_000).unwrap();
+        let found = store.account_by_username("anna").unwrap().unwrap();
+        assert_eq!(found.id, user("anna").id);
+        assert_eq!(found.display_name, "Анна");
+        assert!(!found.is_admin);
+        assert_eq!(store.account_by_username("peter").unwrap(), None, "чужой логин");
+    }
+
+    #[test]
+    fn duplicate_username_is_refused() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.create_account(&user("anna"), 0).unwrap();
+        assert!(store.create_account(&user("anna"), 0).is_err(), "логин уникален");
+    }
+
+    #[test]
+    fn password_is_replaced_and_admin_flag_kept() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut admin = user("root");
+        admin.is_admin = true;
+        store.create_account(&admin, 0).unwrap();
+        store.set_password(&admin.id, "$argon2id$new").unwrap();
+        let found = store.account_by_username("root").unwrap().unwrap();
+        assert_eq!(found.password_hash, "$argon2id$new");
+        assert!(found.is_admin, "флаг администратора пережил смену пароля");
+    }
+
+    #[test]
+    fn accounts_survive_reopen() {
+        let path = temp_path();
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            store.create_account(&user("anna"), 0).unwrap();
+        }
+        let reopened = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.account_by_username("anna").unwrap().unwrap().display_name,
+            "Анна"
+        );
+        drop(reopened);
+        remove_file_wait(&path);
+    }
+
+    #[test]
+    fn version_1_database_gains_accounts_and_keeps_servers() {
+        let path = temp_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE servers (
+                    id         TEXT PRIMARY KEY,
+                    name       TEXT NOT NULL,
+                    key        BLOB NOT NULL,
+                    link_hash  BLOB NOT NULL UNIQUE,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE rooms (
+                    server_id TEXT NOT NULL,
+                    id        TEXT NOT NULL,
+                    name      TEXT NOT NULL,
+                    PRIMARY KEY (server_id, id)
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO servers (id, name, key, link_hash, created_at) VALUES ('srv', 'Штаб', ?1, ?2, 0)",
+                params![vec![7u8; 32], vec![1u8; 32]],
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        store.create_account(&user("anna"), 0).unwrap();
+        assert!(store.account_by_username("anna").unwrap().is_some());
+        // Серверы версии 1 живы: запрос по ссылке отвечает (комнат не заводили).
+        assert_eq!(
+            store.server_by_link(&[1; 32]).unwrap().map(|s| s.name),
+            Some("Штаб".to_string())
+        );
+        drop(store);
         remove_file_wait(&path);
     }
 }
