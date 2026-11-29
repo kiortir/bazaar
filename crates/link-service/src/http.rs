@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, header},
+    http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -13,7 +13,7 @@ use kiotalk_core::APP_NAME;
 use kiotalk_core::link::Link;
 
 use crate::{
-    auth::{Identity, LoginLimiter},
+    auth::{self, Identity, LoginLimiter},
     config::Config,
     http::dto::{
         AccountDto, ApiError, CreateServerRequestDto, CreatedServerResponse, LoginRequestDto, LoginResponse,
@@ -21,7 +21,7 @@ use crate::{
     },
     http::gate::RoomGate,
     ident::{random_id, random_key, random_link_secret, random_session_token},
-    store::{self, DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, Store, StoredRoom, StoredServer, StoredSession},
+    store::{self, DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, Store, StoredAccount, StoredRoom, StoredServer, StoredSession},
     tokens::{TokenConfig, TokenError, TokenResponse, issue_token},
 };
 
@@ -40,6 +40,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/j", get(page))
         .route("/api/login", post(login))
+        .route("/api/me", get(me))
+        .route("/api/logout", post(logout))
         .route("/api/servers", post(create_server))
         .route("/api/server", get(server))
         .route("/api/rooms/{room}/participants", get(participants))
@@ -256,6 +258,32 @@ async fn login(State(state): State<AppState>, body: Bytes) -> Result<Json<LoginR
         state.limiter.record_failure(&username);
         Err(wrong_credentials())
     }
+}
+
+/// Учётка сессии из `Authorization: Bearer …`. Нет или просрочена — 401.
+fn session_account(state: &AppState, headers: &HeaderMap) -> Result<StoredAccount, ApiError> {
+    let token = bearer(headers).ok_or(ApiError::Unauthorized)?;
+    auth::account_by_session(state.store.as_ref(), token, store::now_unix())
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::Unauthorized)
+}
+
+async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<AccountDto>, ApiError> {
+    let account = session_account(&state, &headers)?;
+    Ok(Json(AccountDto::from(&account)))
+}
+
+/// Выход: токен отзывается на сервисе; клиент свой стирает.
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<StatusCode, ApiError> {
+    let token = bearer(&headers).ok_or(ApiError::Unauthorized)?;
+    auth::account_by_session(state.store.as_ref(), token, store::now_unix())
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::Unauthorized)?;
+    state
+        .store
+        .revoke_session(&store::session_token_hash(token))
+        .map_err(|error| storage_error(&error))?;
+    Ok(StatusCode::OK)
 }
 
 pub mod dto;

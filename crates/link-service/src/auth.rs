@@ -154,6 +154,42 @@ impl LoginLimiter {
     }
 }
 
+/// Срок сессии: 30 дней от последнего использования (зонтик, раздел 4).
+pub const SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+/// Отметка использования пишется не чаще раза в час: каждый запрос базу не пишет.
+pub const SESSION_TOUCH_SECS: u64 = 60 * 60;
+
+/// Сессия старше срока — просрочена; ровно на границе срока — ещё жива.
+#[must_use]
+pub fn session_is_expired(last_used: u64, now: u64) -> bool {
+    now.saturating_sub(last_used) > SESSION_TTL_SECS
+}
+
+/// Пора писать отметку использования: час и старше.
+#[must_use]
+pub fn session_needs_touch(last_used: u64, now: u64) -> bool {
+    now.saturating_sub(last_used) >= SESSION_TOUCH_SECS
+}
+
+/// Учётка живой сессии. Просроченная или неизвестная — `None`; живая — с ленивой
+/// отметкой использования.
+///
+/// # Errors
+///
+/// Возвращает ошибку хранилища, если база недоступна.
+pub fn account_by_session(store: &dyn Store, token: &str, now: u64) -> Result<Option<StoredAccount>, StoreError> {
+    let Some((account, last_used)) = store.session_by_token(&crate::store::session_token_hash(token))? else {
+        return Ok(None);
+    };
+    if session_is_expired(last_used, now) {
+        return Ok(None);
+    }
+    if session_needs_touch(last_used, now) {
+        store.touch_session(&crate::store::session_token_hash(token), now)?;
+    }
+    Ok(Some(account))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -248,5 +284,17 @@ mod tests {
         assert_eq!(limiter.delay("peter"), Duration::ZERO, "счёт по логину раздельный");
         limiter.reset("anna");
         assert_eq!(limiter.delay("anna"), Duration::ZERO, "успех обнуляет");
+    }
+
+    #[test]
+    fn session_expiry_and_touch_bounds() {
+        let now = 1_800_000_000;
+        let month = SESSION_TTL_SECS;
+        assert!(!session_is_expired(now - month, now), "ровно месяц назад — на грани");
+        assert!(!session_is_expired(now - month + 1, now));
+        assert!(session_is_expired(now - month - 1, now), "старше месяца — просрочена");
+        let hour = SESSION_TOUCH_SECS;
+        assert!(!session_needs_touch(now - hour + 1, now));
+        assert!(session_needs_touch(now - hour, now), "час и старше — пора писать");
     }
 }

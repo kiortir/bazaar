@@ -20,9 +20,9 @@ use std::sync::{
 use std::time::Duration;
 use tower::ServiceExt;
 
-use crate::auth::{LoginLimiter, PasswordIdentity, hash_password};
+use crate::auth::{LoginLimiter, PasswordIdentity, SESSION_TTL_SECS, hash_password};
 use crate::sqlite::SqliteStore;
-use crate::store::StoredAccount;
+use crate::store::{StoredAccount, StoredSession, now_unix, session_token_hash};
 use serde_json::{Value, json};
 
 const ORGANIZER: &str = "org-secret";
@@ -144,9 +144,6 @@ async fn login(app: &Router, username: &str, password: &str) -> (StatusCode, Val
 }
 
 /// Токен успешного входа.
-// Хелпер заведён по плану У1 для тестов сессий (следующая задача); атрибут
-// истечёт сам, когда хелпер начнёт использоваться.
-#[expect(dead_code, reason = "используется тестами сессий в следующей задаче плана")]
 async fn login_token(app: &Router, username: &str, password: &str) -> String {
     let (status, json) = login(app, username, password).await;
     assert_eq!(status, StatusCode::OK, "{json}");
@@ -573,6 +570,57 @@ async fn failures_slow_down_the_next_attempt_and_success_resets() {
     let (status, _) = login(&app, "anna", PASSWORD).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(limiter.delay("anna"), Duration::ZERO, "успех обнулил счётчик");
+}
+
+#[tokio::test]
+async fn me_without_a_session_is_unauthorized() {
+    let (app, _, _, _) = test_app();
+    let (status, _) = call(&app, "GET", "/api/me", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn unknown_token_is_unauthorized() {
+    let (app, _, _, _) = test_app();
+    let (status, _) = call(&app, "GET", "/api/me", None, Some("totally-unknown-token")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn expired_session_is_unauthorized() {
+    let (app, _, store, _) = test_app();
+    let anna = account("anna", "$argon2id$placeholder");
+    store.create_account(&anna, 0).unwrap();
+    store
+        .create_session(&StoredSession {
+            token_hash: session_token_hash("old-token"),
+            account_id: anna.id.clone(),
+            created_at: 0,
+            last_used: now_unix().saturating_sub(SESSION_TTL_SECS + 1),
+        })
+        .unwrap();
+    let (status, _) = call(&app, "GET", "/api/me", None, Some("old-token")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "сессия старше месяца");
+}
+
+#[tokio::test]
+async fn me_returns_the_account_of_a_fresh_session() {
+    let (app, _, _, _) = seeded_app("anna");
+    let token = login_token(&app, "anna", PASSWORD).await;
+    let (status, json) = call(&app, "GET", "/api/me", None, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["username"], "anna");
+    assert!(json.get("password_hash").is_none(), "хеш наружу не выходит");
+}
+
+#[tokio::test]
+async fn logout_revokes_the_session_token() {
+    let (app, _, _, _) = seeded_app("anna");
+    let token = login_token(&app, "anna", PASSWORD).await;
+    let (status, _) = call(&app, "POST", "/api/logout", None, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (after, _) = call(&app, "GET", "/api/me", None, Some(&token)).await;
+    assert_eq!(after, StatusCode::UNAUTHORIZED, "токен отозван");
 }
 
 #[test]
