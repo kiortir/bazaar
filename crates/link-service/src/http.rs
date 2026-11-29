@@ -237,9 +237,13 @@ async fn login(State(state): State<AppState>, body: Bytes) -> Result<Json<LoginR
     if delay > Duration::ZERO {
         tokio::time::sleep(delay).await;
     }
-    let account = state
-        .identity
-        .verify(&username, &request.password)
+    let identity = Arc::clone(&state.identity);
+    let user = username.clone();
+    let password = request.password.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let account = tokio::task::spawn_blocking(move || identity.verify(&user, &password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("проверка входа: {error}")))?
         .map_err(|error| storage_error(&error))?;
     if let Some(account) = account {
         state.limiter.reset(&username);
@@ -302,7 +306,12 @@ async fn change_password(
     if !auth::verify_password(&account.password_hash, &request.old) || !store::password_is_valid(&request.new) {
         return Err(ApiError::BadRequest);
     }
-    let hash = auth::hash_password(&request.new).map_err(ApiError::RoomUnavailable)?;
+    let password = request.new.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("хеширование пароля: {error}")))?
+        .map_err(ApiError::RoomUnavailable)?;
     state
         .store
         .set_password(&account.id, &hash)
@@ -339,11 +348,17 @@ async fn create_account(
     {
         return Err(ApiError::BadRequest); // логин занят
     }
+    let password = request.password.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("хеширование пароля: {error}")))?
+        .map_err(ApiError::RoomUnavailable)?;
     let account = StoredAccount {
         id: random_account_id(),
         username,
         display_name: request.display_name.trim().to_string(),
-        password_hash: auth::hash_password(&request.password).map_err(ApiError::RoomUnavailable)?,
+        password_hash: hash,
         is_admin: false,
     };
     state
@@ -379,7 +394,12 @@ async fn admin_set_password(
     else {
         return Err(ApiError::UnknownAccount);
     };
-    let hash = auth::hash_password(&request.password).map_err(ApiError::RoomUnavailable)?;
+    let password = request.password.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("хеширование пароля: {error}")))?
+        .map_err(ApiError::RoomUnavailable)?;
     state
         .store
         .set_password(&target.id, &hash)
