@@ -13,8 +13,8 @@ use crate::store::{Store, StoreError, StoredAccount, StoredRoom, StoredServer, S
 /// Версия схемы в `PRAGMA user_version`: проверяется при старте.
 const SCHEMA_VERSION: i64 = 2;
 
-/// Свежая схема (версия 2): серверы и комнаты плюс учётные записи и сессии.
-const SCHEMA: &str = "
+/// Серверы и комнаты: единственный блок — свежая база (версия 2).
+const SERVERS_SCHEMA: &str = "
     CREATE TABLE servers (
         id         TEXT PRIMARY KEY,
         name       TEXT NOT NULL,
@@ -28,7 +28,12 @@ const SCHEMA: &str = "
         name      TEXT NOT NULL,
         PRIMARY KEY (server_id, id)
     );
-    CREATE TABLE accounts (
+";
+
+/// Учётные записи и сессии: один блок на свежую базу и доработку базы версии 1 —
+/// без дублирования SQL, дрейф невозможен.
+const ACCOUNTS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS accounts (
         id            TEXT PRIMARY KEY,
         username      TEXT NOT NULL UNIQUE,
         display_name  TEXT NOT NULL,
@@ -36,7 +41,7 @@ const SCHEMA: &str = "
         is_admin      INTEGER NOT NULL,
         created_at    INTEGER NOT NULL
     );
-    CREATE TABLE sessions (
+    CREATE TABLE IF NOT EXISTS sessions (
         token_hash BLOB NOT NULL UNIQUE,
         account_id TEXT NOT NULL REFERENCES accounts(id),
         created_at INTEGER NOT NULL,
@@ -74,28 +79,14 @@ impl SqliteStore {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             0 => {
-                conn.execute_batch(SCHEMA)?;
+                conn.execute_batch(SERVERS_SCHEMA)?;
+                conn.execute_batch(ACCOUNTS_SCHEMA)?;
                 conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             }
             1 => {
                 // Доработка базы версии 1: таблицы учётных записей и сессий.
                 // Серверы и комнаты остаются — старый клиент работает до шага У2.
-                conn.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS accounts (
-                        id            TEXT PRIMARY KEY,
-                        username      TEXT NOT NULL UNIQUE,
-                        display_name  TEXT NOT NULL,
-                        password_hash TEXT NOT NULL,
-                        is_admin      INTEGER NOT NULL,
-                        created_at    INTEGER NOT NULL
-                    );
-                    CREATE TABLE IF NOT EXISTS sessions (
-                        token_hash BLOB NOT NULL UNIQUE,
-                        account_id TEXT NOT NULL REFERENCES accounts(id),
-                        created_at INTEGER NOT NULL,
-                        last_used  INTEGER NOT NULL
-                    );",
-                )?;
+                conn.execute_batch(ACCOUNTS_SCHEMA)?;
                 conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             }
             SCHEMA_VERSION => {}
