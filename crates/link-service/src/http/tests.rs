@@ -20,7 +20,7 @@ use std::sync::{
 use std::time::Duration;
 use tower::ServiceExt;
 
-use crate::auth::{LoginLimiter, PasswordIdentity, SESSION_TTL_SECS, hash_password};
+use crate::auth::{LoginLimiter, PasswordIdentity, SESSION_TOUCH_SECS, SESSION_TTL_SECS, hash_password};
 use crate::sqlite::SqliteStore;
 use crate::store::{StoredAccount, StoredSession, now_unix, session_token_hash};
 use serde_json::{Value, json};
@@ -621,6 +621,51 @@ async fn expired_session_is_unauthorized() {
         .unwrap();
     let (status, _) = call(&app, "GET", "/api/me", None, Some("old-token")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "сессия старше месяца");
+}
+
+/// Сеёт сессию учётки `anna` с заданной отметкой использования; возвращает её токен.
+fn seeded_session(store: &SqliteStore, token: &str, last_used: u64) {
+    let anna = account("anna", "$argon2id$placeholder");
+    store.create_account(&anna, 0).unwrap();
+    store
+        .create_session(&StoredSession {
+            token_hash: session_token_hash(token),
+            account_id: anna.id.clone(),
+            created_at: last_used,
+            last_used,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn touch_is_written_when_the_session_is_older_than_an_hour() {
+    let (app, _, store, _) = test_app();
+    let seeded = now_unix().saturating_sub(SESSION_TOUCH_SECS);
+    seeded_session(&store, "hour-old-token", seeded);
+    let (status, json) = call(&app, "GET", "/api/me", None, Some("hour-old-token")).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (_, last_used) = store
+        .session_by_token(&session_token_hash("hour-old-token"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        last_used > seeded,
+        "отметка использования обновлена: {last_used} > {seeded}"
+    );
+}
+
+#[tokio::test]
+async fn touch_is_not_written_on_a_fresh_session() {
+    let (app, _, store, _) = test_app();
+    let seeded = now_unix();
+    seeded_session(&store, "fresh-token", seeded);
+    let (status, _) = call(&app, "GET", "/api/me", None, Some("fresh-token")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, last_used) = store
+        .session_by_token(&session_token_hash("fresh-token"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(last_used, seeded, "порог часа не пройден — отметка не писалась");
 }
 
 #[tokio::test]
