@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -13,14 +13,15 @@ use kiotalk_core::APP_NAME;
 use kiotalk_core::link::Link;
 
 use crate::{
+    auth::{Identity, LoginLimiter},
     config::Config,
     http::dto::{
-        ApiError, CreateServerRequestDto, CreatedServerResponse, ParticipantDto, ParticipantsResponse, RoomDto,
-        ServerDto, ServerResponse, TokenRequestDto,
+        AccountDto, ApiError, CreateServerRequestDto, CreatedServerResponse, LoginRequestDto, LoginResponse,
+        ParticipantDto, ParticipantsResponse, RoomDto, ServerDto, ServerResponse, TokenRequestDto,
     },
     http::gate::RoomGate,
-    ident::{random_id, random_key, random_link_secret},
-    store::{self, DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, Store, StoredRoom, StoredServer},
+    ident::{random_id, random_key, random_link_secret, random_session_token},
+    store::{self, DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, Store, StoredRoom, StoredServer, StoredSession},
     tokens::{TokenConfig, TokenError, TokenResponse, issue_token},
 };
 
@@ -29,11 +30,16 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub gate: Arc<dyn RoomGate>,
     pub store: Arc<dyn Store>,
+    /// Способ входа: сейчас «пароль», позже — «внешний провайдер» (зонтик, раздел 4).
+    pub identity: Arc<dyn Identity>,
+    /// Счётчик неудачных входов: пауза при переборе.
+    pub limiter: Arc<LoginLimiter>,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/j", get(page))
+        .route("/api/login", post(login))
         .route("/api/servers", post(create_server))
         .route("/api/server", get(server))
         .route("/api/rooms/{room}/participants", get(participants))
@@ -205,6 +211,51 @@ async fn token(
             TokenError::TokenSigning => ApiError::RoomUnavailable("не удалось подписать токен".to_string()),
         })?;
     Ok(Json(response))
+}
+
+/// Единый отказ входа: по телу и статусу нельзя отличить несуществующий логин
+/// от неверного пароля (спека У1, раздел 6).
+fn wrong_credentials() -> ApiError {
+    ApiError::Unauthorized
+}
+
+/// Вход: верные данные — токен сессии и учётная запись, иные — один и тот же 401.
+async fn login(State(state): State<AppState>, body: Bytes) -> Result<Json<LoginResponse>, ApiError> {
+    let request: LoginRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    let Some(username) = store::normalize_username(&request.username) else {
+        // Логин вне набора символов не совпадёт ни с одной учёткой — тот же отказ.
+        return Err(wrong_credentials());
+    };
+    // Пауза при переборе — по нормализованному логину, до проверки данных.
+    let delay = state.limiter.delay(&username);
+    if delay > Duration::ZERO {
+        tokio::time::sleep(delay).await;
+    }
+    let account = state
+        .identity
+        .verify(&username, &request.password)
+        .map_err(|error| storage_error(&error))?;
+    if let Some(account) = account {
+        state.limiter.reset(&username);
+        let token = random_session_token();
+        let now = store::now_unix();
+        state
+            .store
+            .create_session(&StoredSession {
+                token_hash: store::session_token_hash(&token),
+                account_id: account.id.clone(),
+                created_at: now,
+                last_used: now,
+            })
+            .map_err(|error| storage_error(&error))?;
+        Ok(Json(LoginResponse {
+            token,
+            account: AccountDto::from(&account),
+        }))
+    } else {
+        state.limiter.record_failure(&username);
+        Err(wrong_credentials())
+    }
 }
 
 pub mod dto;

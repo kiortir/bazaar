@@ -9,7 +9,7 @@ use axum::{
 use livekit_protocol as proto;
 use serde::{Deserialize, Serialize};
 
-use crate::store::StoredRoom;
+use crate::store::{StoredAccount, StoredRoom};
 
 #[derive(Deserialize)]
 pub struct CreateServerRequestDto {
@@ -19,6 +19,12 @@ pub struct CreateServerRequestDto {
 #[derive(Deserialize)]
 pub struct TokenRequestDto {
     pub name: String,
+}
+
+#[derive(Deserialize)]
+pub struct LoginRequestDto {
+    pub username: String,
+    pub password: String,
 }
 
 #[derive(Serialize)]
@@ -83,6 +89,33 @@ impl From<proto::ParticipantInfo> for ParticipantDto {
             screen_on: on(proto::TrackSource::ScreenShare),
         }
     }
+}
+
+/// Учётная запись в ответах API. Хеш пароля наружу не выходит (спека У1, раздел 6).
+#[derive(Serialize)]
+pub struct AccountDto {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+}
+
+impl From<&StoredAccount> for AccountDto {
+    fn from(account: &StoredAccount) -> Self {
+        Self {
+            id: account.id.clone(),
+            username: account.username.clone(),
+            display_name: account.display_name.clone(),
+            is_admin: account.is_admin,
+        }
+    }
+}
+
+/// Ответ `POST /api/login`.
+#[derive(Serialize)]
+pub struct LoginResponse {
+    pub token: String,
+    pub account: AccountDto,
 }
 
 pub enum ApiError {

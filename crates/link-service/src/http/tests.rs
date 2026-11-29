@@ -17,9 +17,12 @@ use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use std::time::Duration;
 use tower::ServiceExt;
 
+use crate::auth::{LoginLimiter, PasswordIdentity, hash_password};
 use crate::sqlite::SqliteStore;
+use crate::store::StoredAccount;
 use serde_json::{Value, json};
 
 const ORGANIZER: &str = "org-secret";
@@ -60,8 +63,8 @@ impl RoomGate for FakeGate {
     }
 }
 
-/// Приложение с базой в памяти и подменой `LiveKit`.
-fn test_app() -> (Router, Arc<FakeGate>, Arc<SqliteStore>) {
+/// Приложение с базой в памяти, подменой `LiveKit` и способом входа «пароль».
+fn test_app() -> (Router, Arc<FakeGate>, Arc<SqliteStore>, Arc<LoginLimiter>) {
     let gate = Arc::new(FakeGate::default());
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let cfg = Arc::new(Config {
@@ -75,12 +78,15 @@ fn test_app() -> (Router, Arc<FakeGate>, Arc<SqliteStore>) {
         token_ttl_secs: 600,
         db: String::new(),
     });
+    let limiter = Arc::new(LoginLimiter::new(3, Duration::from_millis(1), Duration::from_millis(5)));
     let app = router(AppState {
         cfg,
         gate: gate.clone(),
         store: store.clone(),
+        identity: Arc::new(PasswordIdentity::new(store.clone() as Arc<dyn Store>)),
+        limiter: limiter.clone(),
     });
-    (app, gate, store)
+    (app, gate, store, limiter)
 }
 
 async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>, auth: Option<&str>) -> (StatusCode, Value) {
@@ -100,6 +106,51 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>, auth: 
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, json)
+}
+
+const PASSWORD: &str = "parol-12345";
+
+/// Учётка для сеяния: логин и хеш пароля на выбор теста.
+fn account(username: &str, password_hash: &str) -> StoredAccount {
+    StoredAccount {
+        id: "019543c0-0000-7000-8000-000000000001".to_string(),
+        username: username.to_string(),
+        display_name: "Анна".to_string(),
+        password_hash: password_hash.to_string(),
+        is_admin: false,
+    }
+}
+
+/// Приложение с одной сеянной учёткой `anna` (или другим логином).
+/// Четвёрка — как у `test_app`, чтобы тесты разбирали их одинаково.
+fn seeded_app(username: &str) -> (Router, Arc<FakeGate>, Arc<SqliteStore>, Arc<LoginLimiter>) {
+    let (app, gate, store, limiter) = test_app();
+    store
+        .create_account(&account(username, &hash_password(PASSWORD).unwrap()), 0)
+        .unwrap();
+    (app, gate, store, limiter)
+}
+
+/// Запрос входа: статус и тело.
+async fn login(app: &Router, username: &str, password: &str) -> (StatusCode, Value) {
+    call(
+        app,
+        "POST",
+        "/api/login",
+        Some(json!({ "username": username, "password": password })),
+        None,
+    )
+    .await
+}
+
+/// Токен успешного входа.
+// Хелпер заведён по плану У1 для тестов сессий (следующая задача); атрибут
+// истечёт сам, когда хелпер начнёт использоваться.
+#[expect(dead_code, reason = "используется тестами сессий в следующей задаче плана")]
+async fn login_token(app: &Router, username: &str, password: &str) -> String {
+    let (status, json) = login(app, username, password).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    json["token"].as_str().unwrap().to_string()
 }
 
 /// Создаёт сервер «Штаб» организатором и возвращает ответ сервиса.
@@ -144,7 +195,7 @@ fn jwt_payload(token: &str) -> Value {
 
 #[tokio::test]
 async fn servers_without_secret_is_401() {
-    let (app, _, _) = test_app();
+    let (app, _, _, _) = test_app();
     let (status, json) = call(&app, "POST", "/api/servers", Some(json!({ "name": "Штаб" })), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(json["error"], "unauthorized");
@@ -152,7 +203,7 @@ async fn servers_without_secret_is_401() {
 
 #[tokio::test]
 async fn servers_with_wrong_secret_is_401() {
-    let (app, _, store) = test_app();
+    let (app, _, store, _) = test_app();
     let (status, json) = call(
         &app,
         "POST",
@@ -170,7 +221,7 @@ async fn servers_with_wrong_secret_is_401() {
 
 #[tokio::test]
 async fn link_secret_does_not_create_servers() {
-    let (app, _, _) = test_app();
+    let (app, _, _, _) = test_app();
     let (_, secret) = create_with_secret(&app).await;
     let (status, _) = call(
         &app,
@@ -189,7 +240,7 @@ async fn link_secret_does_not_create_servers() {
 
 #[tokio::test]
 async fn created_link_opens_its_server() {
-    let (app, _, _) = test_app();
+    let (app, _, _, _) = test_app();
     let (created, secret) = create_with_secret(&app).await;
     // Ссылка, которую вернул сервис, читается клиентом.
     let link = Link::parse(created["url"].as_str().unwrap()).unwrap();
@@ -214,7 +265,7 @@ async fn created_link_opens_its_server() {
 
 #[tokio::test]
 async fn creation_stores_the_hash_of_the_secret() {
-    let (app, _, store) = test_app();
+    let (app, _, store, _) = test_app();
     let (created, secret) = create_with_secret(&app).await;
     // Сервер находится по SHA-256 секрета — значит, в базе лежит хеш, а не секрет.
     let stored = store
@@ -238,7 +289,7 @@ async fn creation_stores_the_hash_of_the_secret() {
 
 #[tokio::test]
 async fn checking_a_link_reads_only_the_database() {
-    let (app, gate, _) = test_app();
+    let (app, gate, _, _) = test_app();
     let (_, secret) = create_with_secret(&app).await;
     for _ in 0..2 {
         let (status, _) = call(&app, "GET", "/api/server", None, Some(&secret)).await;
@@ -254,7 +305,7 @@ async fn checking_a_link_reads_only_the_database() {
 
 #[tokio::test]
 async fn unknown_link_is_403() {
-    let (app, gate, _) = test_app();
+    let (app, gate, _, _) = test_app();
     for auth in [None, Some("nope"), Some("Kl9mNopQrSt8Uv7Wx6Yz5Q"), Some("")] {
         let (status, json) = call(&app, "GET", "/api/server", None, auth).await;
         assert_eq!(
@@ -271,7 +322,7 @@ async fn unknown_link_is_403() {
 
 #[tokio::test]
 async fn participants_come_from_the_room_api() {
-    let (app, gate, _) = test_app();
+    let (app, gate, _, _) = test_app();
     let (created, secret) = create_with_secret(&app).await;
     *gate.participants.lock().unwrap() = vec![
         participant("p_a", "Анна", proto::TrackSource::Microphone, false),
@@ -295,7 +346,7 @@ async fn participants_come_from_the_room_api() {
 
 #[tokio::test]
 async fn participants_are_empty_while_the_livekit_room_does_not_exist() {
-    let (app, _, _) = test_app();
+    let (app, _, _, _) = test_app();
     let (_, secret) = create_with_secret(&app).await;
     let (status, json) = call(&app, "GET", "/api/rooms/default/participants", None, Some(&secret)).await;
     assert_eq!(status, StatusCode::OK, "{json}");
@@ -304,7 +355,7 @@ async fn participants_are_empty_while_the_livekit_room_does_not_exist() {
 
 #[tokio::test]
 async fn participants_are_503_when_livekit_does_not_answer() {
-    let (app, gate, _) = test_app();
+    let (app, gate, _, _) = test_app();
     let (_, secret) = create_with_secret(&app).await;
     gate.participants_fail.store(true, Ordering::SeqCst);
     let (status, json) = call(&app, "GET", "/api/rooms/default/participants", None, Some(&secret)).await;
@@ -315,7 +366,7 @@ async fn participants_are_503_when_livekit_does_not_answer() {
 
 #[tokio::test]
 async fn token_carries_the_key_and_grants_and_ensures_the_room() {
-    let (app, gate, store) = test_app();
+    let (app, gate, store, _) = test_app();
     let (created, secret) = create_with_secret(&app).await;
     let (status, json) = call(
         &app,
@@ -358,7 +409,7 @@ async fn token_carries_the_key_and_grants_and_ensures_the_room() {
 
 #[tokio::test]
 async fn token_is_503_when_the_livekit_room_cannot_be_ensured() {
-    let (app, gate, _) = test_app();
+    let (app, gate, _, _) = test_app();
     let (_, secret) = create_with_secret(&app).await;
     gate.ensure_fails.store(true, Ordering::SeqCst);
     let (status, json) = call(
@@ -377,7 +428,7 @@ async fn token_is_503_when_the_livekit_room_cannot_be_ensured() {
 
 #[tokio::test]
 async fn refusals_are_checked_in_order_link_room_name() {
-    let (app, gate, _) = test_app();
+    let (app, gate, _, _) = test_app();
     let (_, secret) = create_with_secret(&app).await;
     // Ссылка: неизвестный секрет — 403, даже с испорченным телом.
     let (status, json) = call(&app, "POST", "/api/rooms/default/token", None, Some("nope")).await;
@@ -448,7 +499,7 @@ async fn refusals_are_checked_in_order_link_room_name() {
 
 #[tokio::test]
 async fn create_rejects_blank_and_long_names() {
-    let (app, gate, _) = test_app();
+    let (app, gate, _, _) = test_app();
     for name in ["", "   ", &"я".repeat(65)] {
         let (status, json) = call(
             &app,
@@ -475,6 +526,53 @@ async fn create_rejects_blank_and_long_names() {
         gate.asked.lock().unwrap().is_empty(),
         "создание сервера не трогает LiveKit"
     );
+}
+
+#[tokio::test]
+async fn login_with_valid_credentials_returns_a_43_char_token_and_the_account() {
+    let (app, _, _, _) = seeded_app("anna");
+    let (status, json) = login(&app, "anna", PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["account"]["username"], "anna");
+    assert_eq!(json["account"]["display_name"], "Анна");
+    assert_eq!(json["account"]["is_admin"], false);
+    assert!(
+        json.get("account").unwrap().get("password_hash").is_none(),
+        "хеш наружу не выходит"
+    );
+    assert_eq!(json["token"].as_str().unwrap().len(), 43);
+}
+
+#[tokio::test]
+async fn unknown_username_and_wrong_password_answer_identically() {
+    let (app, _, store, _) = test_app();
+    store
+        .create_account(&account("anna", &hash_password(PASSWORD).unwrap()), 0)
+        .unwrap();
+    let (unknown_status, unknown_json) = login(&app, "ghost", "whatever").await;
+    let (wrong_status, wrong_json) = login(&app, "anna", "wrong").await;
+    assert_eq!(unknown_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unknown_status, wrong_status);
+    assert_eq!(unknown_json, wrong_json, "тело отказа одно и то же");
+}
+
+#[tokio::test]
+async fn failures_slow_down_the_next_attempt_and_success_resets() {
+    let (app, _, store, limiter) = test_app();
+    store
+        .create_account(&account("anna", &hash_password(PASSWORD).unwrap()), 0)
+        .unwrap();
+    for _ in 0..3 {
+        let _ = login(&app, "anna", "wrong").await;
+    }
+    assert_eq!(
+        limiter.delay("anna"),
+        Duration::from_millis(1),
+        "после трёх неудач — пауза"
+    );
+    let (status, _) = login(&app, "anna", PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(limiter.delay("anna"), Duration::ZERO, "успех обнулил счётчик");
 }
 
 #[test]
