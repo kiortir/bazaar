@@ -56,7 +56,12 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
             gate,
             store,
             identity,
-            limiter: Arc::new(LoginLimiter::new(3, Duration::from_millis(500), Duration::from_secs(5))),
+            limiter: Arc::new(LoginLimiter::new(
+                3,
+                Duration::from_millis(500),
+                Duration::from_secs(5),
+                10_000,
+            )),
         };
         // Ошибка приёма после начала работы — не место для паники: запросы уже шли.
         let _ = axum::serve(listener, router(state))

@@ -78,7 +78,12 @@ fn test_app() -> (Router, Arc<FakeGate>, Arc<SqliteStore>, Arc<LoginLimiter>) {
         token_ttl_secs: 600,
         db: String::new(),
     });
-    let limiter = Arc::new(LoginLimiter::new(3, Duration::from_millis(1), Duration::from_millis(5)));
+    let limiter = Arc::new(LoginLimiter::new(
+        3,
+        Duration::from_millis(1),
+        Duration::from_millis(5),
+        10_000,
+    ));
     let app = router(AppState {
         cfg,
         gate: gate.clone(),

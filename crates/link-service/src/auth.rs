@@ -109,21 +109,25 @@ pub fn delay_for(failures: u32, threshold: u32, base: Duration, cap: Duration) -
 }
 
 /// Счётчик неудачных входов по логину — в памяти сервиса. Перезапуск сбрасывает:
-/// главный тормоз, медленный хеш, остаётся (спека У1, раздел 4).
+/// главный тормоз, медленный хеш, остаётся (спека У1, раздел 4). Карта ограничена
+/// потолком: перебор с разными логинами память публичного сервиса не растит.
 pub struct LoginLimiter {
     threshold: u32,
     base: Duration,
     cap: Duration,
+    /// Потолок числа запомненных логинов; новые сверх него не запоминаются.
+    max_entries: usize,
     failures: Mutex<HashMap<String, u32>>,
 }
 
 impl LoginLimiter {
     #[must_use]
-    pub fn new(threshold: u32, base: Duration, cap: Duration) -> Self {
+    pub fn new(threshold: u32, base: Duration, cap: Duration, max_entries: usize) -> Self {
         Self {
             threshold,
             base,
             cap,
+            max_entries,
             failures: Mutex::new(HashMap::new()),
         }
     }
@@ -143,6 +147,11 @@ impl LoginLimiter {
 
     pub fn record_failure(&self, username: &str) {
         let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        // Логины сверх потолка не запоминаются: пауза у них не растёт, отказ входа
+        // тот же. Уже запомненные счётчики пишутся как прежде.
+        if !failures.contains_key(username) && failures.len() >= self.max_entries {
+            return;
+        }
         *failures.entry(username.to_string()).or_insert(0) += 1;
     }
 
@@ -275,7 +284,7 @@ mod tests {
 
     #[test]
     fn limiter_counts_by_username_and_resets_on_success() {
-        let limiter = LoginLimiter::new(3, Duration::from_millis(10), Duration::from_millis(50));
+        let limiter = LoginLimiter::new(3, Duration::from_millis(10), Duration::from_millis(50), 10_000);
         assert_eq!(limiter.delay("anna"), Duration::ZERO);
         for _ in 0..3 {
             limiter.record_failure("anna");
@@ -284,6 +293,29 @@ mod tests {
         assert_eq!(limiter.delay("peter"), Duration::ZERO, "счёт по логину раздельный");
         limiter.reset("anna");
         assert_eq!(limiter.delay("anna"), Duration::ZERO, "успех обнуляет");
+    }
+
+    #[test]
+    fn limiter_stops_remembering_new_usernames_past_the_ceiling() {
+        let limiter = LoginLimiter::new(3, Duration::from_millis(10), Duration::from_millis(50), 2);
+        for _ in 0..3 {
+            limiter.record_failure("anna");
+        }
+        limiter.record_failure("peter");
+        for _ in 0..3 {
+            limiter.record_failure("ghost");
+        }
+        assert_eq!(
+            limiter.delay("ghost"),
+            Duration::ZERO,
+            "третий логин сверх потолка не запомнился — пауза не растёт"
+        );
+        assert_eq!(
+            limiter.delay("anna"),
+            Duration::from_millis(10),
+            "ранее запомненные счётчики работают как прежде"
+        );
+        assert_eq!(limiter.delay("peter"), Duration::ZERO, "запомненный счётчик сохранён");
     }
 
     #[test]
