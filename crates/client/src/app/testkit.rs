@@ -81,7 +81,10 @@ pub(super) fn app() -> App {
         pending_link: None,
         choice: DeviceChoice::default(),
         shared_audio: None,
-        audio_failed: false,
+        audio_retry: AudioRetry {
+            next_at: Instant::now(),
+        },
+        audio_attempt: None,
         toasts: Toasts::default(),
         window: None,
         exit_by: None,

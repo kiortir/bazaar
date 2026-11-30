@@ -85,6 +85,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events();
         self.poll_lobby();
+        self.poll_audio();
         self.apply_window(ctx);
         // Встреча не отпустила за отведённое время: закрываемся, запись к этому моменту цела.
         if self.exit_by.is_some_and(|by| Instant::now() >= by) {

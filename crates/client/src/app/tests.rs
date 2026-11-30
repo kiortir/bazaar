@@ -1185,3 +1185,44 @@ fn audio_retry_is_due_immediately_then_postponed_for_five_seconds() {
     assert!(!retry.due(now + Duration::from_secs(4)), "кулдаун ещё не вышел");
     assert!(retry.due(now + AUDIO_RETRY_AFTER), "через 5 с попытка снова разрешена");
 }
+
+#[test]
+fn audio_action_spawns_when_due_and_idle() {
+    // Лобби без подсистемы, попытки в полёте нет, кулдаун вышел: кадр заводит попытку.
+    let app = app_in_lobby();
+    assert!(matches!(app.audio_action(Instant::now()), AudioAction::SpawnAttempt));
+}
+
+#[test]
+fn audio_action_waits_while_attempt_in_flight_even_when_due() {
+    // Попытка в полёте (имитация — канал с брошенным отправителем, FFI не трогаем):
+    // вторую кадр не заводит, что бы ни показывал кулдаун.
+    let mut app = app_in_lobby();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Arc<livekit::prelude::PlatformAudio>, String>>();
+    drop(tx);
+    app.audio_attempt = Some(rx);
+    assert!(matches!(app.audio_action(Instant::now()), AudioAction::WaitForAttempt));
+}
+
+#[test]
+fn audio_action_retries_later_after_failure() {
+    // Отказ сдвинул кулдаун: кадр ждёт, а не штормит попытками.
+    let mut app = app_in_lobby();
+    let now = Instant::now();
+    app.audio_retry.postpone(now);
+    assert!(matches!(app.audio_action(now), AudioAction::RetryLater));
+}
+
+#[test]
+fn poll_audio_after_dead_attempt_fails_and_postpones() {
+    // Поток попытки умер без ответа (канал разорван): «в полёте» не зависает вечно —
+    // попытка снята, кулдаун сдвинут.
+    let mut app = app_in_lobby();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Arc<livekit::prelude::PlatformAudio>, String>>();
+    drop(tx);
+    app.audio_attempt = Some(rx);
+    let now = Instant::now();
+    app.poll_audio();
+    assert!(app.audio_attempt.is_none(), "разорванная попытка снята");
+    assert!(!app.audio_retry.due(now), "после отказа — кулдаун");
+}
