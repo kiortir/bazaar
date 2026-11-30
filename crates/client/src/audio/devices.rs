@@ -344,7 +344,9 @@ impl LobbyAudio {
     /// Запрос списков устройств в полёте: поповер селекта показывает «список обновляется».
     #[must_use]
     pub fn devices_pending(&self) -> bool {
-        self.devices_rx.is_some()
+        // Подсистемы нет: попытка подъёма продолжается в фоне (`App::poll_audio`), поэтому
+        // списки считаются ожидаемыми — лобби показывает «Список обновляется…», а не ошибку.
+        self.devices_rx.is_some() || self.audio.is_none()
     }
 
     /// Причина последнего неудавшегося переключения вывода, пока её не сменило новое.
@@ -460,6 +462,14 @@ mod tests {
         // Подсистема не открылась: лобби сообщает о потребности — приложение повторит подъём.
         let audio = LobbyAudio::start(false, false, None);
         assert!(audio.needs_audio());
+    }
+
+    #[test]
+    fn devices_pending_while_subsystem_is_missing() {
+        // Подсистемы нет: попытка подъёма продолжается в фоне, поэтому списки считаются
+        // ожидаемыми — лобби показывает «Список обновляется…», а не «Устройства не найдены».
+        let audio = LobbyAudio::start(false, false, None);
+        assert!(audio.devices_pending(), "без подсистемы списки ещё придут");
     }
 
     #[test]

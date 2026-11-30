@@ -85,6 +85,8 @@ pub(super) fn app() -> App {
             next_at: Instant::now(),
         },
         audio_attempt: None,
+        audio_attempted_at: None,
+        audio_dead: 0,
         toasts: Toasts::default(),
         window: None,
         exit_by: None,

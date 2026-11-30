@@ -1175,6 +1175,17 @@ fn window_kind_follows_the_screen() {
     );
 }
 
+/// Момент заведомо старше `ATTEMPT_DEAD_AFTER`: попытка, ушедшая в полёт тогда, считается зависшей.
+fn stale_instant() -> Instant {
+    #[expect(
+        clippy::expect_used,
+        reason = "смещение в 11 с заведомо меньше любого осмысленного системного времени"
+    )]
+    Instant::now()
+        .checked_sub(ATTEMPT_DEAD_AFTER + Duration::from_secs(1))
+        .expect("смещение помещается в представление Instant")
+}
+
 #[test]
 fn audio_retry_is_due_immediately_then_postponed_for_five_seconds() {
     // Первая попытка разрешена сразу; отказ сдвигает следующую на AUDIO_RETRY_AFTER.
@@ -1225,4 +1236,45 @@ fn poll_audio_after_dead_attempt_fails_and_postpones() {
     app.poll_audio();
     assert!(app.audio_attempt.is_none(), "разорванная попытка снята");
     assert!(!app.audio_retry.due(now), "после отказа — кулдаун");
+}
+
+#[test]
+fn poll_audio_abandons_attempt_that_outlives_the_deadline() {
+    // Попытка молчит дольше ATTEMPT_DEAD_AFTER (живой канал, время вышло): снимается
+    // как зависшая, кулдаун сдвинут — «в полёте» не виснет вечно.
+    let mut app = app_in_lobby();
+    let (_tx, rx) = std::sync::mpsc::channel::<Result<Arc<livekit::prelude::PlatformAudio>, String>>();
+    app.audio_attempt = Some(rx);
+    app.audio_attempted_at = Some(stale_instant());
+    app.poll_audio();
+    assert!(app.audio_attempt.is_none(), "зависшая попытка снята");
+    assert!(!app.audio_retry.due(Instant::now()), "после зависания — кулдаун");
+}
+
+#[test]
+fn poll_audio_keeps_fresh_attempt_waiting() {
+    // Живая попытка, срок не вышел: приёмник остаётся на месте, попытка в полёте.
+    let mut app = app_in_lobby();
+    let (_tx, rx) = std::sync::mpsc::channel::<Result<Arc<livekit::prelude::PlatformAudio>, String>>();
+    app.audio_attempt = Some(rx);
+    app.audio_attempted_at = Some(Instant::now());
+    app.poll_audio();
+    assert!(app.audio_attempt.is_some(), "свежая попытка остаётся в полёте");
+}
+
+#[test]
+fn audio_action_stops_spawning_after_three_dead_attempts() {
+    // Три зависшие попытки подряд: кадр больше не штормит — ждать пересборки лобби.
+    let mut app = app_in_lobby();
+    for _ in 0..3 {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Arc<livekit::prelude::PlatformAudio>, String>>();
+        drop(tx);
+        app.audio_attempt = Some(rx);
+        app.audio_attempted_at = Some(stale_instant());
+        app.poll_audio();
+    }
+    assert!(
+        matches!(app.audio_action(Instant::now()), AudioAction::RetryLater),
+        "после трёх зависших попыток новых не заводится"
+    );
 }

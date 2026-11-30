@@ -41,6 +41,14 @@ const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// (аудиосервис Windows мог ещё подниматься при старте системы).
 const AUDIO_RETRY_AFTER: Duration = Duration::from_secs(5);
 
+/// Столько ждёт ответ фоновая попытка: не ответила — попытка считается зависшей
+/// (те же виснущие вызовы ADM, что в инциденте 2026-11-27).
+const ATTEMPT_DEAD_AFTER: Duration = Duration::from_secs(10);
+
+/// Столько зависших попыток подряд пережидается: дальше новые не заводятся до
+/// пересборки лобби (`lobby_audio` обнуляет счётчик) — по образцу `MAX_DEAD_REQUESTS`.
+const MAX_DEAD_ATTEMPTS: u32 = 3;
+
 /// Решение о попытке подъёма аудиоподсистемы: не чаще раза в `AUDIO_RETRY_AFTER`.
 struct AudioRetry {
     /// Момент следующей разрешённой попытки.
@@ -167,6 +175,10 @@ pub struct App {
     audio_retry: AudioRetry,
     /// Приёмник фоновой попытки `PlatformAudio::new`; `None` — попытки в полёте нет.
     audio_attempt: Option<std::sync::mpsc::Receiver<Result<Arc<livekit::prelude::PlatformAudio>, String>>>,
+    /// Момент ухода попытки в полёте: по нему попытка признаётся зависшей (`ATTEMPT_DEAD_AFTER`).
+    audio_attempted_at: Option<Instant>,
+    /// Сколько зависших попыток подряд: превышение `MAX_DEAD_ATTEMPTS` останавливает новые попытки.
+    audio_dead: u32,
     /// Короткие уведомления внизу слева.
     toasts: Toasts,
     /// Применённый вид окна: команды шлются только при смене экрана.
@@ -236,6 +248,8 @@ impl App {
                 next_at: Instant::now(),
             },
             audio_attempt: None,
+            audio_attempted_at: None,
+            audio_dead: 0,
             toasts: Toasts::default(),
             window: None,
             exit_by: None,
@@ -333,34 +347,16 @@ impl App {
         }
     }
 
-    /// Платформенное аудио: создаётся один раз на всё приложение. `None` — подсистема
-    /// не открылась (причина в журнале); отказ не навсегда — следующая попытка разрешена
-    /// по кулдауну `AUDIO_RETRY_AFTER` (см. `poll_audio`).
+    /// Платформенное аудио: только читает общий инстанс. Создание — целиком фоновая
+    /// попытка в `poll_audio` (единственный писатель `shared_audio`): синхронный вызов
+    /// ADM из UI-потока виснет в teardown-гонке (инцидент 2026-11-27), а пока попытка
+    /// в полёте, SDK держит глобальный мьютекс ADM — второй вызов ждал бы его вечно.
     fn platform_audio(&mut self) -> Option<Arc<livekit::prelude::PlatformAudio>> {
-        if let Some(audio) = &self.shared_audio {
-            return Some(Arc::clone(audio));
-        }
-        let now = Instant::now();
-        if !self.audio_retry.due(now) {
-            return None;
-        }
-        self.audio_retry.postpone(now);
-        let _guard = self.rt().enter();
-        match livekit::prelude::PlatformAudio::new() {
-            Ok(audio) => {
-                log::info!("аудиоподсистема запущена");
-                disable_sdk_audio_processing(&audio);
-                Some(Arc::new(audio))
-            }
-            Err(error) => {
-                log::warn!("аудиоустройства недоступны: {error}");
-                None
-            }
-        }
+        self.shared_audio.as_ref().map(Arc::clone)
     }
 
-    /// Что этому кадру делать с подсистемой: `WaitForAttempt` тоже вне лобби — ответ
-    /// попытки собирает `poll_audio` независимо от экрана.
+    /// Что этому кадру делать с подсистемой. Ответ попытки собирает `poll_audio`
+    /// независимо от экрана; вне лобби ничего нового не заводится (`RetryLater`).
     fn audio_action(&self, now: Instant) -> AudioAction {
         let lobby_needs_audio = match &self.screen {
             Screen::Server(state) => match &state.view {
@@ -378,6 +374,9 @@ impl App {
         if self.shared_audio.is_some() {
             return AudioAction::AttachExisting;
         }
+        if self.audio_dead >= MAX_DEAD_ATTEMPTS {
+            return AudioAction::RetryLater;
+        }
         if self.audio_retry.due(now) {
             AudioAction::SpawnAttempt
         } else {
@@ -390,20 +389,25 @@ impl App {
     /// Сама попытка — отдельным потоком: синхронный вызов ADM из UI-потока виснет
     /// в гонке с teardown (см. `LobbyAudio::request_devices`).
     fn poll_audio(&mut self) {
-        // 1. Ответ попытки, если она в полёте.
+        // 1. Зависшая попытка (молчит дольше ATTEMPT_DEAD_AFTER) снимается как отказ:
+        // «в полёте» не должно зависать вечно.
+        if let Some(at) = self.audio_attempted_at {
+            if at.elapsed() > ATTEMPT_DEAD_AFTER {
+                self.abandon_attempt("поток попытки аудио не ответил вовремя");
+            }
+        }
+        // 2. Ответ попытки, если она в полёте.
         if let Some(rx) = self.audio_attempt.take() {
             match rx.try_recv() {
                 Ok(Ok(audio)) => {
                     log::info!("аудиоподсистема запущена");
                     self.shared_audio = Some(audio);
+                    self.audio_attempted_at = None;
+                    self.audio_dead = 0;
                 }
-                Ok(Err(error)) => {
-                    log::warn!("аудиоподсистема не поднялась: {error}");
-                    self.audio_retry.postpone(Instant::now());
-                }
+                Ok(Err(error)) => self.fail_attempt(&error),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    log::warn!("поток попытки аудио завершился без ответа");
-                    self.audio_retry.postpone(Instant::now());
+                    self.abandon_attempt("поток попытки аудио завершился без ответа");
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     // Ответа ещё нет: попытка остаётся в полёте.
@@ -411,7 +415,7 @@ impl App {
                 }
             }
         }
-        // 2. Действие кадра.
+        // 3. Действие кадра.
         match self.audio_action(Instant::now()) {
             AudioAction::AttachExisting => {
                 let (microphone_on, enhanced) =
@@ -432,6 +436,7 @@ impl App {
                 self.audio_retry.postpone(Instant::now());
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.audio_attempt = Some(rx);
+                self.audio_attempted_at = Some(Instant::now());
                 std::thread::spawn(move || {
                     let result = livekit::prelude::PlatformAudio::new()
                         .map(|audio| {
@@ -446,9 +451,38 @@ impl App {
         }
     }
 
+    /// Отказ попытки с ответом об ошибке. Первый отказ — `warn`, повторы — `debug`:
+    /// постоянно отказавшая подсистема (нет аудиоустройств — ВМ, RDP) шумела бы каждые 5 с.
+    fn fail_attempt(&mut self, error: &str) {
+        if self.audio_dead == 0 {
+            log::warn!("аудиоподсистема не поднялась: {error}");
+        } else {
+            log::debug!("аудиоподсистема не поднялась (повтор): {error}");
+        }
+        self.audio_attempted_at = None;
+        self.audio_dead += 1;
+        self.audio_retry.postpone(Instant::now());
+    }
+
+    /// Зависшая попытка: поток умер или молчит дольше `ATTEMPT_DEAD_AFTER`. Снимается
+    /// как отказ — «в полёте» не должно зависать вечно.
+    fn abandon_attempt(&mut self, reason: &str) {
+        if self.audio_dead == 0 {
+            log::warn!("{reason}");
+        } else {
+            log::debug!("{reason} (повтор)");
+        }
+        self.audio_attempt = None;
+        self.audio_attempted_at = None;
+        self.audio_dead += 1;
+        self.audio_retry.postpone(Instant::now());
+    }
+
     /// Аудио лобби: тракт стартует в tokio-контексте поверх общего платформенного аудио.
     /// Выбор устройств восстанавливается — он живёт, пока открыто приложение (решение 10).
     fn lobby_audio(&mut self) -> LobbyAudio {
+        // Новое лобби — новая серия попыток: счётчик зависших сбрасывается.
+        self.audio_dead = 0;
         let audio = self.platform_audio();
         // Guard держим до конца start: тракт спавнит задачи из текущего контекста.
         let _guard = self.rt().enter();
