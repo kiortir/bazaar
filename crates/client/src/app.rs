@@ -37,6 +37,49 @@ mod testkit;
 /// Столько окно ждёт выхода из встречи после подтверждения: не отпустила — закрывается и так.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
+/// Кулдаун между попытками подъёма аудиоподсистемы: отказ не означает отказ навсегда
+/// (аудиосервис Windows мог ещё подниматься при старте системы).
+/// Подключается к `App` в следующем коммите (задача 3 плана 2026-11-30-audio-retry).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "подключается к App в следующем коммите (задача 3 плана audio-retry)"
+    )
+)]
+const AUDIO_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// Решение о попытке подъёма аудиоподсистемы: не чаще раза в `AUDIO_RETRY_AFTER`.
+/// Подключается к `App` в следующем коммите (задача 3 плана 2026-11-30-audio-retry).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "подключается к App в следующем коммите (задача 3 плана audio-retry)"
+    )
+)]
+struct AudioRetry {
+    /// Момент следующей разрешённой попытки.
+    next_at: Instant,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "подключается к App в следующем коммите (задача 3 плана audio-retry)"
+    )
+)]
+impl AudioRetry {
+    fn due(&self, now: Instant) -> bool {
+        now >= self.next_at
+    }
+
+    fn postpone(&mut self, now: Instant) {
+        self.next_at = now + AUDIO_RETRY_AFTER;
+    }
+}
+
 /// Ответ сервиса на проверку ссылки при запуске и «Повторить»: из фоновой задачи в окно.
 /// `link` — какую ссылку проверяли: пока ответ шёл, экран мог смениться.
 struct LookupOutcome {

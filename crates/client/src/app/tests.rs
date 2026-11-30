@@ -1174,3 +1174,14 @@ fn window_kind_follows_the_screen() {
         "сервер — широкое окно с минимумом"
     );
 }
+
+#[test]
+fn audio_retry_is_due_immediately_then_postponed_for_five_seconds() {
+    // Первая попытка разрешена сразу; отказ сдвигает следующую на AUDIO_RETRY_AFTER.
+    let now = Instant::now();
+    let mut retry = AudioRetry { next_at: now };
+    assert!(retry.due(now));
+    retry.postpone(now);
+    assert!(!retry.due(now + Duration::from_secs(4)), "кулдаун ещё не вышел");
+    assert!(retry.due(now + AUDIO_RETRY_AFTER), "через 5 с попытка снова разрешена");
+}
