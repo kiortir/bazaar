@@ -104,7 +104,8 @@ const MAX_DEAD_REQUESTS: u32 = 3;
 pub struct LobbyAudio {
     /// Выбор устройств: селекты лобби читают его, `select_*` пишет.
     pub(crate) choice: DeviceChoice,
-    /// Платформенное аудио; `None` — не открылось, устройства пусты, вывод не переключается.
+    /// Платформенное аудио; `None` — подсистема ещё не открылась, подъём повторяется
+    /// (`App` повторяет попытку по кулдауну и подключает результат через `attach_audio`).
     audio: Option<Arc<PlatformAudio>>,
     /// Кэш списков устройств — последний ответ фонового запроса.
     devices: (Vec<Device>, Vec<Device>),
@@ -209,6 +210,22 @@ impl LobbyAudio {
     #[must_use]
     pub fn audio(&self) -> Option<Arc<PlatformAudio>> {
         self.audio.clone()
+    }
+
+    /// Подсистемы нет: селекты пусты, приложение повторяет подъём (кулдаун в `App`).
+    #[must_use]
+    pub fn needs_audio(&self) -> bool {
+        self.audio.is_none()
+    }
+
+    /// Подключает открывшуюся подсистему к живому лобби (повторный подъём после отказа).
+    /// Тракт стартует, если микрофон включён в настройках и ещё не поднят: `start()`
+    /// при `audio: None` мог не открыть его из-за отсутствия подсистемы.
+    pub fn attach_audio(&mut self, audio: Arc<PlatformAudio>, microphone_on: bool, enhanced: bool) {
+        self.audio = Some(audio);
+        if microphone_on && self.tract.is_none() {
+            self.start_tract(enhanced);
+        }
     }
 
     /// Заказывает фоновый запрос списков устройств, если запроса в полёте нет и подошёл
@@ -437,6 +454,13 @@ fn log_failures(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lobby_built_without_audio_reports_it_needs_audio() {
+        // Подсистема не открылась: лобби сообщает о потребности — приложение повторит подъём.
+        let audio = LobbyAudio::start(false, false, None);
+        assert!(audio.needs_audio());
+    }
 
     #[test]
     fn choice_keeps_only_devices_that_are_listed() {
