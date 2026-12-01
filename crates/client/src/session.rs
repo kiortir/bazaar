@@ -5,8 +5,10 @@ use std::{
 
 pub(crate) mod devices;
 pub(crate) mod indicator;
+pub(crate) mod mic_worker;
 pub(crate) mod microphone;
 pub(crate) mod participants;
+pub(crate) mod reconcile;
 pub(crate) mod recorder;
 pub(crate) mod recording;
 pub(crate) mod run;
@@ -67,8 +69,6 @@ const SUBSCRIPTION_SPACING: Duration = Duration::from_secs(1);
 /// Ритм опроса тапа своего микрофона: индикатор уровня живой, около 20 раз в секунду.
 const LEVEL_TICK: Duration = Duration::from_millis(50);
 const CONNECTION_LOST: &str = "Связь с комнатой потеряна";
-/// Отказ микрофона на входе (раздел 8): вход без микрофона.
-const MICROPHONE_UNAVAILABLE: &str = "Микрофон недоступен: вы в комнате без микрофона";
 /// Вывод не переключился: платформенного аудио нет.
 const AUDIO_UNAVAILABLE: &str = "аудиоустройства недоступны";
 /// Показ остановился сам: показываемый монитор или окно исчезли (раздел 8).
@@ -129,7 +129,8 @@ pub struct SessionSink {
 /// Команда сессии. Окно отправляет её после `UiEvent::Connected`.
 #[derive(Debug, PartialEq)]
 pub enum SessionCommand {
-    /// Включает или выключает микрофон: публикация трека ставится или снимается.
+    /// Включает или выключает микрофон: включение мгновенно снимает заглушку (при нужде
+    /// публикует трек), выключение мгновенно глушит трек, не снимая его.
     SetMicrophone(bool),
     /// Переключает микрофон на устройство с таким `Device::id` из `UiEvent::Devices`.
     SelectMicrophone(String),
@@ -296,6 +297,13 @@ pub enum UiEvent {
     /// Фактическое состояние улучшенного шумоподавления от тракта: недоступно — галочка
     /// в окне выключается (спека A9, раздел 4).
     EnhancedNoiseSuppression(bool),
+    /// Фактическое состояние кнопки микрофона: `on` — включён, `pending` — приказ в
+    /// работе (кнопка приглушена, «в процессе»). Кнопка оптимистична на клике, сессия
+    /// подтверждает его или возвращает на факт: отказ, ошибка публикации, смерть тракта.
+    Microphone {
+        on: bool,
+        pending: bool,
+    },
     /// Встреча закончилась: участник вышел сам (`notice` пуста) или соединение оборвалось.
     /// `session` — номер встречи, чей это конец: пока сессия дообирается, окно могло уже
     /// открыть следующую, и поздний конец прежней не должен выкидывать из новой.

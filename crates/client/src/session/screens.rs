@@ -67,8 +67,8 @@ pub(crate) fn local_shares_screen(local: &LocalParticipant) -> bool {
 }
 
 /// Заканчивает показ и сообщает окну.
-pub(crate) async fn stop_share(room: &Room, share: ScreenShare, tx: &mpsc::UnboundedSender<UiEvent>) {
-    if let Err(error) = share.stop(room).await {
+pub(crate) async fn stop_share(local: &LocalParticipant, share: ScreenShare, tx: &mpsc::UnboundedSender<UiEvent>) {
+    if let Err(error) = share.stop(local).await {
         log::warn!("показ экрана: {error}");
     }
     let _ = tx.send(UiEvent::Sharing(Sharing::Idle));

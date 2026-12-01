@@ -1,6 +1,7 @@
-//! Свой микрофон на стороне сессии: публикация тракта в комнату и тап уровня
-//! для индикатора окна. «Выключение» снимает только публикацию: тракт живёт
-//! неопубликованным, включение переиспользует его без старта захвата.
+//! Свой микрофон на стороне сессии: решение по приказу (`mic_action`), опции публикации
+//! и тап уровня для индикатора окна. Публикация с переговорками живёт в работнике
+//! (`mic_worker`); «выключение» — мгновенная заглушка публикации: трек остаётся
+//! в комнате, включение снимает заглушку тем же путём.
 
 use livekit::options::AudioEncoding;
 use livekit::prelude::*;
@@ -24,8 +25,9 @@ pub(crate) fn drain_level(tap: Option<&std::sync::mpsc::Receiver<Vec<i16>>>, met
     meter.level()
 }
 
-/// Тап уровня следует за публикацией, а не за трактом: тракт живёт и после «выключения»,
-/// но индикатор показывает то, что в эфире. Вызывается после каждой смены публикации или тракта.
+/// Тап уровня следует за эфиром, а не за трактом: «выключение» оставляет и тракт,
+/// и публикацию, но индикатор показывает то, что в эфире. Вызывается после каждой
+/// смены публикации, заглушки или тракта.
 #[expect(
     clippy::expect_used,
     reason = "инвариант: публикация без живого тракта не бывает — разбор в тестах level_tap_follows"
@@ -58,106 +60,38 @@ pub(crate) fn level_tap_follows(
     }
 }
 
-/// Разовый приказ микрофону: устройство, режим тракта, включённость и каналы, куда тракт
-/// и шумоподавление сообщают об отказах.
-pub(crate) struct MicSwitch<'a> {
-    pub(crate) device: Option<String>,
-    pub(crate) enhanced_noise_suppression: bool,
-    pub(crate) failures: &'a tokio::sync::mpsc::UnboundedSender<String>,
-    pub(crate) enhanced_failures: &'a tokio::sync::mpsc::UnboundedSender<String>,
-    pub(crate) on: bool,
-}
-
 /// Решение по приказу микрофона: чистая функция состояния — без `Room`, проверяется тестами.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MicAction {
-    /// Опубликовать живой тракт: новый `LocalAudioTrack` поверх существующего источника.
-    PublishExisting,
-    /// Стартовать новый тракт и опубликовать его.
-    StartAndPublish,
-    /// Снять трек; тракт остаётся живым неопубликованным — включение переиспользует его.
-    Unpublish,
+    /// Мгновенно снять заглушку с опубликованного трека.
+    Unmute,
     /// Менять нечего: приказ повторяет состояние.
     Idle,
+    /// Опубликовать живой тракт: новый `LocalAudioTrack` поверх существующего источника.
+    Publish,
+    /// Стартовать новый тракт и опубликовать его.
+    StartAndPublish,
+    /// Мгновенно заглушить опубликованный трек, не снимая его.
+    Mute,
 }
 
 /// Что делать с микрофоном по приказу `on` при текущем состоянии: `published` — трек в комнате,
-/// `has_tract` — живой тракт.
-pub(crate) fn mic_action(on: bool, published: bool, has_tract: bool) -> MicAction {
+/// `has_tract` — живой тракт, `muted` — стоит ли заглушка на публикации.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "сигнатура задана спекой: чистая таблица истинности, каждый bool — её колонка"
+)]
+pub(crate) fn mic_action(on: bool, published: bool, has_tract: bool, muted: bool) -> MicAction {
     // Публикация без тракта (`published` при `has_tract == false`) — нарушенный инвариант
-    // «published ⇒ tract жив», его поддерживают все писатели `run.rs`. Машина на такой
-    // ввод всё равно отвечает уборкой: «выключение» снимает висящую публикацию.
-    match (on, published, has_tract) {
-        (true, false, true) => MicAction::PublishExisting,
-        (true, false, false) => MicAction::StartAndPublish,
-        (false, true, _) => MicAction::Unpublish,
-        _ => MicAction::Idle,
-    }
-}
-
-/// Публикует или снимает трек микрофона по решению `mic_action`. «Выключение» снимает только
-/// публикацию: захват, обработка и прогретый `DFN` переживают выключение — включение
-/// переиспользует готовый тракт, оставаясь только на переговорке публикации. Трек создаётся
-/// из собственного тракта (`MicTract`): встроенная обработка SDK выключена, обработка — в тракте.
-pub(crate) async fn set_microphone(
-    room: &Room,
-    tract: &mut Option<MicTract>,
-    published: &mut Option<TrackSid>,
-    switch: MicSwitch<'_>,
-) -> Result<(), String> {
-    let MicSwitch {
-        device,
-        enhanced_noise_suppression,
-        failures,
-        enhanced_failures,
-        on,
-    } = switch;
-    match mic_action(on, published.is_some(), tract.is_some()) {
-        MicAction::Idle => Ok(()),
-        MicAction::Unpublish => {
-            let Some(sid) = published.as_ref() else { return Ok(()) }; // недостижимо по машине состояний
-            room.local_participant()
-                .unpublish_track(sid)
-                .await
-                .map_err(|error| error.to_string())?;
-            *published = None;
-            Ok(())
-        }
-        MicAction::PublishExisting => {
-            let Some(existing) = tract.as_ref() else { return Ok(()) }; // недостижимо по машине состояний
-            let audio_track = LocalAudioTrack::create_audio_track("microphone", existing.rtc_source());
-            let publication = room
-                .local_participant()
-                .publish_track(LocalTrack::Audio(audio_track), microphone_publish_options())
-                .await
-                .map_err(|error| error.to_string())?;
-            *published = Some(publication.sid());
-            Ok(())
-        }
-        MicAction::StartAndPublish => {
-            let new_tract = MicTract::start(
-                device,
-                enhanced_noise_suppression,
-                failures.clone(),
-                enhanced_failures.clone(),
-            )?;
-            let audio_track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
-            match room
-                .local_participant()
-                .publish_track(LocalTrack::Audio(audio_track), microphone_publish_options())
-                .await
-            {
-                Ok(publication) => {
-                    *tract = Some(new_tract);
-                    *published = Some(publication.sid());
-                    Ok(())
-                }
-                Err(error) => {
-                    drop(new_tract);
-                    Err(error.to_string())
-                }
-            }
-        }
+    // «published ⇒ tract жив», его поддерживают все писатели `run.rs`. Машина на такой ввод
+    // всё равно отвечает согласованно: включение без заглушки — Idle (публиковать нечего
+    // и так опубликовано), выключение глушит висящую публикацию.
+    match (on, published, has_tract, muted) {
+        (true, true, _, true) => MicAction::Unmute,
+        (true, true, _, false) | (false, true, _, true) | (false, false, _, _) => MicAction::Idle,
+        (true, false, true, _) => MicAction::Publish,
+        (true, false, false, _) => MicAction::StartAndPublish,
+        (false, true, _, false) => MicAction::Mute,
     }
 }
 

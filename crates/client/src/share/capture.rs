@@ -20,7 +20,6 @@ use std::{
 
 use kiotalk_core::screen::{self, FRAMES_PER_SEC, MAX_BITRATE, MOTION_FRAMES_PER_SEC};
 use livekit::{
-    Room,
     options::{TrackPublishOptions, VideoCodec, VideoEncoding},
     prelude::*,
     webrtc::{
@@ -371,13 +370,12 @@ impl ScreenShare {
     ///
     /// Возвращает текст ошибки, если снять публикацию не удалось: захвата больше нет,
     /// трек надо снимать заново или после переподключения.
-    pub async fn stop(self, room: &Room) -> Result<(), String> {
-        let sid = self.sid.clone();
+    pub async fn stop(self, local: &LocalParticipant) -> Result<(), String> {
         drop(self.capture);
         drop(self.track);
         drop(self.cursor);
-        room.local_participant()
-            .unpublish_track(&sid)
+        local
+            .unpublish_track(&self.sid)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())

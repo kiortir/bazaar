@@ -4,16 +4,16 @@ use std::collections::HashSet;
 
 use livekit::prelude::*;
 
-use super::{ParticipantRow, UiEvent};
+use super::ParticipantRow;
 
 /// Собирает список участников: первым идёт сам участник, остальные — по имени.
-pub(crate) fn participants_event(
+pub(crate) fn participants_list(
     local_identity: &str,
     local_name: &str,
     local_microphone_on: bool,
     speaking: &HashSet<String>,
     remote_rows: &[ParticipantRow],
-) -> UiEvent {
+) -> Vec<ParticipantRow> {
     let mut rows: Vec<ParticipantRow> = remote_rows
         .iter()
         .cloned()
@@ -40,7 +40,19 @@ pub(crate) fn participants_event(
             screen_codec: String::new(),
         },
     );
-    UiEvent::Participants(rows)
+    rows
+}
+
+/// Готовит отправку списка в UI: `None`, когда `next` совпадает с уже отправленным `last`
+/// (состав и порядок), иначе копия `next`. Сравнение — обычное `==` на срезах.
+pub(crate) fn participants_diff(
+    last: Option<&[ParticipantRow]>,
+    next: &[ParticipantRow],
+) -> Option<Vec<ParticipantRow>> {
+    if last == Some(next) {
+        return None;
+    }
+    Some(next.to_vec())
 }
 
 /// Добавляет участника в конец списка или обновляет имя уже знакомого.

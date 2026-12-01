@@ -35,6 +35,10 @@ impl App {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "разбор событий сессии — монолитный диспетчер: ветка — одно присваивание состояния окна"
+    )]
     fn apply_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::Connected { .. } => self.room_connected(),
@@ -146,6 +150,13 @@ impl App {
                     view.mic_level = level;
                 }
             }
+            // Сессия подтвердила оптимистичный клик или вернула кнопку на факт:
+            // настройку не трогаем — её ведёт действие.
+            UiEvent::Microphone { on, pending } => {
+                if let Some(view) = self.room_view() {
+                    view.microphone_changed(on, pending);
+                }
+            }
         }
     }
 
@@ -172,6 +183,8 @@ impl App {
             server_name,
             user_name,
             self.settings.enhanced_noise_suppression_on,
+            // Кнопка входит в последнем известном состоянии, без мигания до первого события.
+            self.settings.microphone_on,
         );
         if let Screen::Server(state) = &mut self.screen {
             state.view = ServerView::Room(view);

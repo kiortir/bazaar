@@ -352,10 +352,16 @@ impl App {
             RoomAction::StopScreenShare => SessionCommand::StopScreenShare,
             RoomAction::Watch(identity) => SessionCommand::Watch(identity),
             RoomAction::ToggleMicrophone => {
+                // Источник состояния — кнопка, не список участников: событие сессии.
                 let on = match self.room_view() {
-                    Some(view) => !view.participants.iter().any(|row| row.is_self && row.microphone_on),
+                    Some(view) => !view.mic_on,
                     None => return,
                 };
+                // Оптимистичный отклик: новое состояние рисуем сразу; «в процессе»
+                // ставит и снимает сессия, клик его не трогает.
+                if let Some(view) = self.room_view() {
+                    view.mic_on = on;
+                }
                 // Состояние запоминается: следующий вход сразу публикует микрофон в нём.
                 self.settings.microphone_on = on;
                 self.save_settings();
