@@ -863,9 +863,18 @@ pub(crate) async fn run(
                                         RecordingState::Active { folder: recorder.folder().to_path_buf(), started_at: Instant::now() };
                                     let _ = tx.send(UiEvent::Recording(state));
                                     let mut recorder = recorder;
-                                    // Запись начинается при включённом микрофоне: подписывается
-                                    // на обработанные кадры тракта.
-                                    if let Some(tract) = &tract {
+                                    // Свой микрофон в запись идёт тапом обработанных кадров
+                                    // тракта — там то, что ушло в эфир. Тап ставится, только
+                                    // пока микрофон «в эфире» (публикация без заглушки):
+                                    // заглушка не роняет источник кадров, и без условия тап
+                                    // тянул бы в файл реальный голос при тишине в комнате.
+                                    // При выключенном тапа нет — руку эха `TrackUnmuted` и
+                                    // исход работника поставят его, когда микрофон станет
+                                    // слышен комнате.
+                                    if published.is_some()
+                                        && !mic_muted
+                                        && let Some(tract) = &tract
+                                    {
                                         if let Err(error) = recorder.attach_local(tract.add_tap()) {
                                             log::warn!("запись своего микрофона: {error}");
                                         }
