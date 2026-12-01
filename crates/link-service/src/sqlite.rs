@@ -147,7 +147,7 @@ impl SqliteStore {
 }
 
 fn error(error: impl std::fmt::Display) -> StoreError {
-    StoreError(error.to_string())
+    StoreError::Storage(error.to_string())
 }
 
 /// Комнаты сервера в порядке их идентификаторов.
@@ -170,7 +170,7 @@ fn rooms_of(conn: &Connection, server_id: &str) -> Result<Vec<StoredRoom>, Store
 /// Ключ сервера из `BLOB`: длина проверяется при чтении, не при хранении.
 fn server_key(id: &str, key: Vec<u8>) -> Result<[u8; 32], StoreError> {
     key.try_into()
-        .map_err(|_| StoreError(format!("ключ сервера {id} не из 32 байтов")))
+        .map_err(|_| StoreError::Storage(format!("ключ сервера {id} не из 32 байтов")))
 }
 
 impl Store for SqliteStore {
@@ -306,11 +306,23 @@ impl Store for SqliteStore {
             params![server_id, account_id, created_at as i64],
         ) {
             Ok(_) => Ok(()),
-            // Нарушение уникальности пары «сервер ↔ учётка»: участник уже в составе.
-            Err(rusqlite::Error::SqliteFailure(failure, _))
+            Err(rusqlite::Error::SqliteFailure(failure, details))
                 if failure.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
-                Err(StoreError("участник уже в составе".to_string()))
+                // Нарушения ограничений различаются расширенным кодом (OW-17a):
+                // 1555 и 2067 — уникальность пары «сервер ↔ учётка» (она живёт в
+                // PRIMARY KEY, SQLite даёт 1555, а не 2067), 787 — внешний ключ,
+                // несуществующая учётка или сервер — не «уже в составе».
+                let details = details.unwrap_or_else(|| "без сообщения от SQLite".to_string());
+                match failure.extended_code {
+                    rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => {
+                        Err(StoreError::AlreadyMember)
+                    }
+                    rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => Err(StoreError::Storage(format!(
+                        "участника или сервера не существует: {details}"
+                    ))),
+                    _ => Err(StoreError::Storage(format!("нарушение ограничений базы: {details}"))),
+                }
             }
             Err(other) => Err(error(other)),
         }
@@ -390,7 +402,7 @@ impl Store for SqliteStore {
             )
             .map_err(error)?;
         if updated == 0 {
-            return Err(StoreError(format!("учётной записи {account_id} нет")));
+            return Err(StoreError::Storage(format!("учётной записи {account_id} нет")));
         }
         Ok(())
     }
@@ -792,6 +804,54 @@ mod tests {
             store.add_member("Ab3xYzQwEr12", &peter.id, 0).is_err(),
             "второй add_member той же пары — ошибка"
         );
+    }
+
+    #[test]
+    fn adding_the_same_member_twice_reports_already_member() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let anna = user("anna");
+        store.create_account(&anna, 0).unwrap();
+        store
+            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &anna.id, 0)
+            .unwrap();
+        let peter = user_with_id("peter", 2);
+        store.create_account(&peter, 0).unwrap();
+        store.add_member("Ab3xYzQwEr12", &peter.id, 0).unwrap();
+        assert!(
+            matches!(
+                store.add_member("Ab3xYzQwEr12", &peter.id, 0).unwrap_err(),
+                StoreError::AlreadyMember
+            ),
+            "повторное добавление — «уже в составе», не общий сбой"
+        );
+    }
+
+    #[test]
+    fn adding_a_member_to_a_missing_server_reports_storage() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let anna = user("anna");
+        store.create_account(&anna, 0).unwrap();
+        // Внешний ключ на servers(id) при foreign_keys = ON: нарушение 787 —
+        // не «уже в составе» (OW-17a, спека У3, раздел 4).
+        assert!(matches!(
+            store.add_member("нет-такого-сервера", &anna.id, 0).unwrap_err(),
+            StoreError::Storage(_)
+        ));
+    }
+
+    #[test]
+    fn adding_a_missing_account_reports_storage() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let anna = user("anna");
+        store.create_account(&anna, 0).unwrap();
+        store
+            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &anna.id, 0)
+            .unwrap();
+        let ghost = "019543c0-0000-7000-8000-000000000099";
+        assert!(matches!(
+            store.add_member("Ab3xYzQwEr12", ghost, 0).unwrap_err(),
+            StoreError::Storage(_)
+        ));
     }
 
     #[test]

@@ -201,9 +201,11 @@ async fn add_member(
     state
         .store
         .add_member(&id, &account.id, store::now_unix())
-        .map_err(|error| match error.0.as_str() {
-            "участник уже в составе" => ApiError::BadRequest,
-            _ => storage_error(&error),
+        .map_err(|error| match error {
+            // «Уже в составе» — ожидаемый отказ операции, остальное — сбой базы
+            // (OW-17b: контракт на вариантах, не на строке).
+            store::StoreError::AlreadyMember => ApiError::BadRequest,
+            other @ store::StoreError::Storage(_) => storage_error(&other),
         })?;
     Ok(Json(MemberDto::from(&account)))
 }
