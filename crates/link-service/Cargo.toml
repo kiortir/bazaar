@@ -7,7 +7,6 @@ rust-version = "1.85"
 license = "LicenseRef-Proprietary"
 
 [dependencies]
-kiotalk-core.workspace = true
 argon2.workspace = true
 axum = "0.8"
 livekit-api = "0.11"

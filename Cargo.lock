@@ -3172,7 +3172,6 @@ dependencies = [
  "env_logger",
  "http",
  "http-body-util",
- "kiotalk-core",
  "livekit-api",
  "livekit-protocol",
  "log",
