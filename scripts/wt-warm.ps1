@@ -1,71 +1,73 @@
-﻿# Прогрев нового worktree: junction-связи каталогов сборки из основной рабочей копии.
-#
-# Свежий worktree не содержит target/ и webrtc-prebuilt/ (оба в .gitignore):
-# без пребилда libwebrtc сборка не начнётся, а cargo начнёт её с нуля.
-# Скрипт сам находит основную рабочую копию (общий каталог .git) и создаёт в
-# worktree связи <wt>\target -> <main>\target и
-# <wt>\webrtc-prebuilt -> <main>\webrtc-prebuilt.
-#
-# Использование (из любого места, путь можно передавать с пробелами):
-#   powershell -ExecutionPolicy Bypass -File scripts\wt-warm.ps1 <путь-к-worktree>
-#
-# Повторный запуск безопасен: уже существующие связи и папки не трогаются.
-# Снятие связи (только так; не Remove-Item -Recurse — риск удалить содержимое
-# основной папки):
-#   cmd /c rmdir <путь>\target
+﻿# Прогрев нового worktree (см. AGENTS.md, раздел «Worktree: прогрев и удаление»).
+# Связывается ТОЛЬКО webrtc-prebuilt — статичный пребилд libwebrtc, читать его
+# из основной копии безопасно (только чтение, без ветко-зависимых путей).
+# Каталог target каждый worktree держит СОБСТВЕННЫЙ: если шарить target,
+# сборки разных веток пишут в общий кэш чужие абсолютные пути, и линковка
+# основной копии ломается (наблюдение 2026-12-01: /MANIFESTINPUT из чужого
+# worktree в чужой сборке, E0786 invalid metadata, «required to be available
+# in rlib format»).
+# Миграция: если target оказался junction из прежнего workflow, связь снимается
+# (cmd /c rmdir — снимает только ссылку; общий кэш основной копии не трогается)
+# и создаётся пустая собственная папка. Холодный первый старт смягчает sccache
+# (общий по машине кэш компиляций).
+# Использование:
+#   powershell -ExecutionPolicy Bypass -File scripts\wt-warm.ps1 <путь-worktree>
 param(
     [Parameter(Mandatory = $true, Position = 0)]
     [string]$WorktreePath
 )
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = 'Stop'
 
-if (-not (Test-Path -LiteralPath $WorktreePath -PathType Container)) {
-    throw "Worktree не найден: $WorktreePath"
-}
-$WorktreePath = (Resolve-Path -LiteralPath $WorktreePath).Path
-
-# Основная рабочая копия — родитель общего каталога .git (git >= 2.31).
-$commonDir = git -C $WorktreePath rev-parse --path-format=absolute --git-common-dir
-if (-not $commonDir) {
-    throw "Не удалось определить общий каталог .git — $WorktreePath репозиторий?"
-}
-$mainRoot = Split-Path -Parent $commonDir
-if ($mainRoot -eq $WorktreePath) {
-    Write-Host "Это основная рабочая копия, а не worktree — прогрев не нужен."
+$wt = (Resolve-Path -LiteralPath $WorktreePath -ErrorAction Stop).Path.TrimEnd('\')
+$commonDir = git -C $wt rev-parse --path-format=absolute --git-common-dir
+if ($LASTEXITCODE -ne 0) { throw "Не удалось прочитать git-данные: git -C $wt" }
+$mainRoot = Split-Path -Parent ((Resolve-Path -LiteralPath $commonDir).Path.TrimEnd('\'))
+if ($mainRoot -eq $wt) {
+    Write-Host "Это основная рабочая копия ($wt) — прогрев не нужен."
     exit 0
 }
 
-$pairs = @(
-    @{ Name = "target";          Why = "кэш сборки cargo — тёплый старт без пересборки с нуля" },
-    @{ Name = "webrtc-prebuilt"; Why = "пребилд libwebrtc, обязателен для сборки (в .gitignore)" }
-)
-
-$failed = $false
-foreach ($pair in $pairs) {
-    $name = $pair.Name
-    $src  = Join-Path $mainRoot $name
-    $dst  = Join-Path $WorktreePath $name
-
-    if (Test-Path -LiteralPath $dst) {
-        $item = Get-Item -LiteralPath $dst -Force
-        if ($item.LinkType -eq "Junction") {
-            Write-Host "  $name : связь уже есть — пропуск."
-        } else {
-            Write-Warning "  $name : в worktree уже существует реальная папка — не трогаю."
-        }
-        continue
+# 1) webrtc-prebuilt — junction на пребилд основной копии. Существующая связь
+#    не трогается; реальная папка (например, свой скачанный пребилд) не трогается.
+$prebuilt = Join-Path $wt 'webrtc-prebuilt'
+$srcPrebuilt = Join-Path $mainRoot 'webrtc-prebuilt'
+if (Test-Path -LiteralPath $prebuilt) {
+    $item = Get-Item -LiteralPath $prebuilt -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        Write-Host "Связь webrtc-prebuilt уже есть: $prebuilt"
     }
-
-    if (-not (Test-Path -LiteralPath $src)) {
-        Write-Warning "  $name : в основной копии нет $src ($($pair.Why)). Сначала собери её там, затем повтори."
-        $failed = $true
-        continue
+    else {
+        Write-Warning "webrtc-prebuilt — обычная папка, не трогаю: $prebuilt"
     }
-
-    New-Item -ItemType Junction -Path $dst -Target $src | Out-Null
-    Write-Host "  $name : $dst -> $src ($($pair.Why))"
+}
+elseif (Test-Path -LiteralPath $srcPrebuilt) {
+    New-Item -ItemType Junction -Path $prebuilt -Target $srcPrebuilt | Out-Null
+    Write-Host "Связь создана: $prebuilt -> $srcPrebuilt"
+}
+else {
+    Write-Warning "Пребилд не найден в основной копии: $srcPrebuilt — webrtc-sys-build скачает его при первой сборке"
 }
 
-if ($failed) { exit 1 }
-Write-Host "Worktree прогрет: $WorktreePath"
+# 2) target — собственный каталог worktree (НЕ общий). Junction из прежнего
+#    workflow снимается; снимается только ссылка, общий кэш основной копии
+#    не затрагивается.
+$target = Join-Path $wt 'target'
+if (Test-Path -LiteralPath $target) {
+    $item = Get-Item -LiteralPath $target -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        cmd /c rmdir "$target"
+        if ($LASTEXITCODE -ne 0) { throw "Не удалось снять связь: $target" }
+        New-Item -ItemType Directory -Path $target | Out-Null
+        Write-Host "Связь target снята — у worktree теперь собственный пустой кэш; первая сборка холодная, sccache ускорит."
+    }
+    else {
+        Write-Host "target — собственная папка worktree, оставляю: $target"
+    }
+}
+else {
+    New-Item -ItemType Directory -Path $target | Out-Null
+    Write-Host "Создан собственный target: $target (первая сборка холодная, sccache ускорит)"
+}
+
+Write-Host "Worktree готов: $wt"

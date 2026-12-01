@@ -48,7 +48,12 @@ foreach ($name in 'target', 'webrtc-prebuilt') {
             Write-Host "Связь снята: $p"
         }
         else {
-            Write-Warning "Обычная папка, а не связь — оставляю как есть: $p"
+            if ($name -eq 'target') {
+                Write-Host "target — собственный кэш worktree, удалится вместе с worktree: $p"
+            }
+            else {
+                Write-Warning "webrtc-prebuilt — обычная папка, а не связь; будет удалена вместе с worktree: $p"
+            }
         }
     }
 }
