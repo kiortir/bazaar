@@ -94,6 +94,10 @@ pub struct RoomMedia {
 }
 
 /// Состояние комнаты: всё, что окно знает о встрече, и раскладка между кадрами.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "независимые состояния окна (шумоподавление, микрофон, поповер устройств): сворачивать в структуру — отдельный шаг"
+)]
 pub struct Room {
     pub info: RoomInfo,
     pub server_name: String,
@@ -108,6 +112,11 @@ pub struct Room {
     pub output: Option<String>,
     /// Включено ли улучшенное шумоподавление (`DeepFilterNet` 3).
     pub enhanced: bool,
+    /// Включён ли микрофон — состояние кнопки дока и поповера устройств. Источник —
+    /// событие сессии и оптимистичный клик; список участников его не задаёт.
+    pub mic_on: bool,
+    /// Приказ микрофона в работе: кнопка приглушена («в процессе»), клики принимает.
+    pub mic_pending: bool,
     /// Уровень сигнала своего микрофона 0…1.
     pub mic_level: f32,
     pub recording: RecordingState,
@@ -142,7 +151,14 @@ pub struct Room {
 
 impl Room {
     #[must_use]
-    pub fn new(media: RoomMedia, room: RoomInfo, server_name: String, user_name: String, enhanced: bool) -> Self {
+    pub fn new(
+        media: RoomMedia,
+        room: RoomInfo,
+        server_name: String,
+        user_name: String,
+        enhanced: bool,
+        mic_on: bool,
+    ) -> Self {
         Self {
             info: room,
             server_name,
@@ -154,6 +170,8 @@ impl Room {
             microphone: None,
             output: None,
             enhanced,
+            mic_on,
+            mic_pending: false,
             mic_level: 0.0,
             recording: RecordingState::Idle,
             recorders: Vec::new(),
@@ -179,6 +197,13 @@ impl Room {
     /// Своё превью показывается, когда не смотрится чужой экран и свой показ идёт (5.4).
     fn shows_preview(&self) -> bool {
         self.watching.is_none() && matches!(self.sharing, Sharing::Active(_))
+    }
+
+    /// Сессия сообщила фактическое состояние кнопки микрофона: подтвердить оптимистичный
+    /// клик или вернуть его на факт.
+    pub fn microphone_changed(&mut self, on: bool, pending: bool) {
+        self.mic_on = on;
+        self.mic_pending = pending;
     }
 
     /// Новый список участников: обновляет строки и возвращает имена тех, чей показ кончился
@@ -432,8 +457,10 @@ fn people_default(width: f32) -> bool {
     width > shell::PEOPLE_AUTO_WIDTH
 }
 
+/// Состояние кнопки микрофона в доке и поповере устройств: у кнопки свой источник —
+/// событие сессии и оптимистичный клик, список участников его не задаёт.
 fn microphone_on(state: &Room) -> bool {
-    state.participants.iter().any(|row| row.is_self && row.microphone_on)
+    state.mic_on
 }
 
 fn recording_active(recording: &RecordingState) -> bool {
@@ -1006,23 +1033,34 @@ fn microphone_group(
     microphone_on: bool,
     actions: &mut Vec<RoomAction>,
 ) -> egui::Response {
+    // «В процессе»: приказ у сессии в работе — иконка и фон приглушены, без таймерных
+    // анимаций (детерминированный кадр для вёрстки). Кнопка клики принимает.
+    let dim = |color: egui::Color32| {
+        if state.mic_pending {
+            color.gamma_multiply(0.5)
+        } else {
+            color
+        }
+    };
+    let tone = match (microphone_on, state.mic_pending) {
+        (true, true) => Tone::GhostPending,
+        (false, true) => Tone::GhostOffPending,
+        (true, false) => Tone::Ghost,
+        (false, false) => Tone::GhostOff,
+    };
     let group = egui::Frame::new()
-        .fill(if microphone_on {
+        .fill(dim(if microphone_on {
             egui::Color32::from_white_alpha(0x0D)
         } else {
             theme::red_tint()
-        })
+        }))
         .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(2, 0));
     let caret = group
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let (symbol, tone) = if microphone_on {
-                    (Icon::Mic, Tone::Ghost)
-                } else {
-                    (Icon::MicOff, Tone::GhostOff)
-                };
+                let symbol = if microphone_on { Icon::Mic } else { Icon::MicOff };
                 if widgets::status_button(ui, symbol, "Микрофон", None, tone).clicked() {
                     actions.push(RoomAction::ToggleMicrophone);
                 }

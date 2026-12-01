@@ -49,7 +49,7 @@ fn room_state() -> Room {
         id: "default".into(),
         name: "Default".into(),
     };
-    Room::new(RoomMedia::default(), info, "Штаб".into(), "Дима".into(), false)
+    Room::new(RoomMedia::default(), info, "Штаб".into(), "Дима".into(), false, false)
 }
 
 /// Кладёт в очередь белый кадр чужого экрана — копия хелпера `load_screen` из
@@ -88,6 +88,8 @@ fn draw_room(ui: &mut egui::Ui, state: &mut Room, warmup: &mut bool) {
 fn room_with_participants_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     let mut state = room_state();
     state.participants = vec![me(), row("a", "Анна"), row("b", "Борис"), row("c", "Вера")];
+    // Кнопка микрофона включена: состояние кнопки — не список участников (док белый).
+    state.mic_on = true;
     let mut warmup = true;
     Box::new(move |ui| draw_room(ui, &mut state, &mut warmup))
 }
@@ -101,6 +103,8 @@ fn room_mic_muted_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     let mut user = me();
     user.microphone_on = false;
     state.participants = vec![user, row("a", "Анна")];
+    // Кнопка выключена: состояние кнопки — не список участников (док красный).
+    state.mic_on = false;
     let mut warmup = true;
     Box::new(move |ui| draw_room(ui, &mut state, &mut warmup))
 }
@@ -115,6 +119,8 @@ fn room_screen_share_active_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     state.participants = vec![me(), anna()];
     state.watching = Some("a".into());
     state.watched_name = Some("Анна".into());
+    // Кнопка микрофона включена: состояние кнопки — не список участников (док белый).
+    state.mic_on = true;
     load_screen(&mut state);
     let mut warmup = true;
     Box::new(move |ui| draw_room(ui, &mut state, &mut warmup))
@@ -131,6 +137,8 @@ fn room_screen_zoomed_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     state.watching = Some("a".into());
     state.watched_name = Some("Анна".into());
     state.zoom = Zoom::Actual;
+    // Кнопка микрофона включена: состояние кнопки — не список участников (док белый).
+    state.mic_on = true;
     load_screen(&mut state);
     let mut warmup = true;
     Box::new(move |ui| draw_room(ui, &mut state, &mut warmup))

@@ -160,6 +160,12 @@ pub(crate) async fn run(
         &mut level_tap,
         &mut level_meter,
     );
+    // Кнопка вошла с состоянием из настроек: публикация кончилась — сессия говорит факт
+    // (отказ публикации возвращает кнопку на выключенное).
+    let _ = tx.send(UiEvent::Microphone {
+        on: published.is_some() && !mic_muted,
+        pending: false,
+    });
 
     for notice in notices {
         let _ = tx.send(UiEvent::Notice(notice));
@@ -316,6 +322,16 @@ pub(crate) async fn run(
     macro_rules! send_recorders {
         () => {
             let _ = tx.send(UiEvent::Recorders(recorders.names()));
+        };
+    }
+    // Фактическое состояние микрофона — кнопке: она оптимистична на клике, сессия
+    // подтверждает его или возвращает на факт («в процессе» снят).
+    macro_rules! send_microphone {
+        () => {
+            let _ = tx.send(UiEvent::Microphone {
+                on: published.is_some() && !mic_muted,
+                pending: false,
+            });
         };
     }
     // Задача приёма стартует, как только у выбранного экрана есть трек: событие о подписке
@@ -643,9 +659,13 @@ pub(crate) async fn run(
                         // локальные операции на живой публикации, соединение им не нужно.
                         if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
                             let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
+                            // Приказ не принят: кнопка осталась в оптимистичном состоянии — на факт.
+                            send_microphone!();
                         } else {
                             match mic_action(on, published.is_some(), tract.is_some(), mic_muted) {
-                                MicAction::Idle => {}
+                                MicAction::Idle => {
+                                    send_microphone!();
+                                }
                                 MicAction::Unmute => {
                                     // Публикация на месте: заглушка снимается мгновенно, без переговорок.
                                     if let Some(publication) =
@@ -654,6 +674,7 @@ pub(crate) async fn run(
                                         publication.unmute();
                                     }
                                     mic_muted = false;
+                                    send_microphone!();
                                 }
                                 MicAction::Mute => {
                                     if let Some(publication) =
@@ -662,6 +683,7 @@ pub(crate) async fn run(
                                         publication.mute();
                                     }
                                     mic_muted = true;
+                                    send_microphone!();
                                 }
                                 MicAction::Publish | MicAction::StartAndPublish => {
                                     let switch = MicSwitch {
@@ -671,6 +693,8 @@ pub(crate) async fn run(
                                         enhanced_failures: &enhanced_failed_tx,
                                         on,
                                     };
+                                    // Публикация с переговорками не мгновенна: кнопка «в процессе».
+                                    let _ = tx.send(UiEvent::Microphone { on, pending: true });
                                     if let Err(error) =
                                         set_microphone(&room, &mut tract, &mut published, mic_muted, switch).await
                                     {
@@ -678,6 +702,8 @@ pub(crate) async fn run(
                                         let verb = if on { "включить" } else { "выключить" };
                                         let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
                                     }
+                                    // Переговорки кончились — успех или отказ: фактическое состояние.
+                                    send_microphone!();
                                 }
                             }
                         }
@@ -858,6 +884,8 @@ pub(crate) async fn run(
                 mic_muted = false;
                 sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
                 let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
+                // Кнопка могла остаться «в процессе» или включённой: тракта нет — выключена.
+                send_microphone!();
                 send_participants!();
             }
             error = enhanced_failed_rx.recv() => {

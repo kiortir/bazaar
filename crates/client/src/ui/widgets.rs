@@ -667,6 +667,10 @@ pub(crate) enum Tone {
     Ghost,
     /// Кнопка внутри группы при выключенном микрофоне.
     GhostOff,
+    /// Микрофон «в процессе» (включён, приказ в работе): приглушённые цвета, без наведения.
+    GhostPending,
+    /// Микрофон «в процессе» при выключенном: приглушённые цвета, без наведения.
+    GhostOffPending,
 }
 
 impl Tone {
@@ -683,6 +687,10 @@ impl Tone {
             (Self::Record, true) => (theme::RED.gamma_multiply(0.28), theme::RED_TEXT),
             (Self::Leave, false) => (Color32::TRANSPARENT, theme::TEXT_SECONDARY),
             (Self::GhostOff, _) => (Color32::TRANSPARENT, theme::RED_TEXT),
+            // «В процессе» — половинная яркость в любом положении курсора: приглушение
+            // детерминированно (без таймерных анимаций), кнопка клики принимает.
+            (Self::GhostPending, _) => (Color32::TRANSPARENT, theme::TEXT.gamma_multiply(0.5)),
+            (Self::GhostOffPending, _) => (Color32::TRANSPARENT, theme::RED_TEXT.gamma_multiply(0.5)),
         }
     }
 }
@@ -883,6 +891,15 @@ mod tests {
             "внутри группы подложку даёт группа"
         );
         assert_eq!(Tone::GhostOff.colors(false).1, theme::RED_TEXT);
+        assert_eq!(
+            Tone::GhostPending.colors(false),
+            (Color32::TRANSPARENT, theme::TEXT.gamma_multiply(0.5)),
+            "«в процессе» — приглушённые цвета"
+        );
+        assert_eq!(
+            Tone::GhostOffPending.colors(true).1,
+            theme::RED_TEXT.gamma_multiply(0.5)
+        );
     }
 
     #[test]

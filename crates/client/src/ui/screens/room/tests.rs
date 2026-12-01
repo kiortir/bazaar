@@ -42,7 +42,7 @@ fn room() -> Room {
         id: "default".into(),
         name: "Default".into(),
     };
-    Room::new(RoomMedia::default(), info, "Штаб".into(), "Дима".into(), false)
+    Room::new(RoomMedia::default(), info, "Штаб".into(), "Дима".into(), false, false)
 }
 
 /// Нарисованный текст кадра: текст и прямоугольник.
@@ -687,6 +687,19 @@ fn clicks_report_the_users_intention() {
     assert!(click(&ctx, &mut state, "Выйти").contains(&RoomAction::Leave));
     assert!(click(&ctx, &mut state, "Запись").contains(&RoomAction::StartRecording));
     assert!(click(&ctx, &mut state, "Показать экран").contains(&RoomAction::PickScreenSource));
+}
+
+#[test]
+fn клик_по_микрофону_при_в_процессе_шлёт_команду() {
+    let ctx = egui::Context::default();
+    let mut state = room();
+    // «В процессе» не блокирует кнопку: повторный клик шлёт команду —
+    // очередь приказов решает сессия.
+    state.mic_pending = true;
+    assert!(
+        click(&ctx, &mut state, "Микрофон").contains(&RoomAction::ToggleMicrophone),
+        "клик по приглушённой кнопке доходит действием"
+    );
 }
 
 // ---- экран и курсор (перенесены из прежнего файла) ----

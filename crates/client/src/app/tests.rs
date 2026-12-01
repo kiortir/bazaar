@@ -823,6 +823,27 @@ fn late_room_events_after_leaving_change_nothing() {
 }
 
 #[test]
+fn микрофонное_событие_обновляет_кнопку() {
+    let mut app = app_in_room();
+    let _ = app.tx.send(UiEvent::Microphone {
+        on: true,
+        pending: true,
+    });
+    app.pump_events();
+    let view = app.room_view().expect("ожидается комната");
+    assert!(view.mic_on, "кнопка включена");
+    assert!(view.mic_pending, "приказ в работе — «в процессе»");
+    let _ = app.tx.send(UiEvent::Microphone {
+        on: false,
+        pending: false,
+    });
+    app.pump_events();
+    let view = app.room_view().expect("ожидается комната");
+    assert!(!view.mic_on, "сессия вернула кнопку на факт");
+    assert!(!view.mic_pending, "«в процессе» снят");
+}
+
+#[test]
 fn copy_link_shows_the_toast() {
     let mut app = app_in_lobby();
     {
