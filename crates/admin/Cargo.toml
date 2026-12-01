@@ -1,0 +1,30 @@
+[package]
+name = "kiotalk-admin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+# Частный проект; cargo-deny требует лицензию и на собственные крейты (deny.toml).
+license = "LicenseRef-Proprietary"
+
+[dependencies]
+# HTTP API-режима — тот же, что у клиента.
+ureq = { version = "2", features = ["json"] }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# SqliteStore, hash_password, валидаторы store и настоящий роутер сервиса
+# для RouterTransport (спека У3, раздел 5).
+kiotalk-link-service = { path = "../link-service" }
+# RouterTransport: настоящий роутер сервиса без сети (спека У3, раздел 5).
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+http = "1"
+http-body-util = "0.1"
+# block_on поверх async-роутера в блокирующих тестах.
+tokio.workspace = true
+# Заглушка RoomGate (proto::ParticipantInfo).
+livekit-protocol = "0.9"
+
+[lints]
+workspace = true
