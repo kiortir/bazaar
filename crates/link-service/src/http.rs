@@ -87,12 +87,15 @@ fn name_is_valid(name: &str) -> bool {
 async fn create_server(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<CreateServerRequestDto>,
+    body: Bytes,
 ) -> Result<Json<ServerOverviewDto>, ApiError> {
     let account = session_account(&state, &headers)?;
     if !account.is_admin {
         return Err(ApiError::Forbidden);
     }
+    // Единый разбор тел маршрутов У1: кривое тело — bad_request, а не ошибка
+    // экстрактора (спека У3, раздел 4).
+    let request: CreateServerRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
     if !name_is_valid(&request.name) {
         return Err(ApiError::BadRequest);
     }
@@ -178,12 +181,15 @@ async fn add_member(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(request): Json<AddMemberRequestDto>,
+    body: Bytes,
 ) -> Result<Json<MemberDto>, ApiError> {
     let admin = session_account(&state, &headers)?;
     if !admin.is_admin {
         return Err(ApiError::Forbidden);
     }
+    // Единый разбор тел маршрутов У1: кривое тело — bad_request, а не ошибка
+    // экстрактора (спека У3, раздел 4).
+    let request: AddMemberRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
     let Some(username) = store::normalize_username(&request.username) else {
         // Невалидный логин не совпадёт ни с одной учёткой — тот же отказ.
         return Err(ApiError::UnknownAccount);
