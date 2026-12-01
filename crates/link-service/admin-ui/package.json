@@ -1,0 +1,20 @@
+{
+  "name": "kiotalk-admin-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "vue-tsc -b && vite build"
+  },
+  "dependencies": {
+    "@primevue/themes": "^4.2.0",
+    "primevue": "^4.2.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.1.0",
+    "vue-tsc": "^3.1.0"
+  }
+}
