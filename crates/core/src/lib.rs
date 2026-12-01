@@ -9,7 +9,6 @@ pub const APP_NAME: &str = "kiotalk";
 pub const RECORDINGS_DIR: &str = "Kiotalk";
 
 pub mod files;
-pub mod link;
 pub mod recording;
 pub mod screen;
 pub mod service;
