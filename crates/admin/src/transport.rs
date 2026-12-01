@@ -77,57 +77,63 @@ impl Transport for UreqTransport {
 }
 
 #[cfg(test)]
+use axum::Router;
+#[cfg(test)]
+use http_body_util::BodyExt;
+#[cfg(test)]
+use tower::ServiceExt;
+
+#[cfg(test)]
+pub(crate) struct RouterTransport {
+    router: Router,
+    runtime: tokio::runtime::Runtime,
+}
+
+#[cfg(test)]
+impl RouterTransport {
+    pub(crate) fn new(router: Router) -> Self {
+        Self {
+            router,
+            runtime: tokio::runtime::Runtime::new().unwrap(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Transport for RouterTransport {
+    fn send(&self, request: Request) -> Result<Response, AdminError> {
+        let builder = http::Request::builder()
+            .method(request.method)
+            .uri(&request.path)
+            .header("content-type", "application/json");
+        let builder = match &request.bearer {
+            Some(token) => builder.header("authorization", format!("Bearer {token}")),
+            None => builder,
+        };
+        let outgoing = builder
+            .body(axum::body::Body::from(request.body.unwrap_or_default()))
+            .map_err(|error| AdminError::ServiceUnreachable(error.to_string()))?;
+        // Ошибка `oneshot` у axum-роутера — Infallible: падение невозможно,
+        // unwrap — тестовый, разрешён заголовком крейта.
+        let incoming = self.runtime.block_on(self.router.clone().oneshot(outgoing)).unwrap();
+        let status = incoming.status().as_u16();
+        let body = self.runtime.block_on(async {
+            let bytes = incoming
+                .into_body()
+                .collect()
+                .await
+                .map_err(|error| AdminError::ServiceUnreachable(error.to_string()))?
+                .to_bytes();
+            Ok::<_, AdminError>(String::from_utf8_lossy(&bytes).into_owned())
+        })?;
+        Ok(Response { status, body })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Json, Router, http::StatusCode, routing::post};
-    use http_body_util::BodyExt;
-    use tower::ServiceExt;
-
-    /// Тестовый транспорт: настоящий axum-роутер через tower `oneshot`, без сети.
-    /// Асинхронный роутер блокируется своим рантаймом: сам CLI без tokio.
-    pub(crate) struct RouterTransport {
-        router: Router,
-        runtime: tokio::runtime::Runtime,
-    }
-
-    impl RouterTransport {
-        pub(crate) fn new(router: Router) -> Self {
-            Self {
-                router,
-                runtime: tokio::runtime::Runtime::new().unwrap(),
-            }
-        }
-    }
-
-    impl Transport for RouterTransport {
-        fn send(&self, request: Request) -> Result<Response, AdminError> {
-            let builder = http::Request::builder()
-                .method(request.method)
-                .uri(&request.path)
-                .header("content-type", "application/json");
-            let builder = match &request.bearer {
-                Some(token) => builder.header("authorization", format!("Bearer {token}")),
-                None => builder,
-            };
-            let outgoing = builder
-                .body(axum::body::Body::from(request.body.unwrap_or_default()))
-                .map_err(|error| AdminError::ServiceUnreachable(error.to_string()))?;
-            // Ошибка `oneshot` у axum-роутера — Infallible: падение невозможно,
-            // unwrap — тестовый, разрешён заголовком крейта.
-            let incoming = self.runtime.block_on(self.router.clone().oneshot(outgoing)).unwrap();
-            let status = incoming.status().as_u16();
-            let body = self.runtime.block_on(async {
-                let bytes = incoming
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|error| AdminError::ServiceUnreachable(error.to_string()))?
-                    .to_bytes();
-                Ok::<_, AdminError>(String::from_utf8_lossy(&bytes).into_owned())
-            })?;
-            Ok(Response { status, body })
-        }
-    }
+    use axum::{Json, http::StatusCode, routing::post};
 
     fn mini_router() -> Router {
         Router::new()
