@@ -18,7 +18,7 @@ use crate::session::devices::{device_lists, devices_event};
 use crate::session::indicator::{self, Recorders, Signal};
 use crate::session::microphone::{MicSwitch, drain_level, set_microphone, sync_level_tap};
 use crate::session::participants::{
-    note_screen, participants_event, set_microphone_state, set_screen_state, upsert_row,
+    note_screen, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
 };
 use crate::session::recorder::Recorder;
 use crate::session::recording::{
@@ -272,15 +272,37 @@ pub(crate) async fn run(
     }
     request_devices!();
 
+    // Список участников уходит в UI диффом: `last_sent` — то, что окно уже видело.
+    // `send_participants!` шлёт событие, только если список изменился; `send_participants_now!`
+    // — безусловно, когда окну нужен весь список заново; оба запоминают отправленное.
+    let mut last_sent: Option<Vec<ParticipantRow>> = None;
     macro_rules! send_participants {
         () => {
-            let _ = tx.send(participants_event(
+            let next = participants_list(
                 &local_identity,
                 &local_name,
                 published.is_some(),
                 &speaking,
                 &remote_rows,
-            ));
+            );
+            if let Some(rows) = participants_diff(last_sent.as_deref(), &next) {
+                let _ = tx.send(UiEvent::Participants(rows));
+                last_sent = Some(next);
+            }
+        };
+    }
+    #[expect(unused_macros, reason = "форс-отправка понадобится задаче 5")]
+    macro_rules! send_participants_now {
+        () => {
+            let next = participants_list(
+                &local_identity,
+                &local_name,
+                published.is_some(),
+                &speaking,
+                &remote_rows,
+            );
+            let _ = tx.send(UiEvent::Participants(next.clone()));
+            last_sent = Some(next);
         };
     }
     macro_rules! send_recorders {

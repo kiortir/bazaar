@@ -5,7 +5,9 @@ use livekit::prelude::{DisconnectReason, TrackSource};
 
 use super::devices::devices_event;
 use super::microphone::{MicAction, drain_level, level_tap_follows, mic_action, microphone_publish_options};
-use super::participants::{codec_name, participants_event, set_microphone_state, set_screen_state, upsert_row};
+use super::participants::{
+    codec_name, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
+};
 use super::reconcile::{ParticipantSnapshot, reconcile};
 use super::recording::{interruption_is_current, interruption_notice, recording_stopped_notice};
 use super::run::{End, disconnected_end};
@@ -85,9 +87,7 @@ fn api_errors_map_to_join_errors() {
 #[test]
 fn self_comes_first_and_others_are_sorted_by_name() {
     let remotes = vec![row("b", "Вера"), row("a", "Анна"), row("c", "Борис")];
-    let UiEvent::Participants(rows) = participants_event("me", "Я", true, &HashSet::new(), &remotes) else {
-        panic!("ожидался список участников");
-    };
+    let rows = participants_list("me", "Я", true, &HashSet::new(), &remotes);
     let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
     assert_eq!(names, ["Я", "Анна", "Борис", "Вера"]);
     assert!(rows[0].is_self && rows[0].microphone_on);
@@ -98,9 +98,7 @@ fn self_comes_first_and_others_are_sorted_by_name() {
 fn speaking_marks_only_listed_identities() {
     let remotes = vec![row("a", "Анна"), row("b", "Борис")];
     let speaking: HashSet<String> = ["me".to_string(), "b".to_string()].into_iter().collect();
-    let UiEvent::Participants(rows) = participants_event("me", "Я", false, &speaking, &remotes) else {
-        panic!("ожидался список участников");
-    };
+    let rows = participants_list("me", "Я", false, &speaking, &remotes);
     assert_eq!(
         rows.iter().map(|row| row.speaking).collect::<Vec<_>>(),
         [true, false, true]
@@ -118,6 +116,37 @@ fn upsert_adds_new_and_renames_known_participant() {
         .map(|row| (row.identity.as_str(), row.name.as_str()))
         .collect();
     assert_eq!(names, [("a", "Анна Петрова"), ("b", "Борис")]);
+}
+
+#[test]
+fn дифф_первая_отправка_возвращает_список() {
+    // last: None → Some(next.clone())
+    let next = vec![row("a", "Анна")];
+    assert_eq!(participants_diff(None, &next), Some(next.clone()));
+}
+
+#[test]
+fn дифф_без_изменений_возвращает_none() {
+    // last == next (состав и порядок) → None
+    let list = vec![row("a", "Анна"), row("b", "Борис")];
+    assert_eq!(participants_diff(Some(&list), &list), None);
+}
+
+#[test]
+fn дифф_при_изменении_возвращает_новый_список() {
+    // изменился microphone_on одной строки → Some
+    let last = vec![row("a", "Анна")];
+    let mut next = vec![row("a", "Анна")];
+    next[0].microphone_on = true;
+    assert_eq!(participants_diff(Some(&last), &next), Some(next));
+}
+
+#[test]
+fn дифф_чувствителен_к_порядку() {
+    // те же элементы в другом порядке → Some
+    let last = vec![row("a", "Анна"), row("b", "Борис")];
+    let next = vec![row("b", "Борис"), row("a", "Анна")];
+    assert_eq!(participants_diff(Some(&last), &next), Some(next));
 }
 
 #[test]
