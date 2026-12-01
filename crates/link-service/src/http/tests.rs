@@ -113,6 +113,26 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>, auth: 
     (status, json)
 }
 
+/// Запрос с произвольным телом (не JSON): статус и тело ответа.
+async fn call_raw(app: &Router, method: &str, uri: &str, body: &str, auth: Option<&str>) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(token) = auth {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
 const PASSWORD: &str = "parol-12345";
 const NEW_PASSWORD: &str = "новый-пароль-123";
 
@@ -496,6 +516,100 @@ async fn adding_the_same_member_twice_is_refused() {
         (second, json["error"].clone()),
         (StatusCode::BAD_REQUEST, json!("bad_request"))
     );
+}
+
+#[tokio::test]
+async fn malformed_body_on_server_creation_is_bad_request() {
+    let (app, admin) = admin_app().await;
+    let (status, json) = call_raw(&app, "POST", "/api/servers", "не json", Some(&admin)).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::BAD_REQUEST, json!("bad_request"))
+    );
+}
+
+#[tokio::test]
+async fn malformed_body_on_member_addition_is_bad_request() {
+    let (app, admin) = admin_app().await;
+    let created = create_server(&app, &admin, "Штаб").await;
+    let id = created["id"].as_str().unwrap();
+    let (status, json) = call_raw(
+        &app,
+        "POST",
+        &format!("/api/servers/{id}/members"),
+        "не json",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::BAD_REQUEST, json!("bad_request"))
+    );
+}
+
+#[tokio::test]
+async fn accounts_listing_requires_admin() {
+    let (app, admin) = admin_app().await;
+    let anna = member_token(&app, &admin, "anna", "Анна").await;
+    let (status, json) = call(&app, "GET", "/api/accounts", None, Some(&anna)).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden"))
+    );
+}
+
+#[tokio::test]
+async fn accounts_listing_lists_every_account_by_username() {
+    let (app, admin) = admin_app().await;
+    let _ = member_token(&app, &admin, "boris", "Борис").await;
+    let _ = member_token(&app, &admin, "anna", "Анна").await;
+    let (status, json) = call(&app, "GET", "/api/accounts", None, Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let accounts = json["accounts"].as_array().unwrap();
+    let logins: Vec<_> = accounts.iter().map(|a| a["username"].as_str().unwrap()).collect();
+    assert_eq!(logins, ["anna", "boris", "root"], "все учётки в порядке логинов");
+    assert!(
+        accounts.iter().all(|a| a.get("password_hash").is_none()),
+        "хеш пароля наружу не выходит"
+    );
+    assert!(
+        accounts
+            .iter()
+            .all(|a| a["id"].is_string() && a["display_name"].is_string() && a["is_admin"].is_boolean()),
+        "поля AccountDto на месте"
+    );
+}
+
+#[tokio::test]
+async fn servers_listing_requires_admin() {
+    let (app, admin) = admin_app().await;
+    let anna = member_token(&app, &admin, "anna", "Анна").await;
+    let (status, json) = call(&app, "GET", "/api/servers", None, Some(&anna)).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden"))
+    );
+}
+
+#[tokio::test]
+async fn servers_listing_lists_every_server_by_id() {
+    let (app, admin) = admin_app().await;
+    create_server(&app, &admin, "Второй").await;
+    create_server(&app, &admin, "Первый").await;
+    let (status, json) = call(&app, "GET", "/api/servers", None, Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let servers = json["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2, "все серверы, не только свои");
+    let ids: Vec<_> = servers.iter().map(|s| s["id"].as_str().unwrap()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    assert_eq!(ids, sorted, "порядок по идентификаторам");
+    let entry = &servers[0];
+    assert!(
+        entry["rooms"].is_array() && entry["name"].is_string(),
+        "вид как у my/servers"
+    );
+    assert!(entry.get("key").is_none(), "ключ шифрования наружу не выходит");
 }
 
 #[tokio::test]

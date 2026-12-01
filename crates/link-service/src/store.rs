@@ -86,10 +86,17 @@ pub fn password_is_valid(password: &str) -> bool {
     (8..=128).contains(&password.chars().count())
 }
 
-/// Ошибка хранилища: сообщение уже готово для журнала и пользователя.
+/// Ошибка хранилища: «уже в составе» — ожидаемый отказ операции, остальное —
+/// сбой базы; сообщение уже готово для журнала и пользователя (спека У3, раздел 4).
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct StoreError(pub String);
+pub enum StoreError {
+    /// Повторное добавление участника: пара «сервер ↔ учётка» уникальна.
+    #[error("участник уже в составе")]
+    AlreadyMember,
+    /// Сбой базы: сообщение готово для журнала и пользователя.
+    #[error("{0}")]
+    Storage(String),
+}
 
 pub trait Store: Send + Sync {
     /// Сервер с комнатами по идентификатору. `None` — сервера нет.
@@ -113,6 +120,18 @@ pub trait Store: Send + Sync {
     ///
     /// Возвращает `StoreError`, если база недоступна или ответила ошибкой.
     fn my_servers(&self, account_id: &str) -> Result<Vec<StoredServer>, StoreError>;
+    /// Все учётные записи в порядке логинов: список для администратора.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна или ответила ошибкой.
+    fn accounts(&self) -> Result<Vec<StoredAccount>, StoreError>;
+    /// Все серверы в порядке их идентификаторов: список для администратора.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна или ответила ошибкой.
+    fn servers(&self) -> Result<Vec<StoredServer>, StoreError>;
     /// Состав сервера: данные учёток участников.
     ///
     /// # Errors

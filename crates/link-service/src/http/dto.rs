@@ -88,6 +88,18 @@ pub struct MyServersResponse {
     pub servers: Vec<ServerOverviewDto>,
 }
 
+/// Ответ `GET /api/accounts`: все учётные записи (только администратор).
+#[derive(Serialize)]
+pub struct AccountsResponse {
+    pub accounts: Vec<AccountDto>,
+}
+
+/// Ответ `GET /api/servers`: все серверы — тот же вид, что «мои серверы».
+#[derive(Serialize)]
+pub struct ServersResponse {
+    pub servers: Vec<ServerOverviewDto>,
+}
+
 #[derive(Serialize)]
 pub struct ServerDto {
     pub id: String,
