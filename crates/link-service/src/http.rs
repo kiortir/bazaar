@@ -68,7 +68,7 @@ const ADMIN_SCRIPT_JS: &str = include_str!("../assets/admin/admin.js");
 
 /// CSP консоли: внешних ресурсов нет по построению; `frame-ancestors` — отдельно,
 /// у неё нет значения по умолчанию из `default-src` (спека У4, раздел 3).
-const ADMIN_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+const ADMIN_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 /// Ответ со статикой консоли: тип, запрет кэша и CSP на каждом файле.
 fn admin_asset(content_type: &'static str, body: &'static str) -> Response {

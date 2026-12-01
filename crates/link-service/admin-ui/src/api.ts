@@ -99,7 +99,11 @@ async function request<T>(
     if (response.status === 401 && path !== '/api/login') onUnauthorized?.()
     throw new ApiError({ status: response.status, code })
   }
-  return (await response.json()) as T
+  // Часть операций отвечает 200 с пустым телом (задание пароля, убирание
+  // участника): парсим только непустое тело — JSON.parse бросает на пустой
+  // строке и уводит операцию в «Сервис недоступен».
+  const text = await response.text()
+  return (text ? JSON.parse(text) : undefined) as T
 }
 
 export async function login(
