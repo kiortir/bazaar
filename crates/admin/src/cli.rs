@@ -35,6 +35,12 @@ pub enum CliCommand {
     AddMember(MemberAdd),
     /// Убрать участника из состава сервера по API
     RemoveMember(MemberRemove),
+    /// Список всех учёток по API
+    ListAccounts(ApiArgs),
+    /// Список всех серверов по API
+    ListServers(ApiArgs),
+    /// Состав сервера по API
+    ListMembers(MemberList),
 }
 
 /// Общие флаги работы по API.
@@ -117,6 +123,16 @@ pub struct MemberRemove {
     /// Логин участника
     #[arg(long)]
     pub username: String,
+}
+
+/// Аргументы `list-members`.
+#[derive(Args)]
+pub struct MemberList {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    /// Идентификатор сервера
+    #[arg(long)]
+    pub server: String,
 }
 
 /// Аргументы `create-admin`.
@@ -237,6 +253,69 @@ pub fn dispatch(cli: &Cli, remote: &dyn Fn(&str) -> Box<dyn Transport>) -> Resul
                 Ok(Some(format!("Участник убран: {}", args.username)))
             }
         }),
+        CliCommand::ListAccounts(args) => with_session(args, remote, |api| {
+            let listed = api.list_accounts()?;
+            Ok(Some(text_or_lines(args.json, &listed, &listed["accounts"], |entry| {
+                format!(
+                    "{} — {}{}",
+                    entry["username"].as_str().unwrap_or("?"),
+                    entry["display_name"].as_str().unwrap_or("?"),
+                    administrator_mark(entry)
+                )
+            })))
+        }),
+        CliCommand::ListServers(args) => with_session(args, remote, |api| {
+            let listed = api.list_servers()?;
+            Ok(Some(text_or_lines(args.json, &listed, &listed["servers"], |entry| {
+                format!(
+                    "{} — {}",
+                    entry["id"].as_str().unwrap_or("?"),
+                    entry["name"].as_str().unwrap_or("?")
+                )
+            })))
+        }),
+        CliCommand::ListMembers(args) => with_session(&args.api, remote, |api| {
+            let listed = api.list_members(&args.server)?;
+            Ok(Some(text_or_lines(
+                args.api.json,
+                &listed,
+                &listed["members"],
+                |entry| {
+                    format!(
+                        "{} — {}{}",
+                        entry["username"].as_str().unwrap_or("?"),
+                        entry["display_name"].as_str().unwrap_or("?"),
+                        administrator_mark(entry)
+                    )
+                },
+            )))
+        }),
+    }
+}
+
+/// Пометка администратора в человекочитаемом списке.
+fn administrator_mark(entry: &serde_json::Value) -> &'static str {
+    if entry["is_admin"].as_bool().unwrap_or(false) {
+        " (администратор)"
+    } else {
+        ""
+    }
+}
+
+/// Строка результата списка: тело как есть при `--json`, иначе по строке
+/// на запись; пустой список — «Пусто».
+fn text_or_lines(
+    json: bool,
+    answer: &serde_json::Value,
+    entries: &serde_json::Value,
+    render: impl Fn(&serde_json::Value) -> String,
+) -> String {
+    if json {
+        return answer.to_string();
+    }
+    match entries.as_array() {
+        Some(list) if !list.is_empty() => list.iter().map(render).collect::<Vec<_>>().join("\n"),
+        _ => "Пусто".to_string(),
     }
 }
 
@@ -712,5 +791,169 @@ mod tests {
             &app,
         );
         assert_eq!(code, 1);
+    }
+
+    /// Прогон команды CLI с возвратом напечатанного: списки проверяются по тексту.
+    fn run_with_router_text(args: &[&str], app: &axum::Router) -> Option<String> {
+        let owned = std::iter::once("kiotalk-admin".to_string()).chain(args.iter().copied().map(String::from));
+        let cli = Cli::try_parse_from(owned).unwrap();
+        let remote = |_: &str| Box::new(RouterTransport::new(app.clone())) as Box<dyn Transport>;
+        super::dispatch(&cli, &remote).unwrap()
+    }
+
+    #[test]
+    fn list_accounts_prints_every_account_in_order() {
+        let (app, store, root) = test_service();
+        store
+            .create_account(&account(MEMBER_ID, "boris", false), now_unix())
+            .unwrap();
+        // Отдельный идентификатор: ADMIN_ID занят учёткой root.
+        let anna_id = "019543c0-0000-7000-8000-000000000003";
+        store
+            .create_account(&account(anna_id, "anna", true), now_unix())
+            .unwrap();
+        let text = run_with_router_text(
+            &[
+                "list-accounts",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+            ],
+            &app,
+        )
+        .unwrap();
+        // Логины по порядку (ORDER BY username): anna, boris, root.
+        let positions: Vec<usize> = ["anna", "boris", "root"]
+            .iter()
+            .map(|login| text.find(login).unwrap())
+            .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        // Администратор помечен.
+        assert!(text.contains("anna — Админ (администратор)"));
+
+        let json_text = run_with_router_text(
+            &[
+                "list-accounts",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+                "--json",
+            ],
+            &app,
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(value["accounts"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn list_servers_prints_every_server() {
+        let (app, store, root) = test_service();
+        let first = seeded_server(&store, ADMIN_ID);
+        let second = seeded_server(&store, ADMIN_ID);
+        let text = run_with_router_text(
+            &[
+                "list-servers",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+            ],
+            &app,
+        )
+        .unwrap();
+        // Каждая запись — «идентификатор — имя».
+        assert!(text.contains(&format!("{first} — Ремонт")));
+        assert!(text.contains(&format!("{second} — Ремонт")));
+
+        let json_text = run_with_router_text(
+            &[
+                "list-servers",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+                "--json",
+            ],
+            &app,
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(value["servers"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn list_members_prints_the_roster() {
+        let (app, store, root) = test_service();
+        let server_id = seeded_server(&store, ADMIN_ID);
+        store
+            .create_account(&account(MEMBER_ID, "boris", false), now_unix())
+            .unwrap();
+        // Пустой состав (создателя убрали) — «Пусто».
+        assert!(store.remove_member(&server_id, ADMIN_ID).unwrap());
+        let empty = run_with_router_text(
+            &[
+                "list-members",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+                "--server",
+                server_id.as_str(),
+            ],
+            &app,
+        )
+        .unwrap();
+        assert_eq!(empty, "Пусто");
+
+        // После добавления состав виден.
+        store.add_member(&server_id, MEMBER_ID, now_unix()).unwrap();
+        let roster = run_with_router_text(
+            &[
+                "list-members",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+                "--server",
+                server_id.as_str(),
+            ],
+            &app,
+        )
+        .unwrap();
+        assert!(roster.contains("boris — Анна"));
+
+        let json_text = run_with_router_text(
+            &[
+                "list-members",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+                "--server",
+                server_id.as_str(),
+                "--json",
+            ],
+            &app,
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(value["members"].as_array().unwrap().len(), 1);
     }
 }

@@ -99,6 +99,33 @@ impl AdminApi {
         self.call("DELETE", &format!("/api/servers/{server_id}/members/{username}"), None)
     }
 
+    /// Список всех учёток.
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::call`].
+    pub fn list_accounts(&mut self) -> Result<Value, AdminError> {
+        self.call("GET", "/api/accounts", None)
+    }
+
+    /// Список всех серверов.
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::call`].
+    pub fn list_servers(&mut self) -> Result<Value, AdminError> {
+        self.call("GET", "/api/servers", None)
+    }
+
+    /// Состав сервера.
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::call`].
+    pub fn list_members(&mut self, server_id: &str) -> Result<Value, AdminError> {
+        self.call("GET", &format!("/api/servers/{server_id}"), None)
+    }
+
     /// Операция под сессией администратора; успех — тело ответа (пустое тело —
     /// `Null`: у части операций ответа нет).
     ///
