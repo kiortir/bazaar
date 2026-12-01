@@ -5,13 +5,6 @@ use std::collections::HashSet;
 use super::ParticipantRow;
 
 /// Состояние участника из источника (комнаты), с которым сверяется список окна.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "снапшот строит цикл событий сессии: подключение идёт в следующих задачах плана"
-    )
-)]
 pub(crate) struct ParticipantSnapshot {
     pub identity: String,
     pub name: String,
@@ -25,13 +18,6 @@ pub(crate) struct ParticipantSnapshot {
 /// `identity` в порядке строк), обновляет существующие до снапшота, добавляет новых
 /// (`is_self: false, speaking: false`). `speaking` и порядок существующих строк не трогает:
 /// это состояние окна, источнику о нём неизвестное.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "сверку вызывает цикл событий сессии: подключение идёт в следующих задачах плана"
-    )
-)]
 pub(crate) fn reconcile(rows: &mut Vec<ParticipantRow>, present: &[ParticipantSnapshot]) -> Vec<String> {
     let present_identities: HashSet<&str> = present.iter().map(|snapshot| snapshot.identity.as_str()).collect();
     // Сначала удаления: строки, чьих identity нет среди присутствующих, уходят из списка.

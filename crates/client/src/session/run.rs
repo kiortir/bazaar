@@ -1,7 +1,11 @@
 //! Цикл встречи: подключение к комнате и select-петля событий, команд и таймеров.
 //! Монолит по замыслу (conventions.md, раздел 4): все ветви петли делят состояние.
 
-use std::{collections::HashSet, path::PathBuf, time::Instant};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use anyhow::Context;
 use kiotalk_core::recording::manifest::InterruptReason;
@@ -19,8 +23,9 @@ use crate::session::indicator::{self, Recorders, Signal};
 use crate::session::mic_worker::{MicJob, MicOutcome, spawn_mic_job};
 use crate::session::microphone::{MicAction, drain_level, mic_action, sync_level_tap};
 use crate::session::participants::{
-    note_screen, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
+    codec_name, note_screen, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
 };
+use crate::session::reconcile::{ParticipantSnapshot, reconcile};
 use crate::session::recorder::Recorder;
 use crate::session::recording::{
     Announcer, interruption_is_current, interruption_notice, recording_stopped_notice, stop_recording,
@@ -37,6 +42,10 @@ use super::{
     RecordingState, SHARE_STOP_TIMEOUT, SOURCE_GONE_NOTICE, SOURCES_TIMEOUT, SOURCES_TIMEOUT_NOTICE, SessionCommand,
     SessionSink, Sharing, Target, UiEvent, WATCH_STALL, WarmMic,
 };
+
+/// Так часто список участников сверяется со снимком комнаты: расхождение с истиной живёт
+/// не дольше тика, даже если событие о нём потерялось.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Подключается к комнате и обслуживает встречу, пока не случится `End`.
 #[expect(
@@ -221,6 +230,8 @@ pub(crate) async fn run(
     let announcer = Announcer::start(&room);
 
     let mut devices_tick = tokio::time::interval_at(tokio::time::Instant::now() + DEVICES_REFRESH, DEVICES_REFRESH);
+    let mut reconcile_tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + RECONCILE_INTERVAL, RECONCILE_INTERVAL);
     let mut announce_tick = tokio::time::interval(ANNOUNCE);
     // Журнал входящего звука: раз в INTERVAL по каждому чужому микрофону строка
     // уровня debug о потерях, джиттере и сокрытиях (спека A1).
@@ -477,6 +488,35 @@ pub(crate) async fn run(
             let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
         };
     }
+    // Сверка списка с комнатой: ряды приводятся к снимку, ушедшие получают те же эффекты
+    // выхода, что и при `ParticipantDisconnected`. `speaking` не трогается: его истина —
+    // `ActiveSpeakersChanged` (решение 4), снимку она неизвестна.
+    macro_rules! apply_reconcile {
+        () => {
+            let present = snapshot_present(&room);
+            let removed = reconcile(&mut remote_rows, &present);
+            for identity in removed {
+                // Показывающий ушёл: приём сбрасывается, выбор и последний кадр остаются.
+                if watch.identity() == Some(identity.as_str()) {
+                    detach_viewing!();
+                    // Показывающий ушёл: образцы его курсора больше не нужны.
+                    cursor.forget(&identity);
+                }
+                // Пишущий ушёл: его индикатор больше не показывают.
+                recorders.stopped(&identity);
+                if let Some(recording) = &mut recording {
+                    recording.detach(&identity);
+                    // Пока переподключаемся сами, остальные на самом деле в комнате:
+                    // их файлы продолжаются, а пауза в них — тишина.
+                    if !reconnecting {
+                        recording.left(&identity);
+                    }
+                }
+            }
+            send_participants!();
+            send_recorders!();
+        };
+    }
 
     let end = loop {
         tokio::select! {
@@ -529,27 +569,30 @@ pub(crate) async fn run(
                         send_participants!();
                     }
                     RoomEvent::ParticipantDisconnected(participant) => {
-                        let identity = participant.identity().to_string();
-                        // Показывающий вышел: приём сбрасывается, выбор и последний кадр остаются.
-                        if watch.identity() == Some(identity.as_str()) {
-                            detach_viewing!();
-                            // Показывающий вышел: образцы его курсора больше не нужны.
-                            cursor.forget(&identity);
-                        }
-                        remote_rows.retain(|row| row.identity != identity);
-                        speaking.remove(&identity);
-                        // Пишущий вышел: его индикатор больше не показывают.
-                        recorders.stopped(&identity);
-                        if let Some(recording) = &mut recording {
-                            recording.detach(&identity);
-                            // Пока переподключаемся сами, остальные на самом деле в комнате:
-                            // их файлы продолжаются, а пауза в них — тишина.
-                            if !reconnecting {
+                        // Свой обрыв SDK показывает как выход всех участников и их повторный
+                        // вход: пока переподключаемся сами, такой выход — не уход, и ничего
+                        // не делает. Истину восстановит одна сверка при `Reconnected`; запись
+                        // возвращается по `TrackSubscribed`, когда SDK возобновит подписку
+                        // после рестарта.
+                        if !reconnecting {
+                            let identity = participant.identity().to_string();
+                            // Показывающий вышел: приём сбрасывается, выбор и последний кадр остаются.
+                            if watch.identity() == Some(identity.as_str()) {
+                                detach_viewing!();
+                                // Показывающий вышел: образцы его курсора больше не нужны.
+                                cursor.forget(&identity);
+                            }
+                            remote_rows.retain(|row| row.identity != identity);
+                            speaking.remove(&identity);
+                            // Пишущий вышел: его индикатор больше не показывают.
+                            recorders.stopped(&identity);
+                            if let Some(recording) = &mut recording {
+                                recording.detach(&identity);
                                 recording.left(&identity);
                             }
+                            send_participants!();
+                            send_recorders!();
                         }
-                        send_participants!();
-                        send_recorders!();
                     }
                     RoomEvent::TrackPublished { publication, participant } => {
                         let active = !publication.is_muted();
@@ -712,6 +755,9 @@ pub(crate) async fn run(
                         if share.is_some() && !local_shares_screen(&local) {
                             end_share!();
                         }
+                        // Синтетические выходы при нашем переподключении ничего не удаляли:
+                        // одна сверка со снимком комнаты возвращает списку истину.
+                        apply_reconcile!();
                     }
                     RoomEvent::DataReceived { payload, topic, participant: Some(participant), .. } => {
                         let identity = participant.identity().to_string();
@@ -1125,6 +1171,14 @@ pub(crate) async fn run(
                     stall_logged = false;
                 }
             }
+            // Сверка списка с комнатой: расхождения, до которых события не дошли,
+            // разгоняются сами. Во время своего переподключения сверка не делается:
+            // SDK вывел всех участников, и снимок был бы пустым.
+            _ = reconcile_tick.tick() => {
+                if !reconnecting {
+                    apply_reconcile!();
+                }
+            }
             // Показывающий не вернулся за отведённое время после переподключения.
             () = tokio::time::sleep_until(choice_check_at.unwrap_or_else(tokio::time::Instant::now)), if choice_check_at.is_some() => {
                 choice_check_at = None;
@@ -1227,6 +1281,38 @@ pub(crate) async fn run(
     }
     let _ = tx.send(UiEvent::Left { notice, session });
     Ok(())
+}
+
+/// Снимок присутствующих по комнате: с ним список окна сверяется на тике и при
+/// `Reconnected`. «Микрофон включён» — публикация микрофона не заглушена; экран —
+/// есть публикация показа, и кодек читается из неё же.
+fn snapshot_present(room: &Room) -> Vec<ParticipantSnapshot> {
+    room.remote_participants()
+        .into_values()
+        .map(|participant| {
+            let mut microphone_on = false;
+            let mut screen_on = false;
+            let mut screen_codec = None;
+            for publication in participant.track_publications().into_values() {
+                match publication.source() {
+                    TrackSource::Microphone => microphone_on = !publication.is_muted(),
+                    TrackSource::Screenshare => {
+                        screen_on = true;
+                        let mime = publication.mime_type();
+                        screen_codec = Some(codec_name(&mime).to_string());
+                    }
+                    _ => {}
+                }
+            }
+            ParticipantSnapshot {
+                identity: participant.identity().to_string(),
+                name: participant.name(),
+                microphone_on,
+                screen_on,
+                screen_codec,
+            }
+        })
+        .collect()
 }
 
 /// Чем закончилась встреча.
