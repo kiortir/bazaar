@@ -677,6 +677,10 @@ pub(crate) async fn run(
                                     log::warn!("запись своего микрофона: {error}");
                                 }
                             }
+                            // Эфир вернулся и по эху сервера: запоздалое «Muted» от заглушенной
+                            // публикации могло закрыть тап уровня уже после включения — зеркалим
+                            // ветвь `TrackMuted`, иначе индикатор молчит до смены эфира.
+                            sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
                         }
                         send_participants!();
                     }
@@ -1100,6 +1104,10 @@ pub(crate) async fn run(
                 if let Some(queued) = mic_queued.take() {
                     apply_microphone!(queued);
                 }
+                // Слив очереди мог передвинуть заглушку (включение при занятом работнике):
+                // тап уровня следует за эфиром, как и тап записи, который ставит сама
+                // ветвь «Unmute». Без него индикатор молчит до следующей смены эфира.
+                sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
                 // Строки участников — после слива очереди: слитый Mute/Unmute передвигает
                 // заглушку уже после строк исхода; без изменений дифф-макрос — no-op.
                 send_participants!();
