@@ -6,8 +6,10 @@ use clap::{Args, Parser, Subcommand};
 
 use kiotalk_link_service::store::StoredAccount;
 
+use crate::api::AdminApi;
 use crate::error::AdminError;
 use crate::local;
+use crate::transport::Transport;
 
 /// Аргументы `kiotalk-admin`.
 #[derive(Parser)]
@@ -23,7 +25,56 @@ pub enum CliCommand {
     CreateAdmin(LocalCreate),
     /// Сбросить пароль логина у базы и отозвать его сессии
     ResetPassword(LocalReset),
-    // Команды API-режима — задачи 8–10 плана У3.
+    /// Создать учётку участника по API
+    CreateAccount(AccountCreate),
+    /// Задать пароль учётке по API
+    SetPassword(AccountPassword),
+}
+
+/// Общие флаги работы по API.
+#[derive(Args)]
+pub struct ApiArgs {
+    /// Адрес сервиса, например `https://talk.example`
+    #[arg(long)]
+    pub url: String,
+    /// Логин администратора
+    #[arg(long)]
+    pub login: String,
+    /// Пароль администратора: флаг, затем `KIOTALK_ADMIN_PASSWORD`, затем скрытый ввод
+    #[arg(long)]
+    pub admin_password: Option<String>,
+    /// Машинный вывод (JSON)
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Аргументы `create-account`.
+#[derive(Args)]
+pub struct AccountCreate {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    /// Логин новой учётки
+    #[arg(long)]
+    pub username: String,
+    /// Отображаемое имя
+    #[arg(long)]
+    pub name: String,
+    /// Пароль учётки
+    #[arg(long)]
+    pub password: String,
+}
+
+/// Аргументы `set-password`.
+#[derive(Args)]
+pub struct AccountPassword {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    /// Логин учётки
+    #[arg(long)]
+    pub username: String,
+    /// Новый пароль учётки
+    #[arg(long)]
+    pub password: String,
 }
 
 /// Аргументы `create-admin`.
@@ -83,12 +134,22 @@ fn output(json: bool, account: &StoredAccount, human: &str) -> String {
     }
 }
 
+/// Строка результата API-команды: тело ответа как есть при `--json`,
+/// иначе человекочитаемый текст.
+fn text(json: bool, value: &serde_json::Value, human: String) -> String {
+    if json { value.to_string() } else { human }
+}
+
 /// Выполнить команду; строка — что печатать, `None` — тишина.
+///
+/// Локальные команды работают с базой напрямую; API-команды входят под
+/// учёткой администратора через `remote` (боевой — сеть, тестовый — роутер).
 ///
 /// # Errors
 ///
-/// Операция не принята: отказ валидации, занятый логин, ошибка базы.
-pub fn execute(cli: &Cli) -> Result<Option<String>, AdminError> {
+/// Операция не принята: отказ валидации, занятый логин, ошибка базы,
+/// отказ сервиса или недоступная сеть.
+pub fn dispatch(cli: &Cli, remote: &dyn Fn(&str) -> Box<dyn Transport>) -> Result<Option<String>, AdminError> {
     match &cli.command {
         CliCommand::CreateAdmin(args) => {
             let account = local::create_admin(&args.db, &args.login, args.name.as_deref(), args.password.as_deref())?;
@@ -98,7 +159,35 @@ pub fn execute(cli: &Cli) -> Result<Option<String>, AdminError> {
             let account = local::reset_password(&args.db, &args.login, args.password.as_deref())?;
             Ok(Some(output(args.json, &account, "Пароль изменён")))
         }
+        CliCommand::CreateAccount(args) => with_session(&args.api, remote, |api| {
+            let created = api.create_account(&args.username, &args.name, &args.password)?;
+            let username = created["username"].as_str().unwrap_or("?");
+            Ok(Some(text(
+                args.api.json,
+                &created,
+                format!("Учётка создана: {username}"),
+            )))
+        }),
+        CliCommand::SetPassword(args) => with_session(&args.api, remote, |api| {
+            api.set_password(&args.username, &args.password)?;
+            Ok(None)
+        }),
     }
+}
+
+/// Войти под администратором, выполнить операцию, выйти (выход — по
+/// возможности: ошибка `logout` не проваливает команду).
+fn with_session(
+    args: &ApiArgs,
+    remote: &dyn Fn(&str) -> Box<dyn Transport>,
+    operation: impl FnOnce(&mut AdminApi) -> Result<Option<String>, AdminError>,
+) -> Result<Option<String>, AdminError> {
+    let password = local::resolve_password(args.admin_password.as_deref())?;
+    let mut api = AdminApi::new(remote(&args.url));
+    api.login(&args.login, &password)?;
+    let outcome = operation(&mut api);
+    api.logout();
+    outcome
 }
 
 #[cfg(test)]
@@ -111,7 +200,9 @@ mod tests {
     use kiotalk_link_service::sqlite::SqliteStore;
     use kiotalk_link_service::store::{Store, StoredAccount, StoredSession, now_unix, session_token_hash};
 
+    use crate::cli::Cli;
     use crate::run;
+    use clap::Parser as _;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -293,5 +384,115 @@ mod tests {
         ]);
         assert_eq!(code, 1);
         remove_file_wait(&db);
+    }
+
+    // --- API-режим: команды против настоящего роутера сервиса, без сети. ---
+
+    use crate::testing::{MEMBER_ID, PASSWORD, admin_api, test_service};
+    use crate::transport::{RouterTransport, Transport};
+
+    /// Прогон команды CLI против настоящего роутера сервиса: тот же разбор
+    /// аргументов и тот же код выхода, что у боевого `run`, но транспорт —
+    /// роутер, а не сеть.
+    fn run_with_router(args: &[&str], app: &axum::Router) -> i32 {
+        let owned = std::iter::once("kiotalk-admin".to_string()).chain(args.iter().copied().map(String::from));
+        let cli = Cli::try_parse_from(owned).unwrap();
+        let remote = |_: &str| Box::new(RouterTransport::new(app.clone())) as Box<dyn Transport>;
+        crate::finish(super::dispatch(&cli, &remote))
+    }
+
+    #[test]
+    fn create_account_makes_a_working_login() {
+        let (app, store, root) = test_service();
+        let code = run_with_router(
+            &[
+                "create-account",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+                "--username",
+                "boris",
+                "--name",
+                "Борис",
+                "--password",
+                "parol-12345",
+            ],
+            &app,
+        );
+        assert_eq!(code, 0);
+        let created = store.account_by_username("boris").unwrap().unwrap();
+        assert!(!created.is_admin);
+        // Созданная учётка может войти в сервис.
+        let mut probe = admin_api(&app);
+        assert!(probe.login("boris", "parol-12345").is_ok());
+    }
+
+    #[test]
+    fn set_password_replaces_the_password_and_revokes_sessions() {
+        let (app, store, root) = test_service();
+        let member = StoredAccount {
+            id: MEMBER_ID.to_string(),
+            username: "boris".to_string(),
+            display_name: "Борис".to_string(),
+            password_hash: hash_password("старый-пароль").unwrap(),
+            is_admin: false,
+        };
+        store.create_account(&member, now_unix()).unwrap();
+        let token = random_session_token();
+        let session = StoredSession {
+            token_hash: session_token_hash(&token),
+            account_id: member.id.clone(),
+            created_at: now_unix(),
+            last_used: now_unix(),
+        };
+        store.create_session(&session).unwrap();
+
+        let code = run_with_router(
+            &[
+                "set-password",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+                "--username",
+                "boris",
+                "--password",
+                "новый-пароль-123",
+            ],
+            &app,
+        );
+        assert_eq!(code, 0);
+        // Сессия, посаженная до смены пароля, отозвана.
+        assert!(store.session_by_token(&session.token_hash).unwrap().is_none());
+        let updated = store.account_by_username("boris").unwrap().unwrap();
+        assert!(verify_password(&updated.password_hash, "новый-пароль-123"));
+        assert!(!verify_password(&updated.password_hash, "старый-пароль"));
+    }
+
+    #[test]
+    fn set_password_for_an_unknown_account_exits_with_one() {
+        let (app, _, root) = test_service();
+        let code = run_with_router(
+            &[
+                "set-password",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+                "--username",
+                "ghost",
+                "--password",
+                "parol-12345",
+            ],
+            &app,
+        );
+        assert_eq!(code, 1);
     }
 }

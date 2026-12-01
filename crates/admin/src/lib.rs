@@ -15,7 +15,12 @@ pub mod error;
 pub mod local;
 pub mod transport;
 
+#[cfg(test)]
+pub(crate) mod testing;
+
 use clap::Parser;
+
+use crate::error::AdminError;
 
 /// Точка входа инструмента: разобрать аргументы, выполнить команду,
 /// вернуть код выхода (0 — успех, 1 — операция не принята,
@@ -41,7 +46,20 @@ pub fn run(arguments: &[String]) -> i32 {
             return 2;
         }
     };
-    match cli::execute(&cli) {
+    // Боевой транспорт — сеть; тесты подставляют роутер сервиса.
+    finish(cli::dispatch(&cli, &|url| {
+        Box::new(transport::UreqTransport::new(url)) as Box<dyn transport::Transport>
+    }))
+}
+
+/// Код выхода из результата команды: строка — в stdout, ошибка — в stderr.
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "назначение инструмента — печать в терминал"
+)]
+pub(crate) fn finish(outcome: Result<Option<String>, AdminError>) -> i32 {
+    match outcome {
         Ok(Some(text)) => {
             println!("{text}");
             0

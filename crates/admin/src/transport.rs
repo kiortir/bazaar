@@ -31,6 +31,12 @@ pub trait Transport {
     fn send(&self, request: Request) -> Result<Response, AdminError>;
 }
 
+impl<T: Transport + ?Sized> Transport for Box<T> {
+    fn send(&self, request: Request) -> Result<Response, AdminError> {
+        (**self).send(request)
+    }
+}
+
 /// Боевой транспорт: HTTP к работающему сервису.
 pub struct UreqTransport {
     base: String,

@@ -39,6 +39,27 @@ impl AdminApi {
     }
 
     /// Выход; ошибка выхода не проваливает команду (спека У3, раздел 5).
+    /// Создать учётку участника. Тело: `{"username","display_name","password"}`.
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::call`].
+    pub fn create_account(&mut self, username: &str, name: &str, password: &str) -> Result<Value, AdminError> {
+        let body = serde_json::json!({ "username": username, "display_name": name, "password": password }).to_string();
+        self.call("POST", "/api/accounts", Some(body))
+    }
+
+    /// Задать пароль учётке. Тело: `{"password"}`.
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::call`].
+    pub fn set_password(&mut self, username: &str, password: &str) -> Result<Value, AdminError> {
+        let body = serde_json::json!({ "password": password }).to_string();
+        self.call("POST", &format!("/api/accounts/{username}/password"), Some(body))
+    }
+
+    /// Выход; ошибка выхода не проваливает команду (спека У3, раздел 5).
     pub fn logout(&mut self) {
         if let Some(bearer) = self.bearer.take() {
             let _ = self.transport.send(Request {
@@ -105,77 +126,8 @@ impl AdminApi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::RouterTransport;
-    use kiotalk_link_service::auth::{LoginLimiter, PasswordIdentity, hash_password};
-    use kiotalk_link_service::config::Config;
-    use kiotalk_link_service::http::gate::{BoxFut, RoomError, RoomGate};
-    use kiotalk_link_service::http::{AppState, router};
-    use kiotalk_link_service::sqlite::SqliteStore;
-    use kiotalk_link_service::store::{Store, StoredAccount};
-    use std::{sync::Arc, time::Duration};
-
-    const PASSWORD: &str = "parol-12345";
-    const ADMIN_ID: &str = "019543c0-0000-7000-8000-000000000001";
-    const MEMBER_ID: &str = "019543c0-0000-7000-8000-000000000002";
-
-    /// Заглушка `RoomGate`: команды admin до комнат не доходят — методы не зовутся.
-    struct NoGate;
-
-    impl RoomGate for NoGate {
-        fn ensure(&self, _room: String) -> BoxFut<'static, Result<(), RoomError>> {
-            Box::pin(async { Err(RoomError("комнаты не ожидаются".to_string())) })
-        }
-
-        fn participants(
-            &self,
-            _room: String,
-        ) -> BoxFut<'static, Result<Vec<livekit_protocol::ParticipantInfo>, RoomError>> {
-            Box::pin(async { Err(RoomError("комнаты не ожидаются".to_string())) })
-        }
-    }
-
-    fn account(id: &str, username: &str, is_admin: bool) -> StoredAccount {
-        StoredAccount {
-            id: id.to_string(),
-            username: username.to_string(),
-            display_name: if is_admin { "Админ" } else { "Анна" }.to_string(),
-            password_hash: hash_password(PASSWORD).unwrap(),
-            is_admin,
-        }
-    }
-
-    /// Настоящий сервис: роутер с базой в памяти; возвращает роутер (его можно
-    /// клонировать для второго клиента), хранилище и логин администратора.
-    fn test_service() -> (axum::Router, Arc<SqliteStore>, &'static str) {
-        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
-        store.create_account(&account(ADMIN_ID, "root", true), 0).unwrap();
-        let cfg = Arc::new(Config {
-            listen: String::new(),
-            livekit_url: String::new(),
-            livekit_api: String::new(),
-            livekit_key: String::new(),
-            livekit_secret: String::new(),
-            token_ttl_secs: 600,
-            db: String::new(),
-        });
-        let app = router(AppState {
-            cfg,
-            gate: Arc::new(NoGate),
-            store: store.clone(),
-            identity: Arc::new(PasswordIdentity::new(store.clone())),
-            limiter: Arc::new(LoginLimiter::new(
-                3,
-                Duration::from_millis(1),
-                Duration::from_millis(5),
-                10_000,
-            )),
-        });
-        (app, store, "root")
-    }
-
-    fn admin_api(app: &axum::Router) -> AdminApi {
-        AdminApi::new(RouterTransport::new(app.clone()))
-    }
+    use crate::testing::{ADMIN_ID, MEMBER_ID, PASSWORD, account, admin_api, test_service};
+    use kiotalk_link_service::store::Store;
 
     #[test]
     fn api_refuses_wrong_admin_password() {

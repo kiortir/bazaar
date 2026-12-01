@@ -20,7 +20,7 @@ fn database(error: &StoreError) -> AdminError {
 
 /// Пароль команды: флаг → переменная `KIOTALK_ADMIN_PASSWORD` → скрытый
 /// ввод в терминале (спека У3, раздел 7).
-fn resolve_password(flag: Option<&str>) -> Result<String, AdminError> {
+pub(crate) fn resolve_password(flag: Option<&str>) -> Result<String, AdminError> {
     if let Some(password) = flag {
         return Ok(password.to_string());
     }
