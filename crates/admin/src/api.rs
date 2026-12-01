@@ -39,6 +39,17 @@ impl AdminApi {
     }
 
     /// Выход; ошибка выхода не проваливает команду (спека У3, раздел 5).
+    pub fn logout(&mut self) {
+        if let Some(bearer) = self.bearer.take() {
+            let _ = self.transport.send(Request {
+                method: "POST",
+                path: "/api/logout".to_string(),
+                bearer: Some(bearer),
+                body: None,
+            });
+        }
+    }
+
     /// Создать учётку участника. Тело: `{"username","display_name","password"}`.
     ///
     /// # Errors
@@ -59,16 +70,33 @@ impl AdminApi {
         self.call("POST", &format!("/api/accounts/{username}/password"), Some(body))
     }
 
-    /// Выход; ошибка выхода не проваливает команду (спека У3, раздел 5).
-    pub fn logout(&mut self) {
-        if let Some(bearer) = self.bearer.take() {
-            let _ = self.transport.send(Request {
-                method: "POST",
-                path: "/api/logout".to_string(),
-                bearer: Some(bearer),
-                body: None,
-            });
-        }
+    /// Создать сервер. Тело: `{"name"}`.
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::call`].
+    pub fn create_server(&mut self, name: &str) -> Result<Value, AdminError> {
+        let body = serde_json::json!({ "name": name }).to_string();
+        self.call("POST", "/api/servers", Some(body))
+    }
+
+    /// Добавить участника в состав сервера. Тело: `{"username"}`.
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::call`].
+    pub fn add_member(&mut self, server_id: &str, username: &str) -> Result<Value, AdminError> {
+        let body = serde_json::json!({ "username": username }).to_string();
+        self.call("POST", &format!("/api/servers/{server_id}/members"), Some(body))
+    }
+
+    /// Убрать участника из состава сервера.
+    ///
+    /// # Errors
+    ///
+    /// См. [`Self::call`].
+    pub fn remove_member(&mut self, server_id: &str, username: &str) -> Result<Value, AdminError> {
+        self.call("DELETE", &format!("/api/servers/{server_id}/members/{username}"), None)
     }
 
     /// Операция под сессией администратора; успех — тело ответа (пустое тело —

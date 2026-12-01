@@ -29,6 +29,12 @@ pub enum CliCommand {
     CreateAccount(AccountCreate),
     /// Задать пароль учётке по API
     SetPassword(AccountPassword),
+    /// Создать сервер по API
+    CreateServer(ServerCreate),
+    /// Добавить участника в состав сервера по API
+    AddMember(MemberAdd),
+    /// Убрать участника из состава сервера по API
+    RemoveMember(MemberRemove),
 }
 
 /// Общие флаги работы по API.
@@ -75,6 +81,42 @@ pub struct AccountPassword {
     /// Новый пароль учётки
     #[arg(long)]
     pub password: String,
+}
+
+/// Аргументы `create-server`.
+#[derive(Args)]
+pub struct ServerCreate {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    /// Название сервера
+    #[arg(long)]
+    pub name: String,
+}
+
+/// Аргументы `add-member`.
+#[derive(Args)]
+pub struct MemberAdd {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    /// Идентификатор сервера
+    #[arg(long)]
+    pub server: String,
+    /// Логин участника
+    #[arg(long)]
+    pub username: String,
+}
+
+/// Аргументы `remove-member`.
+#[derive(Args)]
+pub struct MemberRemove {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    /// Идентификатор сервера
+    #[arg(long)]
+    pub server: String,
+    /// Логин участника
+    #[arg(long)]
+    pub username: String,
 }
 
 /// Аргументы `create-admin`.
@@ -172,6 +214,29 @@ pub fn dispatch(cli: &Cli, remote: &dyn Fn(&str) -> Box<dyn Transport>) -> Resul
             api.set_password(&args.username, &args.password)?;
             Ok(None)
         }),
+        CliCommand::CreateServer(args) => with_session(&args.api, remote, |api| {
+            let created = api.create_server(&args.name)?;
+            let id = created["id"].as_str().unwrap_or("?");
+            Ok(Some(text(args.api.json, &created, format!("Сервер создан: {id}"))))
+        }),
+        CliCommand::AddMember(args) => with_session(&args.api, remote, |api| {
+            let added = api.add_member(&args.server, &args.username)?;
+            let username = added["username"].as_str().unwrap_or(&args.username);
+            Ok(Some(text(
+                args.api.json,
+                &added,
+                format!("Участник добавлен: {username}"),
+            )))
+        }),
+        CliCommand::RemoveMember(args) => with_session(&args.api, remote, |api| {
+            api.remove_member(&args.server, &args.username)?;
+            // Тела у ответа нет: при --json ничего не печатаем.
+            if args.api.json {
+                Ok(None)
+            } else {
+                Ok(Some(format!("Участник убран: {}", args.username)))
+            }
+        }),
     }
 }
 
@@ -196,9 +261,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use kiotalk_link_service::auth::{hash_password, verify_password};
-    use kiotalk_link_service::ident::{random_account_id, random_session_token};
+    use kiotalk_link_service::ident::{random_account_id, random_id, random_session_token};
     use kiotalk_link_service::sqlite::SqliteStore;
-    use kiotalk_link_service::store::{Store, StoredAccount, StoredSession, now_unix, session_token_hash};
+    use kiotalk_link_service::store::{
+        DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, Store, StoredAccount, StoredRoom, StoredServer, StoredSession, now_unix,
+        session_token_hash,
+    };
 
     use crate::cli::Cli;
     use crate::run;
@@ -388,7 +456,7 @@ mod tests {
 
     // --- API-режим: команды против настоящего роутера сервиса, без сети. ---
 
-    use crate::testing::{MEMBER_ID, PASSWORD, admin_api, test_service};
+    use crate::testing::{ADMIN_ID, MEMBER_ID, PASSWORD, account, admin_api, test_service};
     use crate::transport::{RouterTransport, Transport};
 
     /// Прогон команды CLI против настоящего роутера сервиса: тот же разбор
@@ -490,6 +558,156 @@ mod tests {
                 "ghost",
                 "--password",
                 "parol-12345",
+            ],
+            &app,
+        );
+        assert_eq!(code, 1);
+    }
+
+    /// Сервер в хранилище для сценариев состава; возвращает его идентификатор.
+    fn seeded_server(store: &SqliteStore, creator: &str) -> String {
+        let id = random_id();
+        store
+            .create_server(
+                &StoredServer {
+                    id: id.clone(),
+                    name: "Ремонт".to_string(),
+                    key: [7; 32],
+                    rooms: vec![StoredRoom {
+                        id: DEFAULT_ROOM_ID.to_string(),
+                        name: DEFAULT_ROOM_NAME.to_string(),
+                    }],
+                },
+                creator,
+                now_unix(),
+            )
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn create_server_reports_the_new_server() {
+        let (app, store, root) = test_service();
+        let code = run_with_router(
+            &[
+                "create-server",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+                "--name",
+                "Ремонт",
+            ],
+            &app,
+        );
+        assert_eq!(code, 0);
+        let server = store.my_servers(ADMIN_ID).unwrap().into_iter().next();
+        assert_eq!(server.map(|created| created.name), Some("Ремонт".to_string()));
+    }
+
+    #[test]
+    fn add_and_remove_member_round_trip() {
+        let (app, store, root) = test_service();
+        let server_id = seeded_server(&store, ADMIN_ID);
+        store
+            .create_account(&account(MEMBER_ID, "boris", false), now_unix())
+            .unwrap();
+        let common = [
+            "http://unused",
+            "--login",
+            root,
+            "--admin-password",
+            PASSWORD,
+            "--server",
+            server_id.as_str(),
+        ];
+        let added = run_with_router(
+            &[
+                "add-member",
+                "--url",
+                common[0],
+                common[1],
+                common[2],
+                common[3],
+                common[4],
+                common[5],
+                common[6],
+                "--username",
+                "boris",
+            ],
+            &app,
+        );
+        assert_eq!(added, 0);
+        assert!(store.is_member(&server_id, MEMBER_ID).unwrap());
+
+        let removed = run_with_router(
+            &[
+                "remove-member",
+                "--url",
+                common[0],
+                common[1],
+                common[2],
+                common[3],
+                common[4],
+                common[5],
+                common[6],
+                "--username",
+                "boris",
+            ],
+            &app,
+        );
+        assert_eq!(removed, 0);
+        assert!(!store.is_member(&server_id, MEMBER_ID).unwrap());
+    }
+
+    #[test]
+    fn adding_the_same_member_twice_exits_with_one() {
+        let (app, store, root) = test_service();
+        let server_id = seeded_server(&store, ADMIN_ID);
+        store
+            .create_account(&account(MEMBER_ID, "boris", false), now_unix())
+            .unwrap();
+        let arguments = [
+            "add-member",
+            "--url",
+            "http://unused",
+            "--login",
+            root,
+            "--admin-password",
+            PASSWORD,
+            "--server",
+            server_id.as_str(),
+            "--username",
+            "boris",
+        ];
+        let first = run_with_router(&arguments, &app);
+        assert_eq!(first, 0);
+        let second = run_with_router(&arguments, &app);
+        assert_eq!(second, 1);
+    }
+
+    #[test]
+    fn removing_absent_membership_exits_with_one() {
+        let (app, store, root) = test_service();
+        let server_id = seeded_server(&store, ADMIN_ID);
+        store
+            .create_account(&account(MEMBER_ID, "boris", false), now_unix())
+            .unwrap();
+        let code = run_with_router(
+            &[
+                "remove-member",
+                "--url",
+                "http://unused",
+                "--login",
+                root,
+                "--admin-password",
+                PASSWORD,
+                "--server",
+                server_id.as_str(),
+                "--username",
+                "boris",
             ],
             &app,
         );
