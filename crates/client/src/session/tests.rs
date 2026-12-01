@@ -6,6 +6,7 @@ use livekit::prelude::{DisconnectReason, TrackSource};
 use super::devices::devices_event;
 use super::microphone::{MicAction, drain_level, level_tap_follows, mic_action, microphone_publish_options};
 use super::participants::{codec_name, participants_event, set_microphone_state, set_screen_state, upsert_row};
+use super::reconcile::{ParticipantSnapshot, reconcile};
 use super::recording::{interruption_is_current, interruption_notice, recording_stopped_notice};
 use super::run::{End, disconnected_end};
 use super::screens::{frames_stalled, subscription_signal_allowed};
@@ -30,6 +31,22 @@ fn device(id: &str, name: &str) -> Device {
     Device {
         id: id.to_string(),
         name: name.to_string(),
+    }
+}
+
+fn snapshot(
+    identity: &str,
+    name: &str,
+    microphone_on: bool,
+    screen_on: bool,
+    screen_codec: Option<&str>,
+) -> ParticipantSnapshot {
+    ParticipantSnapshot {
+        identity: identity.to_string(),
+        name: name.to_string(),
+        microphone_on,
+        screen_on,
+        screen_codec: screen_codec.map(str::to_string),
     }
 }
 
@@ -148,6 +165,91 @@ fn codec_name_is_cut_from_the_mime_type() {
     assert_eq!(codec_name("video/VP8"), "VP8");
     assert_eq!(codec_name("video/rtx"), "rtx");
     assert_eq!(codec_name("VP8"), "VP8");
+}
+
+#[test]
+fn reconcile_удаляет_отсутствующих_и_возвращает_identity() {
+    // rows: [a, b, c], present: [a, c] → rows: [a, c], вернулось ["b"]
+    let mut rows = vec![row("a", "Анна"), row("b", "Борис"), row("c", "Вера")];
+    let present = vec![
+        snapshot("a", "Анна", false, false, None),
+        snapshot("c", "Вера", false, false, None),
+    ];
+    let gone = reconcile(&mut rows, &present);
+    assert_eq!(
+        rows.iter().map(|row| row.identity.as_str()).collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+    assert_eq!(gone, ["b"]);
+}
+
+#[test]
+fn reconcile_добавляет_новых_с_состояниями_снапшота() {
+    // present: [{identity:"x", name:"Кси", microphone_on:true, screen_on:true, screen_codec:Some("vp8")}]
+    // → строка x: microphone_on=true, screen_on=true, screen_codec=Some("vp8"), is_self=false, speaking=false
+    let mut rows = Vec::new();
+    let present = vec![snapshot("x", "Кси", true, true, Some("vp8"))];
+    let gone = reconcile(&mut rows, &present);
+    assert_eq!(gone, [] as [String; 0]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].identity, "x");
+    assert_eq!(rows[0].name, "Кси");
+    assert!(rows[0].microphone_on);
+    assert!(rows[0].screen_on);
+    assert_eq!(rows[0].screen_codec, "vp8");
+    assert!(!rows[0].is_self && !rows[0].speaking);
+}
+
+#[test]
+fn reconcile_обновляет_имя_и_состояния_существующих() {
+    // row b: name "Борис", mic=false; snapshot b: name "Борис Ю.", mic=true, screen_on=false → row обновлена
+    let mut rows = vec![row("b", "Борис")];
+    let present = vec![snapshot("b", "Борис Ю.", true, false, None)];
+    let gone = reconcile(&mut rows, &present);
+    assert_eq!(gone, [] as [String; 0]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].identity, "b");
+    assert_eq!(rows[0].name, "Борис Ю.");
+    assert!(rows[0].microphone_on);
+    assert!(!rows[0].screen_on);
+    assert_eq!(rows[0].screen_codec, "");
+}
+
+#[test]
+fn reconcile_не_трогает_speaking_и_порядок() {
+    // rows: [a(speaking=true), b]; present: [a, b] → порядок [a, b], a.speaking=true
+    let mut rows = vec![row("a", "Анна"), row("b", "Борис")];
+    rows[0].speaking = true;
+    let present = vec![
+        snapshot("a", "Анна", false, false, None),
+        snapshot("b", "Борис", false, false, None),
+    ];
+    let gone = reconcile(&mut rows, &present);
+    assert_eq!(gone, [] as [String; 0]);
+    assert_eq!(
+        rows.iter().map(|row| row.identity.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert!(rows[0].speaking);
+}
+
+#[test]
+fn reconcile_без_изменений_возвращает_пустой_вектор() {
+    // rows == present → []
+    let mut rows = vec![row("a", "Анна")];
+    let present = vec![snapshot("a", "Анна", false, false, None)];
+    let gone = reconcile(&mut rows, &present);
+    assert_eq!(gone, [] as [String; 0]);
+    assert_eq!(rows, [row("a", "Анна")]);
+}
+
+#[test]
+fn reconcile_пустой_present_удаляет_всех() {
+    // rows: [a, b], present: [] → rows: [], вернулось ["a", "b"] в порядке строк
+    let mut rows = vec![row("a", "Анна"), row("b", "Борис")];
+    let gone = reconcile(&mut rows, &[]);
+    assert_eq!(rows, [] as [ParticipantRow; 0]);
+    assert_eq!(gone, ["a", "b"]);
 }
 
 #[test]

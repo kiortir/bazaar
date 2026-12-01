@@ -7,6 +7,7 @@ pub(crate) mod devices;
 pub(crate) mod indicator;
 pub(crate) mod microphone;
 pub(crate) mod participants;
+pub(crate) mod reconcile;
 pub(crate) mod recorder;
 pub(crate) mod recording;
 pub(crate) mod run;
