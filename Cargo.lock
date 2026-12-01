@@ -3163,19 +3163,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kiotalk-e2e"
-version = "0.1.0"
-dependencies = [
- "egui",
- "env_logger",
- "kiotalk-client",
- "kiotalk-core",
- "kiotalk-link-service",
- "log",
- "tokio",
-]
-
-[[package]]
 name = "kiotalk-link-service"
 version = "0.1.0"
 dependencies = [
