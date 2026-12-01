@@ -12,6 +12,7 @@ pub mod files;
 pub mod link;
 pub mod recording;
 pub mod screen;
+pub mod service;
 pub mod settings;
 
 #[cfg(test)]
