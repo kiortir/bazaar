@@ -4,20 +4,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::testkit::{
-    SERVICE, URL, app, app_at_launch, app_in_lobby, lookup, me, participants, room, server, settings_path,
-};
+use super::testkit::{SERVICE, URL, app, app_at_launch, app_in_lobby, me, participants, remembered, room};
 use super::*;
 use crate::api::{ApiParticipant, ServerBrief};
 use crate::session::{self, JoinError, Sharing};
 use crate::share::capture::{CaptureKind, CaptureTarget};
-use crate::ui::screens::connect::check::LinkCheck;
+use crate::ui::screens::connect::check::{LinkCheck, LinkState};
 use crate::ui::screens::connect::{Connect, ConnectAction, CreateServer};
 use crate::ui::screens::lobby::LobbyAction;
 use crate::ui::screens::room::RoomAction;
 use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::pickers::Picker;
-use crate::ui::screens::servers::{ServersAction, Status};
+use crate::ui::screens::servers::{self, ServersAction, Status};
 use kiotalk_core::settings::RememberedServer;
 use std::sync::Arc;
 
@@ -70,169 +68,36 @@ fn app_in_connect() -> App {
 }
 
 #[test]
-fn launch_with_servers_checks_the_first_one_and_opens_the_lobby() {
+fn launch_shows_the_disabled_status_for_a_remembered_server() {
+    let app = app_at_launch();
+    let Screen::Servers(state) = &app.screen else {
+        panic!("запуск должен остаться на списке серверов")
+    };
+    assert_eq!(state.status, servers::Status::Disabled);
+}
+
+#[test]
+fn entering_a_server_shows_that_link_entry_is_disabled() {
     let mut app = app_at_launch();
+    app.handle_servers_action(ServersAction::Enter(remembered())); // сервер из testkit::URL
+    let Screen::Servers(state) = &app.screen else {
+        panic!("остаёмся на списке")
+    };
+    assert_eq!(state.status, servers::Status::Disabled);
+}
+
+#[test]
+fn forgetting_a_server_removes_it_from_the_settings() {
+    let mut app = app_at_launch();
+    app.handle_servers_action(ServersAction::Forget("Ab3xYzQwEr12".into()));
     assert!(
-        matches!(app.screen, Screen::Servers(_)),
-        "запуск с серверами — «Ваши серверы» с проверкой"
+        app.settings.servers.is_empty(),
+        "сервер удалён из настроек без разбора ссылки (снято в У6)"
     );
-    let Screen::Servers(servers) = &app.screen else {
-        panic!("ожидается «Ваши серверы»")
+    let Screen::Servers(state) = &app.screen else {
+        panic!("остаёмся на списке")
     };
-    assert_eq!(servers.status, Status::Checking, "первый сервер проверяется сразу");
-    let _ = app.lookup_tx.send(lookup(&app, Ok(server())));
-    app.pump_events();
-    let Screen::Server(state) = &app.screen else {
-        panic!("ожидается сервер")
-    };
-    assert_eq!(
-        state.info.server.name, "Штаб",
-        "имя в списке обновилось по ответу сервиса"
-    );
-    assert!(matches!(state.view, ServerView::Lobby(_)));
-    assert!(
-        app.settings.servers.first().map(|s| s.id.as_str()) == Some("Ab3xYzQwEr12"),
-        "сервер запомнен"
-    );
-}
-
-#[test]
-fn launch_with_a_dead_link_shows_the_status_line() {
-    let mut app = app_at_launch();
-    let _ = app.lookup_tx.send(lookup(&app, Err(ApiError::InvalidLink)));
-    app.pump_events();
-    let Screen::Servers(servers) = &app.screen else {
-        panic!("ожидается «Ваши серверы»")
-    };
-    assert!(matches!(
-        servers.status,
-        Status::Failed {
-            error: ApiError::InvalidLink,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn remembered_server_with_an_unreadable_url_shows_the_status_line() {
-    // Ссылку в списке пишет сам клиент — она всегда читается; испорченный вручную
-    // файл настроек показывает тот же отказ, что и сервис: проверять нечего.
-    let mut app = app();
-    app.settings.servers = vec![RememberedServer {
-        id: "x".into(),
-        name: "Штаб".into(),
-        url: "не ссылка".into(),
-    }];
-    app.launch();
-    let Screen::Servers(servers) = &app.screen else {
-        panic!("ожидается «Ваши серверы»")
-    };
-    assert!(matches!(
-        servers.status,
-        Status::Failed {
-            error: ApiError::InvalidLink,
-            ..
-        }
-    ));
-    assert!(app.pending_link.is_none(), "нечитаемую ссылку в проверку не берут");
-}
-
-#[test]
-fn checked_link_remembers_the_server_and_hands_the_room_to_the_session() {
-    let path = settings_path();
-    assert!(
-        path.starts_with(std::env::temp_dir()),
-        "настройки теста — только во временном каталоге"
-    );
-    let mut app = app_at_launch();
-    app.settings_path = path.clone();
-    let _ = app.lookup_tx.send(lookup(&app, Ok(server())));
-    app.pump_events();
-    let remembered = RememberedServer {
-        id: "Ab3xYzQwEr12".into(),
-        name: "Штаб".into(),
-        url: URL.into(),
-    };
-    assert_eq!(
-        app.settings.servers,
-        vec![remembered.clone()],
-        "сервер остаётся первым в списке"
-    );
-    assert_eq!(app.settings.server_url, SERVICE, "адрес сервиса — из первой ссылки");
-    // Список серверов переживёт перезапуск: он в файле настроек.
-    assert_eq!(Settings::load(&path).unwrap().servers, vec![remembered.clone()]);
-    // Повторный вход по той же ссылке не дублирует сервер.
-    app.exit_server();
-    app.handle_servers_action(ServersAction::Enter(remembered.clone()));
-    let _ = app.lookup_tx.send(lookup(&app, Ok(server())));
-    app.pump_events();
-    assert_eq!(app.settings.servers, vec![remembered.clone()]);
-    // Вход в комнату запускает сессию.
-    app.join_room();
-    assert!(app.commands.is_some(), "сессия комнаты запущена");
-    let Screen::Server(state) = &app.screen else {
-        panic!("ожидается сервер")
-    };
-    let ServerView::Lobby(lobby) = &state.view else {
-        panic!("ожидается лобби")
-    };
-    assert!(lobby.joining, "лобби показывает, что вход идёт");
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn failed_link_check_returns_to_the_servers_screen_with_the_spec_text() {
-    let mut app = app_at_launch();
-    let _ = app.lookup_tx.send(lookup(&app, Err(ApiError::InvalidLink)));
-    app.pump_events();
-    let Screen::Servers(servers) = &app.screen else {
-        panic!("ожидается «Ваши серверы»")
-    };
-    let Status::Failed { link, error } = &servers.status else {
-        panic!("ожидается строка состояния")
-    };
-    assert_eq!(*error, ApiError::InvalidLink);
-    assert_eq!(error.text(), "Ссылка неверна. Попросите её у участников сервера.");
-    assert_eq!(link.url(), URL, "«Повторить» знает, какую ссылку проверять");
-
-    // Недоступный сервер отвечает с «Повторить»: она запускает проверку заново.
-    let mut app = app_at_launch();
-    let _ = app.lookup_tx.send(lookup(&app, Err(ApiError::ServerUnavailable)));
-    app.pump_events();
-    app.handle_servers_action(ServersAction::Retry);
-    let Screen::Servers(servers) = &app.screen else {
-        panic!("ожидается «Ваши серверы»")
-    };
-    assert_eq!(
-        servers.status,
-        Status::Checking,
-        "«Повторить» запускает проверку заново"
-    );
-    assert_eq!(app.pending_link().unwrap().url(), URL);
-}
-
-#[test]
-fn server_without_rooms_is_an_unreadable_answer() {
-    let mut app = app_at_launch();
-    let mut empty = server();
-    empty.rooms.clear();
-    let _ = app.lookup_tx.send(lookup(&app, Ok(empty)));
-    app.pump_events();
-    let Screen::Servers(servers) = &app.screen else {
-        panic!("ожидается «Ваши серверы»")
-    };
-    let Status::Failed { error, .. } = &servers.status else {
-        panic!("ожидается строка состояния")
-    };
-    assert_eq!(*error, ApiError::BadResponse);
-    assert_eq!(error.text(), "Сервер вернул нечитаемый ответ");
-    assert!(!error.retryable(), "у нечитаемого ответа «Повторить» нет");
-    assert!(app.commands.is_none(), "сессии без комнаты нет");
-    assert_eq!(
-        app.settings.servers.first().map(|s| s.name.as_str()),
-        Some("Старое имя"),
-        "сервер без комнат не запоминается: список не тронут"
-    );
+    assert!(state.forget.is_none(), "вопрос о забывании закрыт");
 }
 
 #[test]
@@ -290,7 +155,8 @@ fn lobby_poll_answer_updates_the_participants_or_leaves_the_server() {
         panic!("ожидается лобби")
     };
     assert_eq!(lobby.participants.len(), 1);
-    // Ссылку сервис больше не знает: лобби уводит на «Ваши серверы» со строкой.
+    // Ссылку сервис больше не знает: лобби уводит на «Ваши серверы» — честный статус
+    // «вход по ссылке выключен» (спека У2, раздел 7).
     let _ = app.participants_tx.send(ParticipantsOutcome {
         room_id: "default".into(),
         result: Err(ApiError::InvalidLink),
@@ -299,13 +165,7 @@ fn lobby_poll_answer_updates_the_participants_or_leaves_the_server() {
     let Screen::Servers(servers) = &app.screen else {
         panic!("ожидается «Ваши серверы»")
     };
-    assert!(matches!(
-        servers.status,
-        Status::Failed {
-            error: ApiError::InvalidLink,
-            ..
-        }
-    ));
+    assert_eq!(servers.status, Status::Disabled);
 }
 
 #[test]
@@ -336,13 +196,8 @@ fn join_failure_routes_by_kind() {
     let Screen::Servers(servers) = &app.screen else {
         panic!("403 ведёт на «Ваши серверы»")
     };
-    assert!(matches!(
-        servers.status,
-        Status::Failed {
-            error: ApiError::InvalidLink,
-            ..
-        }
-    ));
+    // Неверная ссылка в заглушке У2 — тот же честный статус «вход по ссылке выключен».
+    assert_eq!(servers.status, Status::Disabled);
     assert!(app.commands.is_none(), "сессия закрыта");
 }
 
@@ -844,30 +699,6 @@ fn микрофонное_событие_обновляет_кнопку() {
 }
 
 #[test]
-fn copy_link_shows_the_toast() {
-    let mut app = app_in_lobby();
-    {
-        let Screen::Server(state) = &mut app.screen else {
-            panic!("ожидается сервер")
-        };
-        let ServerView::Lobby(lobby) = &mut state.view else {
-            panic!("ожидается лобби")
-        };
-        lobby.chrome.menu_open = true;
-    }
-    app.handle_lobby_action(LobbyAction::CopyLink);
-    assert!(app.toasts.texts(Instant::now()).contains(&"Ссылка скопирована"));
-    let Screen::Server(state) = &app.screen else {
-        panic!("ожидается сервер")
-    };
-    let ServerView::Lobby(lobby) = &state.view else {
-        panic!("ожидается лобби")
-    };
-    assert!(!lobby.chrome.menu_open, "меню сервера закрылось по клику пункта");
-    // Буфер обмена проверяется живой приёмкой: без окна вставки нет.
-}
-
-#[test]
 fn saved_name_lands_in_the_settings_and_shows_the_toast() {
     let mut app = app_in_lobby();
     app.handle_lobby_action(LobbyAction::SaveName("Дима".into()));
@@ -891,9 +722,11 @@ fn saved_name_lands_in_the_settings_and_shows_the_toast() {
 }
 
 #[test]
-fn create_success_saves_the_secret_and_opens_the_lobby() {
+fn create_answer_without_a_link_lands_in_the_dialog() {
+    // Механика — как у старого create_success: ответ через created_tx, но
+    // Ok(Created { url: "https://…/j#s=…" }) теперь даёт failed = ApiError::BadResponse:
+    // разбор ссылки всегда отказывает (снято в У6), сервер по нему не открывается.
     let mut app = app_in_connect();
-    let secret = "organizer";
     let created = Created {
         server: ServerBrief {
             id: "Ab3xYzQwEr12".into(),
@@ -904,23 +737,15 @@ fn create_success_saves_the_secret_and_opens_the_lobby() {
     };
     let _ = app.created_tx.send(Ok(created));
     app.pump_events();
-    assert_eq!(app.settings.organizer_secret, secret);
+    let Screen::Connect(connect) = &app.screen else {
+        panic!("ожидается «Добавить сервер»: сервер по ссылке не открывается")
+    };
+    let create = connect.create.as_ref().expect("диалог открыт");
     assert_eq!(
-        app.settings.name, "Дима",
-        "«Создать» сохраняет имя с экрана (решение 12)"
+        create.failed,
+        Some(ApiError::BadResponse),
+        "ответ с ссылкой для клиента нечитаем"
     );
-    assert_eq!(
-        app.settings.server_url, SERVICE,
-        "адрес сервиса — из первого созданного"
-    );
-    assert!(matches!(
-        app.screen,
-        Screen::Server(ServerState {
-            view: ServerView::Lobby(_),
-            ..
-        })
-    ));
-    assert_eq!(app.settings.servers.first().map(|s| s.name.as_str()), Some("Штаб"));
 }
 
 #[test]
@@ -941,17 +766,14 @@ fn create_does_not_save_an_empty_name() {
     };
     let _ = app.created_tx.send(Ok(created));
     app.pump_events();
+    // Разбор ссылки всегда отказывает (снято в У6): сервер не открывается, имя
+    // с экрана не сохраняется вовсе.
     assert_eq!(app.settings.name, "Анна", "пустое имя после trim не сохраняется");
-    assert!(
-        matches!(
-            app.screen,
-            Screen::Server(ServerState {
-                view: ServerView::Lobby(_),
-                ..
-            })
-        ),
-        "сервер открывается"
-    );
+    let Screen::Connect(connect) = &app.screen else {
+        panic!("ожидается «Добавить сервер»")
+    };
+    let create = connect.create.as_ref().expect("диалог открыт");
+    assert_eq!(create.failed, Some(ApiError::BadResponse));
 }
 
 #[test]
@@ -1123,29 +945,6 @@ fn new_frame_reaches_the_texture_until_the_choice_changes() {
 }
 
 #[test]
-fn forgetting_the_server_being_checked_ignores_the_late_answer() {
-    let mut app = app_at_launch();
-    let remembered = app.settings.servers[0].clone();
-    let pending = app.pending_link().unwrap();
-    // Проверка запуска ещё идёт, а пользователь уже забыл сервер.
-    app.handle_servers_action(ServersAction::Forget(remembered.id.clone()));
-    assert!(app.settings.servers.is_empty(), "сервер забыт");
-    assert_eq!(app.pending_link(), None, "проверка снята");
-    let Screen::Servers(servers) = &app.screen else {
-        panic!("ожидается «Ваши серверы»")
-    };
-    assert_eq!(servers.status, Status::None, "строка состояния снята");
-    // Поздний ответ не открывает лобби и не возвращает сервер в список.
-    let _ = app.lookup_tx.send(LookupOutcome {
-        link: pending,
-        result: Ok(server()),
-    });
-    app.pump_events();
-    assert!(matches!(app.screen, Screen::Servers(_)), "лобби не открылось");
-    assert!(app.settings.servers.is_empty(), "сервер не вернулся в список");
-}
-
-#[test]
 fn back_and_back_into_connect_keeps_the_typed_link() {
     let mut app = app();
     app.handle_servers_action(ServersAction::OpenConnect);
@@ -1154,7 +953,7 @@ fn back_and_back_into_connect_keeps_the_typed_link() {
     };
     connect.link_text = URL.into();
     connect.name = "Дима".into();
-    connect.check.on_edit(URL, Instant::now());
+    connect.check.on_edit(URL);
     app.handle_connect_action(ConnectAction::Back);
     app.handle_servers_action(ServersAction::OpenConnect);
     let Screen::Connect(connect) = &mut app.screen else {
@@ -1162,13 +961,8 @@ fn back_and_back_into_connect_keeps_the_typed_link() {
     };
     assert_eq!(connect.link_text, URL, "введённая ссылка на месте");
     assert_eq!(connect.name, "Дима", "имя тоже сохранилось");
-    // Проверка продолжается с того же места: созревшая ссылка уйдёт в запрос.
-    let link = connect.check.due(Instant::now() + Duration::from_millis(400));
-    assert_eq!(
-        link.map(|l| l.url()),
-        Some(URL.to_string()),
-        "состояние проверки сохранено"
-    );
+    // Проверки сети больше нет (снято в У6): состояние ввода — честный отказ.
+    assert_eq!(connect.check.state(), LinkState::Disabled);
 }
 
 #[test]

@@ -53,8 +53,6 @@ pub enum LobbyAction {
     RoomRow,
     /// «Выйти с сервера» в меню шапки.
     ExitServer,
-    /// «Пригласить по ссылке» в меню шапки.
-    CopyLink,
     /// Выбор микрофона; `None` — системное устройство по умолчанию.
     SelectMicrophone(Option<String>),
     /// Выбор устройства вывода; `None` — системное устройство по умолчанию.
@@ -164,7 +162,6 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
                 );
                 // Действия сайдбара — действия лобби; клик по строке комнаты и здесь входит в комнату.
                 actions.extend(shown.into_iter().map(|action| match action {
-                    shell::ShellAction::CopyLink => LobbyAction::CopyLink,
                     shell::ShellAction::ExitServer => LobbyAction::ExitServer,
                     shell::ShellAction::RoomRow => LobbyAction::RoomRow,
                     shell::ShellAction::SaveName(name) => LobbyAction::SaveName(name),

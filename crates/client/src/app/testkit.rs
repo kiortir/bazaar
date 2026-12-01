@@ -16,6 +16,8 @@ pub(super) static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) const URL: &str = "https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq";
 pub(super) const SERVICE: &str = "https://<service-domain>";
+/// Секрет ссылки-образца: совпадает с хвостом `URL` (снято в У6 — разбор выключен).
+pub(super) const SECRET: &str = "Ab3xYzQwEr12Cd5LmNo9Pq";
 
 /// Свой файл настроек на тест: окно сохраняет в него список серверов.
 pub(super) fn settings_path() -> PathBuf {
@@ -27,8 +29,22 @@ pub(super) fn settings_path() -> PathBuf {
     std::env::temp_dir().join(unique)
 }
 
+/// Ссылка-заглушка (спека У2, раздел 7): строится напрямую — разбор выключен,
+/// адрес сервиса и секрет берутся из образцов `SERVICE`/`SECRET`.
 pub(super) fn link() -> Link {
-    Link::parse(URL).unwrap()
+    Link {
+        base: SERVICE.into(),
+        secret: SECRET.into(),
+    }
+}
+
+/// Запомненный сервер из тестовой ссылки: для действий «Enter» и «Forget».
+pub(super) fn remembered() -> RememberedServer {
+    RememberedServer {
+        id: "Ab3xYzQwEr12".into(),
+        name: "Штаб".into(),
+        url: URL.into(),
+    }
 }
 
 pub(super) fn room() -> RoomInfo {
@@ -54,8 +70,6 @@ pub(super) fn server() -> ServerInfo {
 /// лобби строится под `rt.enter()`.
 pub(super) fn app() -> App {
     let (tx, rx) = mpsc::unbounded_channel();
-    let (lookup_tx, lookup_rx) = mpsc::unbounded_channel();
-    let (check_tx, check_rx) = mpsc::unbounded_channel();
     let (participants_tx, participants_rx) = mpsc::unbounded_channel();
     let (created_tx, created_rx) = mpsc::unbounded_channel();
     App {
@@ -65,10 +79,6 @@ pub(super) fn app() -> App {
         question: None,
         tx,
         rx,
-        lookup_tx,
-        lookup_rx,
-        check_tx,
-        check_rx,
         participants_tx,
         participants_rx,
         created_tx,
@@ -78,7 +88,6 @@ pub(super) fn app() -> App {
         settings_path: settings_path(),
         screen: Screen::Servers(Servers::default()),
         connect: None,
-        pending_link: None,
         choice: DeviceChoice::default(),
         shared_audio: None,
         audio_retry: AudioRetry {
@@ -95,8 +104,9 @@ pub(super) fn app() -> App {
     }
 }
 
-/// Приложение на запуске с одним запомненным сервером: проверка его ссылки началась.
-/// Имя в списке — прежнее: проверка обновит его по ответу сервиса.
+/// Приложение на запуске с одним запомненным сервером: экран показывает честный
+/// статус «вход по ссылке выключен» (спека У2, раздел 7), сеть не трогается.
+/// Имя в списке — прежнее: обновится по ответу сервиса с У6.
 pub(super) fn app_at_launch() -> App {
     let mut app = app();
     app.settings.servers = vec![RememberedServer {
@@ -151,12 +161,4 @@ pub(super) fn other(identity: &str, name: &str, screen_on: bool) -> ParticipantR
 /// Участники комнаты: пользователь, Анна и Борис; `anna_shares` — показывает ли Анна экран.
 pub(super) fn participants(anna_shares: bool) -> Vec<ParticipantRow> {
     vec![me(), other("a", "Анна", anna_shares), other("b", "Борис", false)]
-}
-
-/// Ответ проверки при запуске по ссылке, которая ушла последней.
-pub(super) fn lookup(app: &App, result: Result<ServerInfo, ApiError>) -> LookupOutcome {
-    LookupOutcome {
-        link: app.pending_link().unwrap(),
-        result,
-    }
 }

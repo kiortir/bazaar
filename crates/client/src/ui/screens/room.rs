@@ -64,7 +64,6 @@ pub enum RoomAction {
     Watch(Option<String>),
     Leave,
     ExitServer,
-    CopyLink,
     /// «Сохранить» в поповере имени; в значении — имя после trim.
     SaveName(String),
     CancelName,
@@ -616,7 +615,6 @@ fn sidebar(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
     .filter_map(|action| match action {
         // Пользователь уже в комнате: клик по её строке ничего не меняет.
         ShellAction::RoomRow => None,
-        ShellAction::CopyLink => Some(RoomAction::CopyLink),
         ShellAction::ExitServer => Some(RoomAction::ExitServer),
         ShellAction::SaveName(name) => Some(RoomAction::SaveName(name)),
         ShellAction::CancelName => Some(RoomAction::CancelName),

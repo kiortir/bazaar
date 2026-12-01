@@ -2,30 +2,21 @@
 
 use std::time::Instant;
 
-use kiotalk_core::link::Link;
-
 use crate::api::{ApiError, Created, ServerInfo};
 use crate::audio::devices::DeviceChoice;
+use crate::compat::Link;
 use crate::session::{CONNECTION_CONNECTED, JoinError, SessionCommand, Sharing, UiEvent};
 use crate::share::capture::CaptureTarget;
 use crate::ui::screens::lobby::{Lobby, Poll};
 use crate::ui::screens::room::Room;
 use crate::ui::screens::servers::{Servers, Status};
 
-use super::{App, LookupOutcome, ParticipantsOutcome, Screen, ServerState, ServerView};
+use super::{App, ParticipantsOutcome, Screen, ServerState, ServerView};
 
 impl App {
     pub(crate) fn pump_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             self.apply_event(event);
-        }
-        while let Ok(outcome) = self.lookup_rx.try_recv() {
-            self.apply_lookup(outcome);
-        }
-        while let Ok((link, result)) = self.check_rx.try_recv() {
-            if let Screen::Connect(connect) = &mut self.screen {
-                connect.check.set_result(&link, &result);
-            }
         }
         while let Ok(outcome) = self.participants_rx.try_recv() {
             self.apply_participants(outcome);
@@ -208,11 +199,9 @@ impl App {
             return;
         }
         if matches!(error, JoinError::InvalidLink) {
-            let link = match &self.screen {
-                Screen::Server(state) => state.link.clone(),
-                _ => return,
-            };
-            return self.fail_server(link, ApiError::InvalidLink);
+            // Неверная ссылка уводит с сервера (8.6): в заглушке У2 — тот же честный
+            // статус «вход по ссылке выключен», сетевых проверок больше нет.
+            return self.fail_server();
         }
         let on_lobby = matches!(&self.screen, Screen::Server(state) if matches!(state.view, ServerView::Lobby(_)));
         if !on_lobby {
@@ -282,36 +271,16 @@ impl App {
         }
     }
 
-    /// Ответ проверки при запуске и «Повторить» — только тот, что ждёт текущий экран:
-    /// пока запрос шёл, пользователь мог уйти на «Добавить сервер» или в лобби.
-    fn apply_lookup(&mut self, outcome: LookupOutcome) {
-        let waiting = matches!(&self.screen, Screen::Servers(servers) if servers.status == Status::Checking)
-            && self.pending_link.as_ref() == Some(&outcome.link);
-        if !waiting {
-            return;
-        }
-        self.pending_link = None;
-        match outcome.result {
-            Ok(info) => self.open_server(outcome.link, info),
-            Err(error) => {
-                if let Screen::Servers(servers) = &mut self.screen {
-                    servers.status = Status::Failed {
-                        link: outcome.link,
-                        error,
-                    };
-                }
-            }
-        }
-    }
-
-    /// Ссылка перестала вести на сервер (запуск, опрос, вход): «Ваши серверы» со строкой
-    /// состояния. Сервер в списке остаётся: помнить его или забыть — за пользователем.
-    fn fail_server(&mut self, link: Link, error: ApiError) {
+    /// Ссылка перестала вести на сервер (запуск, опрос, вход): «Ваши серверы» с честным
+    /// статусом «вход по ссылке выключен» (спека У2, раздел 7). Сервер в списке
+    /// остаётся: помнить его или забыть — за пользователем. Отказ по ссылке в заглушке
+    /// У2 неотличим от выключенного входа: сетевых проверок больше нет, показывается
+    /// единственный честный статус экрана.
+    fn fail_server(&mut self) {
         self.question = None;
         self.commands = None;
-        self.pending_link = None;
         self.screen = Screen::Servers(Servers {
-            status: Status::Failed { link, error },
+            status: Status::Disabled,
             forget: None,
         });
     }
@@ -320,15 +289,21 @@ impl App {
     pub(crate) fn open_server(&mut self, link: Link, info: ServerInfo) {
         let Some(room) = info.rooms.first().cloned() else {
             // Сервер без комнат — ответ, который не разобрать (8.4).
-            return self.fail_server(link, ApiError::BadResponse);
+            return self.fail_server();
         };
         // Сервер ставится первым в список — новый добавляет. Адрес сервиса берётся
         // из первой ссылки, по которой вошли, если его ещё не задали.
         if self.settings.server_url.is_empty() {
             self.settings.server_url.clone_from(&link.base);
         }
-        self.settings
-            .touch_server(&info.server.id, &info.server.name, &link.url());
+        // Формат списка настроек прежний (сервер с ссылкой-строкой); разбор выключен
+        // честной заглушкой (спека У2, раздел 7, снято в У6) — строку собираем из тех
+        // же данных, из которых её собирал `kiotalk_core::link::Link::url`.
+        self.settings.touch_server(
+            &info.server.id,
+            &info.server.name,
+            &format!("{}/j#s={}", link.base.trim_end_matches('/'), link.secret),
+        );
         self.save_settings();
         let user_name = self.settings.name.clone();
         let audio = self.lobby_audio();
@@ -391,13 +366,7 @@ impl App {
                     lobby.participants = rows;
                 }
             }
-            Err(ApiError::InvalidLink) => {
-                let link = match &self.screen {
-                    Screen::Server(state) => state.link.clone(),
-                    _ => return,
-                };
-                self.fail_server(link, ApiError::InvalidLink);
-            }
+            Err(ApiError::InvalidLink) => self.fail_server(),
             Err(_) => {} // сервис замолчал или ответил нечитаемо: список и ритм не трогаем
         }
     }
@@ -408,6 +377,9 @@ impl App {
         let success = match (&mut self.screen, result) {
             (Screen::Connect(connect), Ok(created)) => match connect.create.as_mut() {
                 Some(create) => {
+                    // Разбор всегда отказывает: ссылок больше нет, новый сервис старому
+                    // клиенту не отвечает — снято в У6. Итог тот же: диалог получает
+                    // `BadResponse`.
                     if let Ok(link) = Link::parse(&created.url) {
                         // Сервис не возвращает секрет и имя пользователя: секрет — из формы
                         // диалога, имя — с экрана (решение 12).

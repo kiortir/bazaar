@@ -33,7 +33,6 @@ use std::{
 
 use anyhow::Context;
 use futures_util::StreamExt;
-use kiotalk_core::link::Link;
 use livekit::e2ee::{
     E2eeOptions, EncryptionType,
     key_provider::{KeyProvider, KeyProviderOptions},
@@ -43,13 +42,28 @@ use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::stats::RtcStats;
 
 // Обмен ссылки на токен — тот же код, что у клиента: фасад lib.rs.
-use kiotalk_client::api;
+use kiotalk_client::{api, compat::Link};
 
 /// Меняет секрет ссылки на токен и ключ шифрования тем же кодом, что и клиент.
 /// Ссылку на сервер зонд берёт из `KIOTALK_SERVER_LINK`.
 fn fetch_token(name: &str) -> anyhow::Result<(String, String, [u8; 32])> {
     let link_text = std::env::var("KIOTALK_SERVER_LINK").context("укажите ссылку на сервер в KIOTALK_SERVER_LINK")?;
-    let link = Link::parse(&link_text).map_err(|error| anyhow::anyhow!("ссылка на сервер: {error}"))?;
+    // Вход по ссылке выключен (снято в У6): разбор всегда отказывает — зонд завершится
+    // честным сообщением, как и клиент.
+    let link = match Link::parse(&link_text) {
+        Ok(link) => link,
+        Err(error) => {
+            #[expect(clippy::print_stderr, reason = "пример — ручной инструмент, вывод без лога")]
+            #[expect(
+                clippy::exit,
+                reason = "пример — ручной инструмент: отказ входа завершает процесс с кодом 2"
+            )]
+            {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        }
+    };
     let fetched =
         api::fetch_token(&link, "default", name).map_err(|error| anyhow::anyhow!("запрос токена: {}", error.text()))?;
     Ok((fetched.url, fetched.token, fetched.key))

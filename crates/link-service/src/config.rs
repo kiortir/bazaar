@@ -1,14 +1,12 @@
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: String,
-    pub public_url: String,
     pub livekit_url: String,
     pub livekit_api: String,
     pub livekit_key: String,
     pub livekit_secret: String,
-    pub organizer_secret: String,
     pub token_ttl_secs: u64,
-    /// Путь к файлу базы SQLite (`KIOTALK_DB`): серверы, комнаты и ключи шифрования.
+    /// Путь к файлу базы SQLite (`KIOTALK_DB`): серверы, составы и ключи шифрования.
     pub db: String,
 }
 
@@ -29,12 +27,10 @@ impl Config {
         };
         Ok(Self {
             listen: lookup("KIOTALK_LISTEN").unwrap_or_else(|| "127.0.0.1:8080".to_string()),
-            public_url: required("KIOTALK_PUBLIC_URL")?,
             livekit_url: required("KIOTALK_LIVEKIT_URL")?,
             livekit_api: required("KIOTALK_LIVEKIT_API")?,
             livekit_key: required("KIOTALK_LIVEKIT_KEY")?,
             livekit_secret: required("KIOTALK_LIVEKIT_SECRET")?,
-            organizer_secret: required("KIOTALK_ORGANIZER_SECRET")?,
             db: required("KIOTALK_DB")?,
             // Срок токена — параметр транспорта и сессию не ограничивает: 6 часов, как раньше.
             token_ttl_secs: secs("KIOTALK_TOKEN_TTL_SECS", 21_600)?,
@@ -55,13 +51,11 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    const REQUIRED: [(&str, &str); 7] = [
-        ("KIOTALK_PUBLIC_URL", "https://voice.example.com"),
+    const REQUIRED: [(&str, &str); 5] = [
         ("KIOTALK_LIVEKIT_URL", "wss://voice.example.com"),
         ("KIOTALK_LIVEKIT_API", "http://127.0.0.1:7880"),
         ("KIOTALK_LIVEKIT_KEY", "key"),
         ("KIOTALK_LIVEKIT_SECRET", "secret"),
-        ("KIOTALK_ORGANIZER_SECRET", "organizer"),
         ("KIOTALK_DB", "/var/lib/kiotalk/link.db"),
     ];
 
@@ -95,11 +89,14 @@ mod tests {
 
     #[test]
     fn old_link_variables_are_ignored() {
-        // Срок и подпись ссылки ушли вместе с переменными: оставшиеся в окружении
-        // переменные не читаются и ошибкой не становятся.
+        // Переменные ссылок и секрет организатора ушли: оставшиеся в окружении
+        // переменные не читаются и ошибкой не становятся. Имена развёртывания
+        // (с опечаткой `KIOTALT_`) не меняются — переход конфига стенда в У7.
         let mut leftover: Vec<_> = REQUIRED.to_vec();
         leftover.push(("KIOTALK_LINK_SECRET", "unused"));
         leftover.push(("KIOTALK_LINK_TTL_SECS", "soon"));
+        leftover.push(("KIOTALT_PUBLIC_URL", "unused"));
+        leftover.push(("KIOTALT_ORGANIZER_SECRET", "unused"));
         let cfg = Config::from_lookup(lookup(&leftover)).unwrap();
         assert_eq!(cfg.token_ttl_secs, 21_600);
     }

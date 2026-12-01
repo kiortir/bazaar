@@ -17,22 +17,6 @@ pub fn random_key() -> [u8; 32] {
     key
 }
 
-/// Секрет ссылки: 16 случайных байтов в base64url без заполнения — 22 символа.
-#[must_use]
-pub fn random_link_secret() -> String {
-    let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    B64.encode(bytes)
-}
-
-/// Идентификатор участника в `LiveKit`: уникальный, без пробелов.
-#[must_use]
-pub fn random_identity() -> String {
-    let mut bytes = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    format!("p_{}", B64.encode(bytes))
-}
-
 /// Идентификатор учётной записи: `UUIDv7` — упорядочен по времени заводки (RFC 9562).
 #[must_use]
 pub fn random_account_id() -> String {
@@ -51,7 +35,6 @@ pub fn random_session_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiotalk_core::link::{Link, SECRET_LEN};
 
     fn is_base64url(text: &str) -> bool {
         text.bytes()
@@ -74,22 +57,6 @@ mod tests {
     fn random_key_is_32_bytes_and_differs() {
         assert_ne!(random_key(), random_key());
         assert_eq!(random_key().len(), 32);
-    }
-
-    #[test]
-    fn link_secret_fits_the_link_format() {
-        let secret = random_link_secret();
-        assert_eq!(secret.len(), SECRET_LEN);
-        assert!(is_base64url(&secret), "{secret}");
-        // Секрет, который сервис сам породил, клиент обязан прочитать.
-        let link = Link::parse(&format!("https://voice.example.com/j#s={secret}")).unwrap();
-        assert_eq!(link.secret, secret);
-        assert_ne!(random_link_secret(), random_link_secret());
-    }
-
-    #[test]
-    fn identity_has_prefix() {
-        assert!(random_identity().starts_with("p_"));
     }
 
     #[test]

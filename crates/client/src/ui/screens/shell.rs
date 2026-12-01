@@ -34,7 +34,6 @@ const USER_ROW: f32 = 44.0;
 const ROOMS: &str = "Комнаты";
 const ADD_ROOM_HINT: &str = "В первой версии одна комната";
 const NOT_IN_ROOM: &str = "Вы не в комнате";
-const INVITE_LINK: &str = "Пригласить по ссылке";
 const EXIT_SERVER: &str = "Выйти с сервера";
 const NAME: &str = "Имя";
 const SAVE: &str = "Сохранить";
@@ -141,8 +140,6 @@ pub struct Chrome {
 /// Действие пользователя в сайдбаре — общее для лобби и комнаты.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellAction {
-    /// «Пригласить по ссылке» в меню шапки.
-    CopyLink,
     /// «Выйти с сервера» в меню шапки.
     ExitServer,
     /// Клик по строке комнаты.
@@ -224,9 +221,8 @@ fn show_server_menu(anchor: &egui::Response, chrome: &mut Chrome) -> Vec<ShellAc
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_min_width(180.0);
-            if ui.selectable_label(false, INVITE_LINK).clicked() {
-                actions.push(ShellAction::CopyLink);
-            }
+            // Пункта «Пригласить по ссылке» больше нет: вход по ссылке выключен
+            // честной заглушкой (спека У2, раздел 7) — снято в У6.
             if ui.selectable_label(false, EXIT_SERVER).clicked() {
                 actions.push(ShellAction::ExitServer);
             }

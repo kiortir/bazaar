@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::testkit::{app_at_launch, app_in_lobby, lookup, participants, server};
+use super::testkit::{app_in_lobby, participants};
 use super::*;
 use crate::session::JoinError;
 use crate::session::Sharing;
@@ -58,13 +58,6 @@ fn drain(rx: &mut mpsc::UnboundedReceiver<SessionCommand>) -> Vec<SessionCommand
     sent
 }
 
-/// Ответ проверки ссылки при запуске: лобби открывается.
-fn lookup_ok(app: &mut App, info: ServerInfo) {
-    let outcome = lookup(app, Ok(info));
-    let _ = app.lookup_tx.send(outcome);
-    app.pump_events();
-}
-
 /// Выбор микрофона в лобби — тем же действием, что и селект экрана.
 fn select_microphone(app: &mut App) {
     app.handle_lobby_action(LobbyAction::SelectMicrophone(Some(SYNTHETIC_MIC.into())));
@@ -88,8 +81,9 @@ fn start_recording(app: &mut App, folder: &Path) {
 
 #[test]
 fn enter_server_join_room_leave_and_rejoin() {
-    let mut app = app_at_launch();
-    lookup_ok(&mut app, server());
+    // Вход по ссылке выключен (спека У2, раздел 7): лобби собирается testkit напрямую,
+    // как в тестах лобби и комнаты; смысл сценария — сессия: вход, выход, повторный вход.
+    let mut app = app_in_lobby();
     assert!(
         matches!(
             app.screen,

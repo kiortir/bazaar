@@ -46,6 +46,16 @@ pub struct StoredSession {
     pub last_used: u64,
 }
 
+/// Участник сервера: данные учётки для показа состава. `account_id` — постоянный
+/// идентификатор учётки: он же identity в `LiveKit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredMember {
+    pub account_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+}
+
 /// Логин: 1–254 символа, без пробелов; латиница, цифры, `._-+@`, не более
 /// одного `@`. Может быть адресом почты — сервис её не проверяет и письма
 /// не шлёт (спека У1, раздел 6). Регистр не различается: возвращается
@@ -82,20 +92,51 @@ pub fn password_is_valid(password: &str) -> bool {
 pub struct StoreError(pub String);
 
 pub trait Store: Send + Sync {
-    /// Сервер с комнатами по SHA-256 секрета ссылки. `None` — секрета в базе нет.
+    /// Сервер с комнатами по идентификатору. `None` — сервера нет.
     ///
     /// # Errors
     ///
-    /// Возвращает `StoreError`, если база недоступна или ответила ошибкой:
-    /// сбой соединения, запрос не выполнен.
-    fn server_by_link(&self, link_hash: &[u8; 32]) -> Result<Option<StoredServer>, StoreError>;
-    /// Создаёт сервер с комнатами одной операцией: в базе либо есть и сервер, и комнаты, либо ничего.
+    /// Возвращает `StoreError`, если база недоступна или ответила ошибкой.
+    fn server_by_id(&self, id: &str) -> Result<Option<StoredServer>, StoreError>;
+    /// Создаёт сервер одной операцией: в базе либо появляются и сервер, и комнаты,
+    /// и строка состава создателя, либо ничего.
     ///
     /// # Errors
     ///
     /// Возвращает `StoreError`, если вставка не удалась и операция откатилась
-    /// целиком: дубликат идентификатора сервера или хеша ссылки, недоступность базы.
-    fn create_server(&self, server: &StoredServer, link_hash: &[u8; 32], created_at: u64) -> Result<(), StoreError>;
+    /// целиком: дубликат идентификатора сервера, недоступность базы.
+    fn create_server(&self, server: &StoredServer, creator_account_id: &str, created_at: u64)
+    -> Result<(), StoreError>;
+    /// Серверы, где состоит учётка, в порядке их идентификаторов.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна или ответила ошибкой.
+    fn my_servers(&self, account_id: &str) -> Result<Vec<StoredServer>, StoreError>;
+    /// Состав сервера: данные учёток участников.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна или ответила ошибкой.
+    fn members_of(&self, server_id: &str) -> Result<Vec<StoredMember>, StoreError>;
+    /// Добавляет участника в состав. Пара «сервер ↔ учётка» уникальна: повтор — ошибка.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если участник уже в составе или база недоступна.
+    fn add_member(&self, server_id: &str, account_id: &str, created_at: u64) -> Result<(), StoreError>;
+    /// Убирает участника из состава. `false` — участия не было.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна.
+    fn remove_member(&self, server_id: &str, account_id: &str) -> Result<bool, StoreError>;
+    /// Состоит ли учётка в составе сервера.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна или ответила ошибкой.
+    fn is_member(&self, server_id: &str, account_id: &str) -> Result<bool, StoreError>;
     /// Создаёт учётную запись. Логин уникален: повтор — ошибка хранилища.
     ///
     /// # Errors
@@ -148,13 +189,6 @@ pub trait Store: Send + Sync {
     fn revoke_account_sessions(&self, account_id: &str) -> Result<(), StoreError>;
 }
 
-/// В базе лежит не секрет ссылки, а его хеш: вернуть потерянную ссылку сервис не может,
-/// её берут у любого участника через «Пригласить по ссылке».
-#[must_use]
-pub fn link_hash(secret: &str) -> [u8; 32] {
-    Sha256::digest(secret.as_bytes()).into()
-}
-
 /// SHA-256 токена сессии: сам токен есть только у клиента.
 #[must_use]
 pub fn session_token_hash(token: &str) -> [u8; 32] {
@@ -171,16 +205,6 @@ pub fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn link_hash_is_sha256_of_the_secret_text() {
-        // Эталон SHA-256("abc"): NIST FIPS 180-2, приложение B.1.
-        assert_eq!(
-            link_hash("abc").map(|byte| format!("{byte:02x}")).concat(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_ne!(link_hash("abd"), link_hash("abc"));
-    }
 
     #[test]
     fn session_token_hash_is_sha256_of_the_token_text() {

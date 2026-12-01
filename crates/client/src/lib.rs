@@ -16,6 +16,8 @@
 pub mod api;
 pub mod app;
 pub mod audio;
+// Временная заглушка, снято в У6; `pub` — ради примеров (§6 — фасад).
+pub mod compat;
 pub mod session;
 pub mod share;
 pub mod ui;
