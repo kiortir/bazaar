@@ -16,7 +16,7 @@ use crate::audio::devices::LevelMeter;
 use crate::audio::tract::MicTract;
 use crate::session::devices::{device_lists, devices_event};
 use crate::session::indicator::{self, Recorders, Signal};
-use crate::session::microphone::{MicSwitch, drain_level, set_microphone, sync_level_tap};
+use crate::session::microphone::{MicAction, MicSwitch, drain_level, mic_action, set_microphone, sync_level_tap};
 use crate::session::participants::{
     note_screen, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
 };
@@ -102,6 +102,9 @@ pub(crate) async fn run(
     // Публикуется только включённый микрофон: иначе вход делал две лишние переговорки —
     // публикацию с немедленным снятием, на которых ломался ранний показ экрана.
     let mut published: Option<TrackSid> = None;
+    // Заглушка публикации: «выключение» не снимает трек, а глушит его мгновенно.
+    // «Микрофон включён» = `published.is_some() && !mic_muted`.
+    let mut mic_muted = false;
     // Тёплый тракт из лобби: захват и обработка уже идут. Устройство сессии — устройство
     // тракта: выбор в комнате совпадает с выбором приложения, и пришедшее после входа
     // `SelectMicrophone` не перезапускает захват заново.
@@ -146,12 +149,17 @@ pub(crate) async fn run(
             enhanced_failures: &enhanced_failed_tx,
             on: true,
         };
-        if let Err(error) = set_microphone(&room, &mut tract, &mut published, switch).await {
+        if let Err(error) = set_microphone(&room, &mut tract, &mut published, mic_muted, switch).await {
             log::warn!("микрофон: {error}");
             notices.push(MICROPHONE_UNAVAILABLE.to_string());
         }
     }
-    sync_level_tap(tract.as_ref(), published.is_some(), &mut level_tap, &mut level_meter);
+    sync_level_tap(
+        tract.as_ref(),
+        published.is_some() && !mic_muted,
+        &mut level_tap,
+        &mut level_meter,
+    );
 
     for notice in notices {
         let _ = tx.send(UiEvent::Notice(notice));
@@ -281,7 +289,7 @@ pub(crate) async fn run(
             let next = participants_list(
                 &local_identity,
                 &local_name,
-                published.is_some(),
+                published.is_some() && !mic_muted,
                 &speaking,
                 &remote_rows,
             );
@@ -297,7 +305,7 @@ pub(crate) async fn run(
             let next = participants_list(
                 &local_identity,
                 &local_name,
-                published.is_some(),
+                published.is_some() && !mic_muted,
                 &speaking,
                 &remote_rows,
             );
@@ -481,12 +489,19 @@ pub(crate) async fn run(
                     RoomEvent::TrackMuted { publication, participant } => {
                         let identity = participant.identity().to_string();
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), false);
+                        // Эхо собственного мьюта: заглушка — факт SDK, цикл держит флаг при нём.
+                        if identity == local_identity && publication.source() == TrackSource::Microphone {
+                            mic_muted = true;
+                        }
                         send_participants!();
                     }
                     RoomEvent::TrackUnmuted { publication, participant } => {
                         let active = !publication.is_muted();
                         let identity = participant.identity().to_string();
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
+                        if identity == local_identity && publication.source() == TrackSource::Microphone {
+                            mic_muted = false;
+                        }
                         send_participants!();
                     }
                     RoomEvent::LocalTrackPublished { publication, .. }
@@ -511,7 +526,11 @@ pub(crate) async fn run(
                     RoomEvent::LocalTrackPublished { publication, .. }
                     | RoomEvent::LocalTrackRepublished { publication, .. }
                         if publication.source() == TrackSource::Microphone => {
-                        published = Some(publication.sid());
+                        let sid = publication.sid();
+                        // Републикация SDK сохраняет заглушку: сверяем факт с комнатой, чтобы
+                        // цикл не считал микрофон включённым после полного переподключения.
+                        mic_muted = local.get_track_publication(&sid).is_some_and(|p| p.is_muted());
+                        published = Some(sid);
                         // Свой микрофон в запись идёт подпиской на обработанные кадры тракта:
                         // там то, что ушло в эфир. Чтение живёт, пока трек опубликован.
                         if let (Some(recording), Some(tract)) = (&mut recording, &tract) {
@@ -531,6 +550,8 @@ pub(crate) async fn run(
                     RoomEvent::LocalTrackUnpublished { publication, .. }
                         if publication.source() == TrackSource::Microphone => {
                         published = None;
+                        // Трека больше нет — заглушки тоже: флаг не переживает свою публикацию.
+                        mic_muted = false;
                         if let Some(recording) = &mut recording {
                             recording.detach(&local_identity);
                         }
@@ -618,24 +639,49 @@ pub(crate) async fn run(
                     SessionCommand::Leave => break End::Left,
                     SessionCommand::SetMicrophone(on) => {
                         // Включение во время переподключения публикует трек в мёртвую комнату:
-                        // после восстановления связи микрофон остаётся выключенным.
+                        // после восстановления связи микрофон остаётся выключенным. Заглушки —
+                        // локальные операции на живой публикации, соединение им не нужно.
                         if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
                             let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
                         } else {
-                            let switch = MicSwitch {
-                                device: microphone.clone(),
-                                enhanced_noise_suppression,
-                                failures: &tract_failed_tx,
-                                enhanced_failures: &enhanced_failed_tx,
-                                on,
-                            };
-                            if let Err(error) = set_microphone(&room, &mut tract, &mut published, switch).await {
-                                log::warn!("микрофон: {error}");
-                                let verb = if on { "включить" } else { "выключить" };
-                                let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
+                            match mic_action(on, published.is_some(), tract.is_some(), mic_muted) {
+                                MicAction::Idle => {}
+                                MicAction::Unmute => {
+                                    // Публикация на месте: заглушка снимается мгновенно, без переговорок.
+                                    if let Some(publication) =
+                                        published.as_ref().and_then(|sid| local.get_track_publication(sid))
+                                    {
+                                        publication.unmute();
+                                    }
+                                    mic_muted = false;
+                                }
+                                MicAction::Mute => {
+                                    if let Some(publication) =
+                                        published.as_ref().and_then(|sid| local.get_track_publication(sid))
+                                    {
+                                        publication.mute();
+                                    }
+                                    mic_muted = true;
+                                }
+                                MicAction::Publish | MicAction::StartAndPublish => {
+                                    let switch = MicSwitch {
+                                        device: microphone.clone(),
+                                        enhanced_noise_suppression,
+                                        failures: &tract_failed_tx,
+                                        enhanced_failures: &enhanced_failed_tx,
+                                        on,
+                                    };
+                                    if let Err(error) =
+                                        set_microphone(&room, &mut tract, &mut published, mic_muted, switch).await
+                                    {
+                                        log::warn!("микрофон: {error}");
+                                        let verb = if on { "включить" } else { "выключить" };
+                                        let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
+                                    }
+                                }
                             }
                         }
-                        sync_level_tap(tract.as_ref(), published.is_some(), &mut level_tap, &mut level_meter);
+                        sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
                         send_participants!();
                     }
                     SessionCommand::SelectMicrophone(id) => {
@@ -808,7 +854,9 @@ pub(crate) async fn run(
                     let _ = room.local_participant().unpublish_track(&sid).await;
                 }
                 tract = None;
-                sync_level_tap(tract.as_ref(), published.is_some(), &mut level_tap, &mut level_meter);
+                // Заглушки без публикации не бывает: следующее включение публикует заново.
+                mic_muted = false;
+                sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
                 let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
                 send_participants!();
             }

@@ -379,29 +379,38 @@ fn level_follows_the_tap_and_decays_without_frames() {
 #[test]
 fn microphone_on_reuses_the_live_tract_without_a_new_start() {
     // Живой тракт (например, переданный лобби) публикуется без старта захвата.
-    assert_eq!(mic_action(true, false, true), MicAction::PublishExisting);
+    assert_eq!(mic_action(true, false, true, false), MicAction::Publish);
 }
 
 #[test]
 fn microphone_on_without_a_tract_starts_a_new_one() {
-    assert_eq!(mic_action(true, false, false), MicAction::StartAndPublish);
+    assert_eq!(mic_action(true, false, false, false), MicAction::StartAndPublish);
 }
 
 #[test]
-fn microphone_off_unpublishes_and_keeps_the_tract() {
-    // «Выключение» снимает только трек: тракт живёт неопубликованным, включение переиспользует.
-    assert_eq!(mic_action(false, true, true), MicAction::Unpublish);
+fn microphone_on_unmutes_the_published_muted_track() {
+    // Трек уже в комнате, но под заглушкой: включение — мгновенный unmute,
+    // публикация не переиздаётся; живость тракта не важна.
+    assert_eq!(mic_action(true, true, true, true), MicAction::Unmute);
+    assert_eq!(mic_action(true, true, false, true), MicAction::Unmute);
+}
+
+#[test]
+fn microphone_off_mutes_the_published_track() {
+    // «Выключение» не снимает трек: мгновенная заглушка, обратимая тем же путём.
+    assert_eq!(mic_action(false, true, true, false), MicAction::Mute);
 }
 
 #[test]
 fn orders_repeating_the_state_change_nothing() {
-    assert_eq!(mic_action(true, true, true), MicAction::Idle);
-    assert_eq!(mic_action(false, false, true), MicAction::Idle);
-    assert_eq!(mic_action(false, false, false), MicAction::Idle);
-    // Нарушенный инвариант (публикация без тракта): «включение» — Idle (публиковать нечем
-    // и так опубликовано), «выключение» убирает висящую публикацию.
-    assert_eq!(mic_action(true, true, false), MicAction::Idle);
-    assert_eq!(mic_action(false, true, false), MicAction::Unpublish);
+    assert_eq!(mic_action(true, true, true, false), MicAction::Idle);
+    assert_eq!(mic_action(false, true, true, true), MicAction::Idle);
+    assert_eq!(mic_action(false, false, true, false), MicAction::Idle);
+    assert_eq!(mic_action(false, false, false, false), MicAction::Idle);
+    // Нарушенный инвариант (публикация без тракта): включение без заглушки — Idle
+    // (публиковать нечего и так опубликовано), выключение глушит висящую публикацию.
+    assert_eq!(mic_action(true, true, false, false), MicAction::Idle);
+    assert_eq!(mic_action(false, true, false, false), MicAction::Mute);
 }
 
 #[test]
