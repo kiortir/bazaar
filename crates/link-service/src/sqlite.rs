@@ -90,6 +90,9 @@ impl SqliteStore {
     fn connect(conn: Connection) -> rusqlite::Result<Self> {
         // Внешние ключи — явное включение: не зависим от флагов сборки SQLite.
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
+        // CLI работает у базы параллельно с сервисом: короткое ожидание
+        // снимает спорные блокировки (спека У3, раздел 3).
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             0 => {
@@ -125,7 +128,10 @@ impl SqliteStore {
     /// Учётные записи к этому моменту уже есть: внешние ключи состава выполнятся.
     fn migrate_2_to_3(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(&format!(
-            "CREATE TABLE servers_new (
+            // Пакет в транзакции (OW-17c): падение между стейтментами откатывает
+            // всё целиком, включая PRAGMA user_version — полумиграций не остаётся.
+            "BEGIN;
+             CREATE TABLE servers_new (
                  id                 TEXT PRIMARY KEY,
                  name               TEXT NOT NULL,
                  key                BLOB NOT NULL,
@@ -137,7 +143,8 @@ impl SqliteStore {
              DROP TABLE servers;
              ALTER TABLE servers_new RENAME TO servers;
              {MEMBERS_SCHEMA}
-             PRAGMA user_version = {SCHEMA_VERSION};"
+             PRAGMA user_version = {SCHEMA_VERSION};
+             COMMIT;"
         ))
     }
 
