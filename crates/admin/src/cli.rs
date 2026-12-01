@@ -147,9 +147,9 @@ pub struct LocalCreate {
     /// Отображаемое имя (по умолчанию — логин)
     #[arg(long)]
     pub name: Option<String>,
-    /// Пароль (иначе переменная `KIOTALK_ADMIN_PASSWORD` или скрытый ввод)
+    /// Пароль администратора (иначе переменная `KIOTALK_ADMIN_PASSWORD` или скрытый ввод)
     #[arg(long)]
-    pub password: Option<String>,
+    pub admin_password: Option<String>,
     /// Машинный вывод (JSON)
     #[arg(long)]
     pub json: bool,
@@ -210,7 +210,12 @@ fn text(json: bool, value: &serde_json::Value, human: String) -> String {
 pub fn dispatch(cli: &Cli, remote: &dyn Fn(&str) -> Box<dyn Transport>) -> Result<Option<String>, AdminError> {
     match &cli.command {
         CliCommand::CreateAdmin(args) => {
-            let account = local::create_admin(&args.db, &args.login, args.name.as_deref(), args.password.as_deref())?;
+            let account = local::create_admin(
+                &args.db,
+                &args.login,
+                args.name.as_deref(),
+                args.admin_password.as_deref(),
+            )?;
             Ok(Some(output(args.json, &account, "Администратор создан")))
         }
         CliCommand::ResetPassword(args) => {
@@ -412,7 +417,7 @@ mod tests {
             db.to_str().unwrap(),
             "--login",
             "Anna",
-            "--password",
+            "--admin-password",
             "parol-12345",
         ]);
         assert_eq!(code, 0);
@@ -448,7 +453,7 @@ mod tests {
             arguments[2],
             "--login",
             "anna",
-            "--password",
+            "--admin-password",
             "parol-12345",
         ]);
         assert_eq!(first, 0);
@@ -458,7 +463,7 @@ mod tests {
             arguments[2],
             "--login",
             "anna",
-            "--password",
+            "--admin-password",
             "другой-пароль",
         ]);
         assert_eq!(second, 1);
@@ -475,7 +480,7 @@ mod tests {
             db.to_str().unwrap(),
             "--login",
             "анна",
-            "--password",
+            "--admin-password",
             "parol-12345",
         ]);
         assert_eq!(bad_login, 1);
@@ -486,7 +491,7 @@ mod tests {
             db.to_str().unwrap(),
             "--login",
             "anna",
-            "--password",
+            "--admin-password",
             "коро",
         ]);
         assert_eq!(short_password, 1);
