@@ -876,7 +876,10 @@ pub(crate) async fn run(
                     }
                     SessionCommand::StopScreenShare => {
                         if let Some(started) = share.take() {
-                            stop_share(&room, started, &tx).await;
+                            // Снятие публикации уходит в сторону: цикл событий не ждёт сеть.
+                            let lp = room.local_participant();
+                            let tx = tx.clone();
+                            tokio::spawn(async move { stop_share(&lp, started, &tx).await });
                         } else if share_starting.is_some() {
                             // Запуск ещё идёт: когда он закончится, свежий показ сразу остановится.
                             stop_share_when_started = true;
@@ -1049,8 +1052,11 @@ pub(crate) async fn run(
                 if current.is_some()
                     && let Some(started) = share.take()
                 {
-                    stop_share(&room, started, &tx).await;
                     let _ = tx.send(UiEvent::Notice(SOURCE_GONE_NOTICE.to_string()));
+                    // Снятие уходит в сторону — цикл событий не ждёт сеть.
+                    let lp = room.local_participant();
+                    let tx = tx.clone();
+                    tokio::spawn(async move { stop_share(&lp, started, &tx).await });
                 }
             }
             // Запуск показа закончился в стороне: трек опубликован или захватчик отказал.
@@ -1060,7 +1066,10 @@ pub(crate) async fn run(
                     // «Прекратить» успело до запуска: свежий показ сразу останавливается.
                     Some(Ok(started)) if stop_share_when_started => {
                         stop_share_when_started = false;
-                        stop_share(&room, started, &tx).await;
+                        // Снятие уходит в сторону — цикл событий не ждёт сеть.
+                        let lp = room.local_participant();
+                        let tx = tx.clone();
+                        tokio::spawn(async move { stop_share(&lp, started, &tx).await });
                     }
                     Some(Ok(started)) => {
                         let _ = tx.send(UiEvent::Sharing(Sharing::Active(started.label.clone())));
@@ -1185,7 +1194,8 @@ pub(crate) async fn run(
     }
     // Показ экрана снимается до выхода из комнаты; захват останавливается вместе с показом.
     if let Some(share) = share.take() {
-        match tokio::time::timeout(SHARE_STOP_TIMEOUT, share.stop(&room)).await {
+        let lp = room.local_participant();
+        match tokio::time::timeout(SHARE_STOP_TIMEOUT, share.stop(&lp)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => log::debug!("показ экрана не снят при выходе: {error}"),
             Err(_) => {
