@@ -1,8 +1,9 @@
 use std::{fmt::Write as _, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use kiotalk_core::link::Link;
 use serde::Deserialize;
+
+use crate::compat::Link;
 
 /// Дольше этого запрос к сервису ссылок не ждём.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -461,26 +462,12 @@ mod tests {
     }
 
     #[test]
-    fn create_sends_the_name_and_brings_back_the_url() {
-        let body = r#"{"id":"Ab3xYzQwEr12","name":"Штаб","url":"https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq","rooms":[{"id":"default","name":"Default"}]}"#;
+    fn create_answer_without_a_link_is_not_readable() {
+        // Сервис ещё отвечает ссылкой, но разбор в клиенте выключен (снято в У6):
+        // ответ без поля `url` — это тот же нечитаемый ответ.
+        let body = r#"{"id":"Ab3xYzQwEr12","name":"Штаб","rooms":[{"id":"default","name":"Default"}]}"#;
         let (base, request) = serve_once("200 OK", body);
-        let created = create_server(&base, "organizer", "Штаб").unwrap();
-        assert_eq!(
-            created.server,
-            ServerBrief {
-                id: "Ab3xYzQwEr12".into(),
-                name: "Штаб".into()
-            }
-        );
-        assert_eq!(
-            created.rooms,
-            [RoomInfo {
-                id: "default".into(),
-                name: "Default".into()
-            }]
-        );
-        // Ссылка из ответа разбирается: из неё клиент берёт адрес сервиса и секрет.
-        assert!(Link::parse(&created.url).is_ok());
+        assert_eq!(create_server(&base, "organizer", "Штаб"), Err(ApiError::BadResponse));
         let request = request.recv().unwrap();
         let (head, body) = split(&request);
         assert!(head.starts_with("post /api/servers http/1.1"), "{head}");

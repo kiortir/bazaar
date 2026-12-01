@@ -5,8 +5,6 @@ use std::time::Instant;
 
 use tokio::sync::mpsc;
 
-use kiotalk_core::link::Link;
-
 use crate::api::ApiError;
 use crate::audio::devices::LobbyAudio;
 use crate::session::{self, SessionCommand, SessionSink, Sharing, Target};
@@ -103,18 +101,20 @@ impl App {
         // Вопрос о выходе закрывается вместе с комнатой.
         self.question = None;
         self.commands = None;
-        self.pending_link = None;
         self.screen = Screen::Servers(Servers::default());
     }
 
     pub(crate) fn handle_servers_action(&mut self, action: ServersAction) {
         match action {
-            ServersAction::Enter(remembered) => match Link::parse(&remembered.url) {
-                Ok(link) => self.check_link(link),
-                Err(_) => self.dead_link(&remembered.url),
-            },
+            // Вход по ссылке выключен честной заглушкой (спека У2, раздел 7): экран
+            // показывает честный отказ, сеть не трогается вовсе; открытие сервера
+            // вернётся с У6 (учётные записи).
+            ServersAction::Enter(_) => {
+                if let Screen::Servers(servers) = &mut self.screen {
+                    servers.status = Status::Disabled;
+                }
+            }
             ServersAction::OpenConnect => {
-                self.pending_link = None;
                 // Повторное «Добавить сервер» открывается с уже введённым (зонтик, шаг 2);
                 // впервые — свежий экран с именем из настроек.
                 let connect = self.connect.take().unwrap_or_else(|| Connect {
@@ -126,25 +126,13 @@ impl App {
                 });
                 self.screen = Screen::Connect(connect);
             }
-            // Вопрос о забывании экран ставит сам (`state.forget`): вариант остаётся
-            // зарезервированным, машина состояний снимает вопрос по `Forget`/`CancelForget`.
+            // Зарезервировано: вопрос о забывании экран ставит сам (`state.forget` при
+            // клике «Забыть» в строке), действием `ForgetAsk` не порождается.
             ServersAction::ForgetAsk(_) => {}
             ServersAction::Forget(id) => {
-                // Забытый сервер, чья проверка ещё идёт (запуск или «Повторить»), ответа
-                // не ждёт: ссылка снимается с проверки, и поздний ответ отбрасывается
-                // сам — иначе он открыл бы лобби и вернул сервер в список.
-                let forgotten_link = self
-                    .settings
-                    .servers
-                    .iter()
-                    .find(|server| server.id == id)
-                    .and_then(|server| Link::parse(&server.url).ok());
-                if self.pending_link.is_some() && self.pending_link.as_ref() == forgotten_link.as_ref() {
-                    self.pending_link = None;
-                    if let Screen::Servers(servers) = &mut self.screen {
-                        servers.status = Status::None;
-                    }
-                }
+                // Механика проверки ссылок удалена (снято в У6), но подтверждение
+                // вопроса по-прежнему удаляет сервер: забывание — локальное поведение
+                // списка настроек, спекой У2 не отменялось.
                 self.settings.forget_server(&id);
                 self.save_settings();
                 if let Screen::Servers(servers) = &mut self.screen {
@@ -156,25 +144,12 @@ impl App {
                     servers.forget = None;
                 }
             }
-            ServersAction::Retry => {
-                let link = match &self.screen {
-                    Screen::Servers(servers) => match &servers.status {
-                        Status::Failed { link, .. } => Some(link.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(link) = link {
-                    self.check_link(link);
-                }
-            }
         }
     }
 
     pub(crate) fn handle_connect_action(&mut self, action: ConnectAction) {
         match action {
             ConnectAction::Back => {
-                self.pending_link = None;
                 // Введённое переживает «Назад»: экран целиком уходит в хранилище, а не
                 // выбрасывается (зонтик, шаг 2, п. 4).
                 let screen = std::mem::replace(&mut self.screen, Screen::Servers(Servers::default()));
@@ -182,25 +157,9 @@ impl App {
                     self.connect = Some(connect);
                 }
             }
-            ConnectAction::Join { name, link, info } => {
-                // Имя запоминается: при следующем запуске оно уже стоит в поле (8.4).
-                self.settings.name = name;
-                self.save_settings();
-                self.open_server(link, info);
-            }
             // Диалог предзаполняет сам экран при рисовании (`OpenCreate`); после `CancelCreate`
             // поздний ответ отбрасывается в `apply_created` — машине состояний делать нечего.
             ConnectAction::OpenCreate | ConnectAction::CancelCreate => {}
-            ConnectAction::Check(link) => {
-                let tx = self.check_tx.clone();
-                self.rt().spawn(async move {
-                    let checked = link.clone();
-                    let result = tokio::task::spawn_blocking(move || crate::api::fetch_server(&checked))
-                        .await
-                        .unwrap_or(Err(ApiError::BadResponse));
-                    let _ = tx.send((link, result));
-                });
-            }
             ConnectAction::Create { name, base, secret } => {
                 // Форму проверил экран: запрос уходит, «Создать» ждёт ответа недоступной.
                 if let Screen::Connect(connect) = &mut self.screen
@@ -223,19 +182,6 @@ impl App {
         match action {
             LobbyAction::Join | LobbyAction::RoomRow => self.join_room(),
             LobbyAction::ExitServer => self.exit_server(),
-            LobbyAction::CopyLink => {
-                let Screen::Server(state) = &mut self.screen else {
-                    return;
-                };
-                let ServerView::Lobby(lobby) = &mut state.view else {
-                    return;
-                };
-                // Пункт меню закрывает его: иначе меню остаётся раскрытым поверх лобби.
-                lobby.chrome.menu_open = false;
-                let url = state.link.url();
-                self.ctx.copy_text(url);
-                self.toasts.push("Ссылка скопирована".to_string());
-            }
             LobbyAction::SelectMicrophone(id) => {
                 let Screen::Server(state) = &mut self.screen else {
                     return;
@@ -291,19 +237,6 @@ impl App {
 
     pub(crate) fn handle_room_action(&mut self, action: RoomAction) {
         let command = match action {
-            RoomAction::CopyLink => {
-                // Пункт меню закрывает его: иначе меню остаётся раскрытым поверх комнаты.
-                if let Some(view) = self.room_view() {
-                    view.chrome.menu_open = false;
-                }
-                let url = match &self.screen {
-                    Screen::Server(state) => state.link.url(),
-                    _ => return,
-                };
-                self.ctx.copy_text(url);
-                self.toasts.push("Ссылка скопирована".to_string());
-                return;
-            }
             RoomAction::ExitServer => {
                 // «Выйти с сервера» при записи — тот же вопрос (решение 11).
                 if self.recording_active() {

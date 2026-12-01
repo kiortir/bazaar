@@ -22,10 +22,10 @@ use std::sync::Arc;
 
 use livekit::prelude::PlatformAudio;
 
-use kiotalk_core::link::Link;
 use tokio::sync::mpsc;
 
 use crate::api;
+use crate::compat::Link;
 use crate::share::capture::{CaptureKind, CaptureTarget};
 use crate::share::cursor::CursorState;
 use crate::share::view::{LatestFrame, ScreenTarget};

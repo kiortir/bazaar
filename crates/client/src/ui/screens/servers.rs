@@ -4,10 +4,8 @@
 //! Сети экран не касается: статус приходит в `Servers` извне (машина состояний окна,
 //! задача 10), а экран только сообщает о намерениях пользователя — `ServersAction`.
 
-use kiotalk_core::link::Link;
 use kiotalk_core::settings::{RememberedServer, Settings};
 
-use crate::api::ApiError;
 use crate::ui::theme;
 use crate::ui::widgets::{button, link_button, primary_button, server_badge, status_row};
 
@@ -26,20 +24,17 @@ pub enum ServersAction {
     Forget(String),
     /// Вопрос о забывании снят: фон диалога, Esc или «Отмена».
     CancelForget,
-    /// Повторить проверку ссылки из строки состояния.
-    Retry,
 }
 
-/// Строка состояния под списком: что с проверкой ссылки при запуске (решение 7).
+/// Строка состояния под списком (решение 7): просмотр или честный отказ входа по
+/// ссылке — сеть при заглушке У2 не трогается (спека У2, раздел 7).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Status {
     /// Список без проверок: обычный просмотр.
     #[default]
     None,
-    /// Запрос идёт: «Проверяем ссылку…» (решение 7).
-    Checking,
-    /// Ответ сервиса; `link` — какую ссылку проверяли, «Повторить» повторяет её.
-    Failed { link: Link, error: ApiError },
+    /// Вход по ссылке выключен: честный отказ вместо проверки (спека У2, раздел 7).
+    Disabled,
 }
 
 /// Состояние экрана «Ваших серверов».
@@ -55,11 +50,10 @@ const HEADING: &str = "Ваши серверы";
 const EMPTY_LIST: &str = "Здесь появятся серверы, на которые вы входили.";
 const ADD_SERVER: &str = "Добавить сервер";
 const ENCRYPTION: &str = "Разговоры и экран шифруются на устройствах участников. Сервер их не видит.";
-const CHECKING: &str = "Проверяем ссылку…";
+const DISABLED: &str = "Вход по ссылке выключен: серверы теперь выдаёт администратор.";
 const FORGET: &str = "Забыть";
 const FORGET_EXPLANATION: &str = "Сервис не вернёт ссылку на него — её придётся попросить у участников сервера.";
 const CANCEL: &str = "Отмена";
-const RETRY: &str = "Повторить";
 
 /// Поля экранов входа по прототипу: 40 сверху, 72 по бокам.
 const SIDE: i8 = 72;
@@ -104,7 +98,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut Servers, settings: &Settings) -> Vec<
             } else {
                 server_list(ui, settings, state, &mut actions);
             }
-            status_line(ui, state, &mut actions);
+            status_line(ui, state);
             ui.add_space(8.0); // «Добавить сервер» на 16 ниже строки состояния
             if primary_button(ui, ADD_SERVER).clicked() {
                 actions.push(ServersAction::OpenConnect);
@@ -187,18 +181,12 @@ fn server_row(ui: &mut egui::Ui, server: &RememberedServer) -> (egui::Response, 
     (row, forget_clicked)
 }
 
-/// Строка состояния под списком (5.1, решение 7): спиннер и текст, «Повторить» —
-/// только когда сервер не ответил.
-fn status_line(ui: &mut egui::Ui, state: &Servers, actions: &mut Vec<ServersAction>) {
+/// Строка состояния под списком (5.1, решение 7): спиннер и текст; при заглушке У2 —
+/// честный отказ без «Повторить» (спека У2, раздел 7).
+fn status_line(ui: &mut egui::Ui, state: &Servers) {
     match &state.status {
         Status::None => {}
-        Status::Checking => status_row(ui, true, CHECKING),
-        Status::Failed { error, .. } => {
-            status_row(ui, false, &error.text());
-            if error.retryable() && link_button(ui, RETRY).clicked() {
-                actions.push(ServersAction::Retry);
-            }
-        }
+        Status::Disabled => status_row(ui, false, DISABLED),
     }
 }
 
@@ -242,7 +230,6 @@ fn ask_forget(ui: &mut egui::Ui, server: &RememberedServer, actions: &mut Vec<Se
 mod tests {
     use super::*;
 
-    const URL: &str = "https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq";
     const SECRET: &str = "Ab3xYzQwEr12Cd5LmNo9Pq";
 
     /// Нарисованные тексты кадра с их положением.
@@ -363,28 +350,22 @@ mod tests {
     fn status_rows_name_their_cases() {
         let ctx = egui::Context::default();
         let settings = Settings::default();
-        let link = Link::parse(URL).unwrap();
-        for (status, expected) in [
-            (Status::Checking, "Проверяем ссылку…"),
-            (
-                Status::Failed {
-                    link: link.clone(),
-                    error: ApiError::InvalidLink,
-                },
-                "Ссылка неверна. Попросите её у участников сервера.",
-            ),
-            (
-                Status::Failed {
-                    link: link.clone(),
-                    error: ApiError::ServerUnavailable,
-                },
-                "Сервер недоступен",
-            ),
-        ] {
-            let mut state = Servers { status, forget: None };
-            let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
-            assert!(texts.iter().any(|(t, _)| t == expected), "{expected:?} не показан");
-        }
+        // Честный отказ входа по ссылке (спека У2, раздел 7): строка без «Повторить».
+        let mut state = Servers {
+            status: Status::Disabled,
+            forget: None,
+        };
+        let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _)| t == "Вход по ссылке выключен: серверы теперь выдаёт администратор."),
+            "честный отказ не показан"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == "Повторить"),
+            "у заглушки «Повторить» нет"
+        );
     }
 
     #[test]

@@ -4,15 +4,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kiotalk_core::{
-    APP_NAME,
-    link::{Link, service_base},
-    settings::Settings,
-};
 use tokio::sync::mpsc;
+
+use kiotalk_core::{APP_NAME, settings::Settings};
 
 use crate::api::{ApiError, Created, ServerInfo};
 use crate::audio::devices::{DeviceChoice, LobbyAudio};
+use crate::compat::Link;
 use crate::session::{RecordingState, SessionCommand, UiEvent};
 use crate::ui::screens::connect::Connect;
 use crate::ui::screens::lobby::Lobby;
@@ -77,17 +75,6 @@ enum AudioAction {
     RetryLater,
 }
 
-/// Ответ сервиса на проверку ссылки при запуске и «Повторить»: из фоновой задачи в окно.
-/// `link` — какую ссылку проверяли: пока ответ шёл, экран мог смениться.
-struct LookupOutcome {
-    link: Link,
-    result: Result<ServerInfo, ApiError>,
-}
-
-/// Ответ сервиса на проверку ссылки на экране «Добавить сервер»: экран сам отбрасывает
-/// ответы про другие ссылки, окну достаточно вернуть пару.
-type CheckOutcome = (Link, Result<ServerInfo, ApiError>);
-
 /// Ответ опроса лобби: список участников комнаты.
 struct ParticipantsOutcome {
     room_id: String,
@@ -141,12 +128,6 @@ pub struct App {
     question: Option<ExitQuestion>,
     tx: mpsc::UnboundedSender<UiEvent>,
     rx: mpsc::UnboundedReceiver<UiEvent>,
-    /// Ответы сервиса на проверку ссылки при запуске и «Повторить».
-    lookup_tx: mpsc::UnboundedSender<LookupOutcome>,
-    lookup_rx: mpsc::UnboundedReceiver<LookupOutcome>,
-    /// Ответы сервиса на проверку ссылки на экране «Добавить сервер».
-    check_tx: mpsc::UnboundedSender<CheckOutcome>,
-    check_rx: mpsc::UnboundedReceiver<CheckOutcome>,
     /// Ответы опроса лобби.
     participants_tx: mpsc::UnboundedSender<ParticipantsOutcome>,
     participants_rx: mpsc::UnboundedReceiver<ParticipantsOutcome>,
@@ -161,8 +142,6 @@ pub struct App {
     /// Состояние экрана «Добавить сервер» между посещениями: «Назад» и повторное
     /// «Добавить сервер» сохраняют уже введённое (зонтик, шаг 2, п. 4).
     connect: Option<Connect>,
-    /// Ссылка, ушедшая в последнюю проверку при запуске или «Повторить»: её ждёт ответ.
-    pending_link: Option<Link>,
     /// Выбор устройств: селекты лобби и комнаты пишут его, вход в комнату применяет
     /// к сессии. Живёт до закрытия приложения и в `config.toml` не пишется (решение 10).
     choice: DeviceChoice,
@@ -211,8 +190,6 @@ impl App {
             .build()
             .expect("не удалось запустить tokio");
         let (tx, rx) = mpsc::unbounded_channel();
-        let (lookup_tx, lookup_rx) = mpsc::unbounded_channel();
-        let (check_tx, check_rx) = mpsc::unbounded_channel();
         let (participants_tx, participants_rx) = mpsc::unbounded_channel();
         let (created_tx, created_rx) = mpsc::unbounded_channel();
 
@@ -228,10 +205,6 @@ impl App {
             question: None,
             tx,
             rx,
-            lookup_tx,
-            lookup_rx,
-            check_tx,
-            check_rx,
             participants_tx,
             participants_rx,
             created_tx,
@@ -241,7 +214,6 @@ impl App {
             settings_path,
             screen: Screen::Servers(Servers::default()),
             connect: None,
-            pending_link: None,
             choice: DeviceChoice::default(),
             shared_audio: None,
             audio_retry: AudioRetry {
@@ -275,56 +247,15 @@ impl App {
         self.rt.as_ref().expect("runtime жив, пока живо приложение")
     }
 
-    /// Запуск (8.4, решение 3): пустой список — «Ваши серверы»; с серверами — окно
-    /// открывается проверкой ссылки первого: её ответ и откроет лобби.
+    /// Запуск (8.4, решение 3): пустой список — «Ваши серверы»; с серверами — честный
+    /// статус «вход по ссылке выключен» (спека У2, раздел 7): сеть при запуске не
+    /// трогается вовсе, открытие сервера вернётся с У6 (учётные записи).
     fn launch(&mut self) {
         self.screen = Screen::Servers(Servers::default());
-        let Some(first) = self.settings.servers.first().cloned() else {
-            return;
-        };
-        match Link::parse(&first.url) {
-            Ok(link) => self.check_link(link),
-            Err(_) => self.dead_link(&first.url),
-        }
-    }
-
-    /// Проверка ссылки сервиса при запуске, входе по строке списка и «Повторить»:
-    /// запрос на канал, экран показывает «Проверяем ссылку…», пока не придёт ответ.
-    fn check_link(&mut self, link: Link) {
-        self.pending_link = Some(link.clone());
-        if let Screen::Servers(servers) = &mut self.screen {
-            servers.status = Status::Checking;
-        }
-        let tx = self.lookup_tx.clone();
-        self.rt().spawn(async move {
-            let checked = link.clone();
-            let result = tokio::task::spawn_blocking(move || crate::api::fetch_server(&checked))
-                .await
-                .unwrap_or(Err(ApiError::BadResponse));
-            let _ = tx.send(LookupOutcome { link, result });
-        });
-    }
-
-    /// Ссылка последней проверки при запуске или «Повторить»; `None`, пока проверки нет.
-    #[cfg(test)]
-    fn pending_link(&self) -> Option<Link> {
-        self.pending_link.clone()
-    }
-
-    /// Ссылка из списка настроек не читается: она могла испортиться только в файле,
-    /// отредактированном руками, — показывает тот же отказ, что и сервис. Разбираемой
-    /// ссылки нет, поэтому в строке состояния заглушка с пустым секретом: «Повторить»
-    /// повторит проверку и снова честно покажет отказ.
-    fn dead_link(&mut self, url: &str) {
-        let link = Link {
-            base: service_base(url).unwrap_or_default(),
-            secret: String::new(),
-        };
-        if let Screen::Servers(servers) = &mut self.screen {
-            servers.status = Status::Failed {
-                link,
-                error: ApiError::InvalidLink,
-            };
+        if !self.settings.servers.is_empty()
+            && let Screen::Servers(servers) = &mut self.screen
+        {
+            servers.status = Status::Disabled;
         }
     }
 

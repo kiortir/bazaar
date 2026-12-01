@@ -1,20 +1,17 @@
-//! Экран «Добавить сервер» (5.1): проверка ссылки по мере ввода, имя и вход, а также
+//! Экран «Добавить сервер» (5.1): поле ссылки с честным отказом, имя и вход, а также
 //! модальный диалог «Создать сервер» (5.6, спека сервера 8.3).
 //!
-//! Сети экран не касается: созревшую ссылку он отдаёт наружу — `ConnectAction::Check`
-//! (добавление к контрактам шага 2), запросы `fetch_server` и создание сервера запускает
-//! машина состояний (задача 10); ответы возвращаются в `LinkCheck::set_result` и в поля
-//! диалога `busy`/`failed`.
+//! Вход по ссылке выключен (снято в У6): проверка сети удалена вместе со ссылками
+//! (спека У2, раздел 7), под полем — честный отказ. Сети экран не касается: создание
+//! сервера запускает машина состояний, ответ приходит в поля диалога `busy`/`failed`.
 
 pub mod check;
 
-use std::time::Instant;
-
 use egui::RichText;
-use kiotalk_core::link::{Link, service_base};
+use kiotalk_core::service::service_base;
 use kiotalk_core::settings::Settings;
 
-use crate::api::{ApiError, ServerInfo};
+use crate::api::ApiError;
 use crate::ui::screens::connect::check::{LinkCheck, LinkState};
 use crate::ui::theme;
 use crate::ui::widgets::{button, field, link_button, server_badge, status_row};
@@ -24,20 +21,12 @@ use crate::ui::widgets::{button, field, link_button, server_badge, status_row};
 pub enum ConnectAction {
     /// «Назад»: вернуться к списку серверов.
     Back,
-    /// «Войти»: имя и ссылка, а также сведения о сервере, полученные при проверке
-    /// (спека сервера 8.4) — отдельного запроса при «Войти» нет.
-    Join { name: String, link: Link, info: ServerInfo },
     /// «Создать сервер»: кнопку обработал сам экран (`open_create`, значения из настроек).
     OpenCreate,
     /// «Создать» в диалоге: имя и секрет организатора, адрес сервиса без хвостового «/».
     Create { name: String, base: String, secret: String },
     /// «Отмена», фон или Esc в диалоге: закрыть без действия.
     CancelCreate,
-    /// ДОБАВЛЕНИЕ к контрактам шага 2 (раздел «kiotalk-client, модули экранов и app»):
-    /// ссылка созрела для проверки после паузы или вставки (`LinkCheck::due`). Запрос
-    /// `fetch_server` запускает машина состояний (задача 10), ответ возвращается экрану
-    /// через `LinkCheck::set_result`.
-    Check(Link),
 }
 
 /// Состояние экрана «Добавить сервер».
@@ -144,21 +133,17 @@ impl CreateServer {
 
 /// Тексты экрана и диалога (таблица «Тексты» зонтика, 5.1, 5.6, 8, решения 8, 13, P6).
 const HEADING: &str = "Добавить сервер";
-const LEAD: &str = "Вставьте ссылку на сервер. Её присылает любой участник.";
+const LEAD: &str = "Ссылки больше не работают: серверы выдаёт администратор.";
 const LINK_LABEL: &str = "Ссылка на сервер";
-const CHECKING: &str = "Проверяем ссылку…";
-const UNREADABLE: &str = "Не получилось прочитать ссылку. Вставьте ссылку, которую вам прислали.";
-const INVALID_LINK: &str = "Ссылка неверна. Попросите её у участников сервера.";
-const UNAVAILABLE: &str = "Сервер недоступен";
+const DISABLED: &str = "Вход по ссылке выключен: серверы теперь выдаёт администратор.";
 const RETRY: &str = "Повторить";
 const NAME_LABEL: &str = "Ваше имя";
 const NAME_HINT: &str = "Так вас видят остальные";
-const ENTER: &str = "Войти";
 const CREATE_SERVER: &str = "Создать сервер";
 const BACK: &str = "Назад";
 const ENCRYPTION: &str = "Разговоры и экран шифруются на устройствах участников. Сервер их не видит.";
 const CREATE_TITLE: &str = "Создать сервер";
-const CREATE_LEAD: &str = "Ссылку на новый сервер вы возьмёте в меню сервера — «Пригласить по ссылке».";
+const CREATE_LEAD: &str = "Серверы создаёт администратор: вход по ссылке выключен.";
 const SERVER_NAME_LABEL: &str = "Имя сервера";
 const SERVER_NAME_HINT: &str = "Например, Штаб";
 const SECRET_LABEL: &str = "Секрет организатора";
@@ -173,11 +158,6 @@ const TOP: i8 = 40;
 /// Рисует экран и возвращает действия пользователя за этот кадр.
 pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Connect, settings: &Settings) -> Vec<ConnectAction> {
     let mut actions = Vec::new();
-    // Ссылка созрела для проверки: запрос запустит машина состояний (задача 10), ответ
-    // вернётся в `set_result`, поэтому экрану достаточно отдать ссылку наружу.
-    if let Some(link) = state.check.due(Instant::now()) {
-        actions.push(ConnectAction::Check(link));
-    }
 
     // Внизу окна — строка о шифровании (5.1); над ней — весь экран.
     egui::Panel::bottom("connect-encryption")
@@ -210,11 +190,11 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Connect, setting
             // Ссылка на сервер и строка состояния под ней; правка и вставка уходят в check.
             let link_response = field(ui, LINK_LABEL, None, "connect-link", &mut state.link_text);
             if link_response.changed() {
-                state.check.on_edit(&state.link_text, Instant::now());
+                state.check.on_edit(&state.link_text);
             }
-            // Вставка в поле ссылки: проверяем текущий текст сразу, без паузы (спека 8.2).
+            // Вставка в поле ссылки: состояние пересчитывается сразу (спека У2, раздел 7).
             if link_response.has_focus() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
-                state.check.on_paste(&state.link_text, Instant::now());
+                state.check.on_paste(&state.link_text);
             }
             status_line(ui, state);
             ui.add_space(8.0);
@@ -230,14 +210,6 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Connect, setting
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
-                // «Войти»: кнопка или Enter в любом из полей; Enter при неопределённой
-                // проверке ничего не делает — результат проверки дожидается.
-                let enter = (link_response.has_focus() || name_response.has_focus())
-                    && ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                // Кнопка доступна, когда ссылка признана и имя проходит проверку.
-                if crate::ui::widgets::primary_button_on(ui, ENTER, join_available(state)).clicked() || enter {
-                    try_join(state, &mut actions);
-                }
                 if button(ui, CREATE_SERVER).clicked() {
                     // Диалог предзаполняет сам экран — значениями из настроек.
                     state.open_create(settings);
@@ -258,56 +230,12 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Connect, setting
     actions
 }
 
-/// Строка под полем ссылки по `check.state()` (5.1, спека сервера 8.2). Пауза перед
-/// запросом (`Empty` при непустом поле) видна как проверка: бриф ждёт «Проверяем
-/// ссылку…» уже в кадре правки, а запрос уходит сразу после паузы. «Повторить» действия
-/// не порождает: `check` сам вернёт ссылку в `due`, и она уйдёт наружу с `Check`.
-fn status_line(ui: &mut egui::Ui, state: &mut Connect) {
+/// Строка под полем ссылки (спека У2, раздел 7): единственное состояние ввода —
+/// честный отказ; пустое поле ничего не рисует (паузы и проверки больше нет).
+fn status_line(ui: &mut egui::Ui, state: &Connect) {
     match state.check.state() {
-        LinkState::Empty => {
-            if !state.link_text.trim().is_empty() {
-                status_row(ui, true, CHECKING);
-            }
-        }
-        LinkState::Checking => status_row(ui, true, CHECKING),
-        LinkState::Unreadable => status_row(ui, false, UNREADABLE),
-        // Решение 8 (T1): имя сервера без обрамления, вторым цветом.
-        LinkState::Valid { name, .. } => {
-            ui.label(RichText::new(name).small().color(theme::TEXT_SECONDARY));
-        }
-        LinkState::InvalidLink => status_row(ui, false, INVALID_LINK),
-        LinkState::Unavailable => {
-            status_row(ui, false, UNAVAILABLE);
-            if link_button(ui, RETRY).clicked() {
-                // Повтор — та же ссылка без паузы: `check` сам вернёт её в `due`.
-                state.check.on_paste(&state.link_text, Instant::now());
-            }
-        }
-    }
-}
-
-/// «Войти» доступна, когда ссылка признана и имя проходит проверку (5.1).
-fn join_available(state: &Connect) -> bool {
-    matches!(state.check.state(), LinkState::Valid { .. }) && state.validate_name().is_none()
-}
-
-/// Нажатие «Войти» или Enter: плохое имя — отказ под полем, хорошее — `Join` с обрезанным
-/// именем и сведениями из последней успешной проверки. Во время проверки состояние не
-/// `Valid`, поэтому действие не возникает — Enter дожидается результата.
-fn try_join(state: &mut Connect, actions: &mut Vec<ConnectAction>) {
-    if let Some(error) = state.validate_name() {
-        state.name_error = Some(error);
-        return;
-    }
-    let Ok(link) = Link::parse(&state.link_text) else {
-        return;
-    };
-    if let LinkState::Valid { info, .. } = state.check.state() {
-        actions.push(ConnectAction::Join {
-            name: state.name.trim().to_string(),
-            link,
-            info,
-        });
+        LinkState::Empty => {}
+        LinkState::Disabled => status_row(ui, false, DISABLED),
     }
 }
 
@@ -406,50 +334,30 @@ fn show_create(ui: &mut egui::Ui, state: &mut Connect, actions: &mut Vec<Connect
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::*;
-    use crate::api::{RoomInfo, ServerBrief};
 
     const URL: &str = "https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq";
-
-    fn server(name: &str) -> ServerInfo {
-        ServerInfo {
-            server: ServerBrief {
-                id: "Ab3xYzQwEr12".into(),
-                name: name.into(),
-            },
-            rooms: vec![RoomInfo {
-                id: "default".into(),
-                name: "Default".into(),
-            }],
-        }
-    }
 
     /// Нарисованные тексты кадра с их положением.
     type Texts = Vec<(String, egui::Pos2)>;
 
     /// Рисует окно 760×600 без окна (как в задаче 7) и возвращает действия и тексты кадра.
     ///
-    /// Отличия от задачи 7. После прогревочного кадра помощник «нажимает» кнопки «Войти» и
-    /// «Создать сервер» — нажатием и отпусканием мыши в их положении из предыдущего кадра —
-    /// иначе экрану, все действия которого живут на кнопках, неоткуда взять `Join` и
-    /// `OpenCreate`. Пока открыт диалог, кликов нет: фон модала поглотил бы их, а
-    /// повторное «Создать сервер» затёрло бы отказы из теста. Последний кадр — всегда без
-    /// событий: модал, открытый в этом же вызове, первым кадром делает sizing-pass (все
-    /// его надписи — заглушки), и только следующий кадр рисует его по-настоящему.
-    /// Диалог, открытый кликом помощника, закрывается за ним: тесты продолжают с чистым
-    /// экраном.
+    /// После прогревочного кадра помощник «нажимает» кнопку «Создать сервер» — нажатием
+    /// и отпусканием мыши в её положении из предыдущего кадра — иначе экрану, все действия
+    /// которого живут на кнопках, неоткуда взять `OpenCreate`. Пока открыт диалог, кликов
+    /// нет: фон модала поглотил бы их, а повторное «Создать сервер» затёрло бы отказы из
+    /// теста. Последний кадр — всегда без событий: модал, открытый в этом же вызове,
+    /// первым кадром делает sizing-pass (все его надписи — заглушки), и только следующий
+    /// кадр рисует его по-настоящему. Диалог, открытый кликом помощника, закрывается за
+    /// ним: тесты продолжают с чистым экраном.
     fn show_offscreen(ctx: &egui::Context, state: &mut Connect, settings: &Settings) -> (Vec<ConnectAction>, Texts) {
         let mut actions = Vec::new();
         // Прогревочный кадр: раскладывает виджеты, по нему находим, куда целиться мышью.
         let mut frame_texts = draw_frame(ctx, state, settings, vec![], &mut Vec::new());
         let dialog_was_open = state.create.is_some();
         if !dialog_was_open {
-            for label in ["Войти", "Создать сервер"] {
-                let Some((_, pos, size)) = frame_texts.iter().find(|(t, _, _)| t == label) else {
-                    continue;
-                };
+            if let Some((_, pos, size)) = frame_texts.iter().find(|(t, _, _)| t == "Создать сервер") {
                 let pos = *pos + *size * 0.5;
                 let press = egui::Event::PointerButton {
                     pos,
@@ -464,7 +372,7 @@ mod tests {
                     modifiers: egui::Modifiers::default(),
                 };
                 draw_frame(ctx, state, settings, vec![press], &mut Vec::new());
-                frame_texts = draw_frame(ctx, state, settings, vec![release], &mut actions);
+                draw_frame(ctx, state, settings, vec![release], &mut actions);
             }
         }
         // Тексты — из кадра после sizing-passа модала.
@@ -512,92 +420,30 @@ mod tests {
         }
     }
 
-    /// Приводит проверку ссылки к заданному результату тем же путём, что и экран.
-    fn checked(mut state: Connect, result: &Result<ServerInfo, ApiError>) -> Connect {
-        state.link_text = URL.into();
-        state.check.on_edit(URL, Instant::now());
-        if state.check.state() == LinkState::Unreadable {
-            return state; // нечитаемая ссылка без запроса
-        }
-        let link = state
-            .check
-            .due(Instant::now() + Duration::from_millis(400))
-            .expect("ссылка должна уйти в проверку");
-        state.check.set_result(&link, result);
-        state
-    }
-
     #[test]
-    fn link_states_name_themselves_under_the_field() {
+    fn typed_link_shows_the_disabled_status() {
         let ctx = egui::Context::default();
         let settings = Settings::default();
+        // Непустой ввод — честный отказ под полем (спека У2, раздел 7).
         let mut state = connect();
         state.link_text = URL.into();
-        state.check.on_edit(URL, Instant::now());
-        let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
-        assert!(
-            texts.iter().any(|(t, _)| t == "Проверяем ссылку…"),
-            "Checking — «Проверяем ссылку…» не показан"
-        );
-        for (result, expected) in [
-            (
-                Err(ApiError::InvalidLink),
-                "Ссылка неверна. Попросите её у участников сервера.",
-            ),
-            (Err(ApiError::ServerUnavailable), "Сервер недоступен"),
-            (Err(ApiError::BadResponse), "Сервер недоступен"),
-        ] {
-            let mut state = checked(connect(), &result);
-            let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
-            assert!(texts.iter().any(|(t, _)| t == expected), "{expected:?} не показан");
-        }
-        let mut state = checked(connect(), &Ok(server("Штаб")));
-        let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
-        assert!(
-            texts.iter().any(|(t, _)| t == "Штаб"),
-            "Valid — имя сервера не показано"
-        );
-        let mut state = connect();
-        state.link_text = "не ссылка".into();
-        state.check.on_edit("не ссылка", Instant::now());
+        state.check.on_edit(URL);
         let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
         assert!(
             texts
                 .iter()
-                .any(|(t, _)| t == "Не получилось прочитать ссылку. Вставьте ссылку, которую вам прислали."),
-            "Unreadable — отказ не показан"
+                .any(|(t, _)| t == "Вход по ссылке выключен: серверы теперь выдаёт администратор."),
+            "честный отказ не показан под полем"
         );
-    }
-
-    #[test]
-    fn join_needs_a_valid_link_and_a_name() {
-        let ctx = egui::Context::default();
-        let settings = Settings::default();
+        // Пустое поле ничего не рисует: отказ появляется только на ввод.
         let mut state = connect();
-        // Проверка не удалась: «Войти» не даёт действия.
-        state.link_text = URL.into();
-        state.check.on_edit(URL, Instant::now());
-        let link = state.check.due(Instant::now() + Duration::from_millis(400)).unwrap();
-        state.check.set_result(&link, &Err(ApiError::InvalidLink));
-        let (actions, _) = show_offscreen(&ctx, &mut state, &settings);
+        let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
         assert!(
-            !actions.iter().any(|a| matches!(a, ConnectAction::Join { .. })),
-            "после отказа «Войти» не срабатывает"
+            !texts
+                .iter()
+                .any(|(t, _)| t == "Вход по ссылке выключен: серверы теперь выдаёт администратор."),
+            "пустое поле не должно показывать отказ"
         );
-        // Проверка удалась: «Войти» срабатывает и несёт имя, ссылку и сведения о сервере.
-        state.name = "Дима".into();
-        state.check.on_edit(URL, Instant::now());
-        let link = state.check.due(Instant::now() + Duration::from_millis(400)).unwrap();
-        state.check.set_result(&link, &Ok(server("Штаб")));
-        let (actions, _) = show_offscreen(&ctx, &mut state, &settings);
-        let Some(ConnectAction::Join { name, link, info }) =
-            actions.iter().find(|a| matches!(a, ConnectAction::Join { .. }))
-        else {
-            panic!("после успеха «Войти» срабатывает");
-        };
-        assert_eq!(name, "Дима");
-        assert_eq!(link.url(), URL);
-        assert_eq!(info.server.name, "Штаб");
     }
 
     #[test]
