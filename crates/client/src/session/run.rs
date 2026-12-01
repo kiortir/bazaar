@@ -364,7 +364,15 @@ pub(crate) async fn run(
             } else {
                 match mic_action($on, published.is_some(), tract.is_some(), mic_muted) {
                     MicAction::Idle => {
-                        send_microphone!();
+                        // Работник ещё несёт публикацию, глушить нечего: команда
+                        // «выключить» доедет с исходом — слитый приказ поставит заглушку
+                        // по живой публикации. Мгновенного факта в этом окне нет —
+                        // он придёт по исходу работника или слива очереди.
+                        if mic_busy && published.is_none() {
+                            mic_queued = Some($on);
+                        } else {
+                            send_microphone!();
+                        }
                     }
                     MicAction::Unmute => {
                         // Публикация на месте: заглушка снимается мгновенно, без переговорок.
@@ -925,6 +933,9 @@ pub(crate) async fn run(
             outcome = mic_result_rx.recv() => {
                 let Some(MicOutcome { on, tract: returned_tract, sid, error }) = outcome else { continue };
                 mic_busy = false;
+                // Успех без тракта бывает только у пути `Publish`; флаг — до переноса
+                // тракта в состояние, иначе значение уже переехало.
+                let tract_came_back = returned_tract.is_some();
                 if let Some(new_tract) = returned_tract {
                     tract = Some(new_tract);
                 }
@@ -941,6 +952,28 @@ pub(crate) async fn run(
                     send_microphone!();
                     // Форс-откат оптимистичной строки: дифф увидел бы «без изменений»
                     // и не вернул бы её к истине.
+                    send_participants_now!();
+                } else if !tract_came_back
+                    && tract.is_none()
+                    && let Some(sid) = sid
+                {
+                    // Публикация доехала, но её источник — тёплый тракт — умер в полёте
+                    // (успех без тракта бывает только у пути `Publish`): в эфире остался
+                    // бы мёртвый трек, тишина при «включённой» кнопке. Снимаем публикацию
+                    // в стороне и считаем исход отказом: следующее включение стартует заново.
+                    let lp = room.local_participant();
+                    tokio::spawn(async move {
+                        if let Err(e) = lp.unpublish_track(&sid).await {
+                            log::warn!("аварийное снятие микрофона: {e}");
+                        }
+                    });
+                    let verb = if on { "включить" } else { "выключить" };
+                    let _ = tx.send(UiEvent::Notice(format!(
+                        "Не удалось {verb} микрофон: источник микрофона прервался во время публикации"
+                    )));
+                    // Кнопке — факт «выключено»: живого опубликованного микрофона нет.
+                    let _ = tx.send(UiEvent::Microphone { on: false, pending: false });
+                    // Форс-откат оптимистичной строки — как в ветке ошибки.
                     send_participants_now!();
                 } else if let Some(sid) = sid {
                     // Факт заглушки читаем из публикации: работник ставил её по приказу.
@@ -968,6 +1001,9 @@ pub(crate) async fn run(
                 if let Some(queued) = mic_queued.take() {
                     apply_microphone!(queued);
                 }
+                // Строки участников — после слива очереди: слитый Mute/Unmute передвигает
+                // заглушку уже после строк исхода; без изменений дифф-макрос — no-op.
+                send_participants!();
             }
             error = tract_failed_rx.recv() => {
                 let Some(error) = error else {
