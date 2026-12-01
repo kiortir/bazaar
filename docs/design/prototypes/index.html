@@ -14,7 +14,7 @@
   --ivory:#F2F0EB; --ink:#15161A;
   --speak:#3DD68C; --live:#5BAAF2; --rec:#FF5D57;
   --live-t:rgba(91,170,242,.16); --rec-t:rgba(255,93,87,.15);
-  --av1:#D9A5A0; --av2:#A7BFE0; --av3:#B9A6D6; --av4:#9FC9B4;
+  --av1:#D9A5A0; --av2:#A7BFE0; --av3:#B9A6D6; --av4:#9FC9B4; --av5:#D8C08A;
   --font:"Golos Text","Segoe UI Variable Text","Segoe UI Variable","Segoe UI",system-ui,sans-serif;
 }
 *{box-sizing:border-box}
@@ -100,10 +100,9 @@ select{height:32px;padding:0 8px;border-radius:6px;border:1px solid var(--line-2
 .c-actions{display:flex;align-items:center;gap:10px;margin-top:28px}
 .c-foot{display:flex;align-items:center;gap:10px;color:var(--t3);font-size:13px}
 .c-foot .ic{width:16px;height:16px;color:var(--t2)}
-/* экран входа — «Ваши серверы» и «Добавить сервер», окно 760×600 */
+/* экраны входа — «Вход» и «Ваши серверы», окно 760×600 */
 .retry{height:20px;margin-left:2px;padding:0 6px;border-radius:6px;font-weight:500;text-decoration:underline;text-underline-offset:3px;text-decoration-color:rgba(242,240,235,.45)}
 .retry:hover{background:rgba(255,255,255,.08);text-decoration-color:currentColor}
-.hint.dlg-status{margin-top:16px}
 .hint.wait{color:var(--t3)}
 .hint .spin{width:13px;height:13px;border-width:1.5px}
 .c-servers{margin-top:22px}
@@ -113,12 +112,17 @@ select{height:32px;padding:0 8px;border-radius:6px;border:1px solid var(--line-2
 .srv-open{display:flex;align-items:center;gap:10px;flex:1;min-width:0;height:100%;text-align:left;font-weight:500}
 .srv-open .sicon{width:26px;height:26px;font-size:13px}
 .srv-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.srv-forget{height:26px;padding:0 8px;border-radius:6px;font-size:13px;color:var(--t3);flex:none}
-.srv-forget:hover{background:var(--rec-t);color:#FF9A96}
 .srv-empty{display:grid;place-items:center;min-height:132px;padding:16px;border:1px dashed var(--line-2);border-radius:10px;color:var(--t3);font-size:13px;text-align:center}
-.c-actions.tight{margin-top:16px}
-.btn.ghost{margin-left:auto;background:none;border-color:transparent;color:var(--t2)}
-.btn.ghost:hover{background:rgba(255,255,255,.07);border-color:transparent;color:var(--t1)}
+.c-self{display:flex;align-items:center;gap:10px;width:100%;margin-top:18px;padding:12px 2px 0;border-top:1px solid var(--line)}
+.c-self .avatar{width:32px;height:32px;font-size:12px}
+.c-self .btn{margin-left:auto}
+.mem-list{width:min(440px,100%);margin-top:8px;text-align:left;display:flex;flex-direction:column;gap:2px}
+.mem{display:flex;align-items:center;gap:12px;height:44px;padding:0 10px;border-radius:8px}
+.mem.dim{opacity:.45}
+.mem .avatar{width:40px;height:40px;font-size:14px}
+.mem-name{flex:1;min-width:0;font-weight:500;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mem-in{color:var(--speak);font-size:12px;font-weight:500;flex:none}
+.mem-head{margin-top:26px;color:var(--t2);font-size:13px;font-weight:600}
 .btn.danger{color:#FF9A96}
 .btn.danger:hover{background:var(--rec-t);border-color:rgba(255,93,87,.45)}
 .pt-group>.pt-sub{margin-left:16px}
@@ -193,8 +197,6 @@ button.tsub:hover{text-decoration:underline}
 .screen{width:min(100cqw,calc(100cqh * var(--arn)));aspect-ratio:var(--arn);margin:0 auto;border-radius:8px;overflow:hidden;box-shadow:0 0 0 1px rgba(255,255,255,.1),0 24px 56px rgba(0,0,0,.45)}
 .fit{width:100%;height:100%;overflow:hidden}
 .lobby{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center}
-.l-avs{display:flex;gap:14px;margin-bottom:22px}
-.l-avs .avatar{--gap:var(--main);width:56px;height:56px;font-size:18px}
 .lobby h1{font-size:32px;font-weight:600;line-height:1.15;letter-spacing:-.01em}
 .lobby .lead{margin-top:6px}
 .lobby .lead .live{color:var(--live);font-weight:500}
@@ -251,10 +253,6 @@ button.tsub:hover{text-decoration:underline}
 .pd-menu-item{justify-content:flex-start;gap:10px;height:38px;font-size:14px}
 .pd-menu-item .ic{width:16px;height:16px;color:var(--t2)}
 .pd-menu-item.danger{color:#FF9A96}
-.pop-name{width:280px;padding:8px}
-.pd-field input{width:100%;height:38px;padding:0 12px;border-radius:8px;border:1px solid var(--line-2);background:var(--field);outline:none}
-.pd-field input:focus{border-color:var(--ivory)}
-.pd-actions{display:flex;justify-content:flex-end;gap:8px;padding:10px 2px 2px}
 .back{position:absolute;inset:0;pointer-events:auto;background:rgba(8,9,10,.62);display:grid;place-items:center;animation:fade .15s ease-out}
 .dialog{width:660px;max-height:100%;overflow:auto;background:var(--raised);border:1px solid var(--line-2);border-radius:16px;box-shadow:0 30px 80px rgba(0,0,0,.6);padding:20px}
 .dialog.narrow{width:460px}
@@ -270,6 +268,9 @@ button.tsub:hover{text-decoration:underline}
 .dlg-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:22px}
 .dlg-field{margin-top:16px}
 .dlg-field small{display:block;margin-top:6px;color:var(--t3);font-size:13px}
+.dlg-note{margin:8px 0 0;color:var(--t3);font-size:12px}
+.dlg-row{display:flex;margin-top:10px}
+.pgroup + .dlg-field{margin-top:0}
 .toasts{position:absolute;left:16px;bottom:98px;display:flex;flex-direction:column;gap:8px}
 .toast{pointer-events:auto;max-width:420px;background:var(--raised);border:1px solid var(--line-2);border-radius:12px;padding:10px 14px;box-shadow:0 14px 36px rgba(0,0,0,.5);animation:fade .18s ease-out}
 
@@ -327,9 +328,6 @@ button.tsub:hover{text-decoration:underline}
   <path d="m6 9 6 6 6-6" />
 </symbol><symbol id="i-circle" viewBox="0 0 24 24">
   <circle cx="12" cy="12" r="10" />
-</symbol><symbol id="i-link" viewBox="0 0 24 24">
-  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
 </symbol><symbol id="i-lock" viewBox="0 0 24 24">
   <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
   <path d="M7 11V7a5 5 0 0 1 10 0v4" />
@@ -367,11 +365,16 @@ button.tsub:hover{text-decoration:underline}
   <rect width="20" height="14" x="2" y="3" rx="2" />
   <path d="M12 17v4" />
   <path d="M8 21h8" />
-</symbol><symbol id="i-plus" viewBox="0 0 24 24">
-  <path d="M5 12h14" />
-  <path d="M12 5v14" />
+</symbol><symbol id="i-server" viewBox="0 0 24 24">
+  <rect width="20" height="8" x="2" y="2" rx="2" ry="2" />
+  <rect width="20" height="8" x="2" y="14" rx="2" ry="2" />
+  <line x1="6" x2="6.01" y1="6" y2="6" />
+  <line x1="6" x2="6.01" y1="18" y2="18" />
 </symbol><symbol id="i-square" viewBox="0 0 24 24">
   <rect width="18" height="18" x="3" y="3" rx="2" />
+</symbol><symbol id="i-user" viewBox="0 0 24 24">
+  <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+  <circle cx="12" cy="7" r="4" />
 </symbol><symbol id="i-users" viewBox="0 0 24 24">
   <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
   <circle cx="9" cy="7" r="4" />
@@ -390,10 +393,12 @@ button.tsub:hover{text-decoration:underline}
 (() => {
   const $ = (s, r = document) => r.querySelector(s);
   const win = document.getElementById('win');
-  const NAV = [['servers', 'Ваши серверы'], ['connect', 'Добавить сервер'], ['lobby', 'Сервер: лобби'], ['room', 'Сервер: в комнате']];
+  const NAV = [['login', 'Вход'], ['servers', 'Ваши серверы'], ['lobby', 'Сервер: лобби'], ['room', 'Сервер: в комнате']];
   const FLAGS = [['anna', 'Анна показывает'], ['boris', 'Борис показывает'], ['veraRec', 'Вера пишет'], ['micOff', 'Микрофон выключен'], ['nsOff', 'Шумоподавление выкл'], ['reconnect', 'Переподключение'], ['reenter', 'Входит в комнату заново'], ['preview', 'Поповер превью'], ['sim', 'Кто-то говорит']];
-  // состояния экранов входа — та же схема, в адресе идут после FLAGS
-  const LOGIN = [['badLink', 'Ссылка неверна'], ['unreadable', 'Ссылка не читается'], ['noServer', 'Сервер недоступен'], ['checking', 'Проверка ссылки'], ['firstRun', 'Первый запуск'], ['manyServers', 'Много серверов'], ['forgetAsk', 'Забыть: вопрос'], ['create', 'Диалог «Создать сервер»'], ['createBadSecret', 'Неверный секрет'], ['createBadName', 'Пустое имя'], ['createNoServer', 'Сервис недоступен']];
+  const LOBBY_F = [['sharing', 'Анна показывает']];
+  // состояния экранов входа — та же схема, в адресе идут после экрана
+  const LOGIN_F = [['firstRun', 'Первый запуск'], ['checking', 'Подключаемся'], ['badLogin', 'Неверный логин'], ['noServer', 'Сервер недоступен']];
+  const SRV_F = [['loading', 'Получаем список'], ['noServer', 'Сервер недоступен'], ['empty', 'Серверов нет']];
   const SERVERS = [
     { id: 'shtab', name: 'Штаб' },
     { id: 'kladovka', name: 'Кладовка' },
@@ -403,17 +408,17 @@ button.tsub:hover{text-decoration:underline}
     { id: 'test', name: 'Тест' },
     { id: 'archive', name: 'Архив' },
   ];
-  const LINK = 'https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq';
-  const LINK_RE = /^https?:\/\/[^/#?]+\/j#s=[A-Za-z0-9_-]{22}$/;
-  const LINK_STATES = ['checking', 'unreadable', 'badLink', 'noServer'];
-  const CREATE_ERR = ['createBadSecret', 'createBadName', 'createNoServer'];
+  const SERVICE = 'https://<service-domain>';
   const P = {
-    me: { id: 'me', name: 'Дима', gen: 'Димы', av: 'var(--av4)' },
-    anna: { id: 'anna', name: 'Анна', gen: 'Анны', av: 'var(--av1)' },
-    boris: { id: 'boris', name: 'Борис', gen: 'Бориса', av: 'var(--av2)' },
-    vera: { id: 'vera', name: 'Вера', gen: 'Веры', av: 'var(--av3)' },
+    me: { id: 'me', name: 'Дима', login: 'dima', gen: 'Димы', av: 'var(--av4)' },
+    anna: { id: 'anna', name: 'Анна', login: 'anna', gen: 'Анны', av: 'var(--av1)' },
+    boris: { id: 'boris', name: 'Борис', login: 'boris', gen: 'Бориса', av: 'var(--av2)' },
+    vera: { id: 'vera', name: 'Вера', login: 'vera', gen: 'Веры', av: 'var(--av3)' },
+    oleg: { id: 'oleg', name: 'Олег', login: 'oleg', gen: 'Олега', av: 'var(--av5)' },
   };
   const OTHERS = ['anna', 'boris', 'vera'];
+  // состав сервера: постоянный, включая офлайн; порядок — по отображаемому имени алфавитно
+  const ROSTER = ['anna', 'boris', 'vera', 'me', 'oleg'];
   const SRC = {
     anna: { label: 'Монитор 1', mock: 'doc', bw: 640, bh: 360, w: 1920, h: 1080 },
     boris: { label: 'Окно «Code»', mock: 'code', bw: 640, bh: 360, w: 2560, h: 1440 },
@@ -430,15 +435,14 @@ button.tsub:hover{text-decoration:underline}
   const OUTS = ['По умолчанию — Наушники', 'Динамики (Realtek)'];
 
   const S = {
-    screen: 'servers', view: 'lobby', peopleOpen: true,
+    screen: 'login', view: 'lobby', peopleOpen: true,
     anna: false, boris: false, veraRec: false, micOff: false, nsOff: false, reconnect: false, reenter: false, sim: true, preview: false,
-    link: LINK, checking: false, unreadable: false, badLink: false, noServer: false,
-    firstRun: false, manyServers: false, enterWhenChecked: false,
-    forgetAsk: false, forgetId: null, create: false, createBadSecret: false, createBadName: false, createNoServer: false,
-    newName: '', newSecret: 'kiotalk-organizer-secret', newUrl: 'https://<service-domain>',
-    server: SERVERS[0], servers: SERVERS.slice(0, 2),
+    sharing: false,
+    service: SERVICE, login: '', password: '', firstRun: false, checking: false, badLogin: false, noServer: false,
+    loading: false, empty: false,
+    server: SERVERS[0], servers: SERVERS.slice(0, 3),
     meShare: null, meRecAt: 0, watching: null,
-    picker: false, pick: null, micPop: false, serverMenu: false, nameOpen: false,
+    picker: false, pick: null, micPop: false, menuServer: false, popUser: false, profile: false, leaveAsk: false,
     micDev: 0, outDev: 0, zoom: 1,
   };
   const speaking = new Set(['anna']);
@@ -483,78 +487,81 @@ button.tsub:hover{text-decoration:underline}
     });
   }
 
-  // ---------- окно входа ----------
+  // ---------- окна входа ----------
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
-  const linkErr = () => S.unreadable || S.badLink || S.noServer;
-  const hintTone = () => (S.checking ? 'wait' : linkErr() ? 'err' : '');
-  // «Войти» опирается на последний успешный результат проверки
-  const canEnter = () => !!S.link.trim() && !linkErr();
-  function linkHintHTML() {
-    if (S.checking) return '<span class="spin"></span>Проверяем ссылку…';
-    if (S.unreadable) return `${ic('x')} Не получилось прочитать ссылку. Вставьте ссылку, которую вам прислали.`;
-    if (S.badLink) return `${ic('x')} Ссылка неверна. Попросите её у участников сервера.`;
-    if (S.noServer) return `${ic('x')} Сервер недоступен<button class="retry" type="button" data-act="retry">Повторить</button>`;
-    return S.link.trim() ? `${ic('check')} Сервер «${SERVERS[0].name}»` : '';
-  }
-  function refreshHint() {
-    const h = $('#linkHint');
-    if (!h) return;
-    h.innerHTML = linkHintHTML();
-    h.className = `hint ${hintTone()}`;
-    $('#cform [type=submit]').disabled = !canEnter();
-  }
-  // «Ваши серверы»: список запомненных серверов и кнопка добавления.
-  // Отказ запуска по первому серверу или клика по строке — строкой под списком.
-  function listHintHTML() {
-    if (S.badLink) return `${ic('x')} Ссылка неверна. Попросите её у участников сервера.`;
-    if (S.noServer) return `${ic('x')} Сервер недоступен<button class="retry" type="button" data-act="retry">Повторить</button>`;
+  const loginErr = () => S.badLogin || S.noServer;
+  const loginTone = () => (S.checking ? 'wait' : loginErr() ? 'err' : '');
+  // «Войти» доступна, когда все три поля заполнены и проверка не идёт
+  const canLogin = () => !!S.service.trim() && !!S.login.trim() && !!S.password.trim() && !S.checking && !loginErr();
+  function loginHintHTML() {
+    if (S.checking) return '<span class="spin"></span>Подключаемся…';
+    if (S.badLogin) return `${ic('x')} Неверный логин или пароль`;
+    if (S.noServer) return `${ic('x')} Сервер недоступен<button class="retry" type="button" data-act="retryLogin">Повторить</button>`;
     return '';
   }
-  function serverRowHTML(s) {
-    return `<div class="srv"><button class="srv-open" data-act="openServer" data-id="${s.id}"><span class="sicon">${esc(s.name[0])}</span><span class="srv-name">${esc(s.name)}</span></button><button class="srv-forget" data-act="askForget" data-id="${s.id}">Забыть</button></div>`;
+  function refreshLoginHint() {
+    const h = $('#loginHint');
+    if (!h) return;
+    h.innerHTML = loginHintHTML();
+    h.className = `hint ${loginTone()}`;
+    $('#lform [type=submit]').disabled = !canLogin();
   }
-  function serversHTML() {
+  // «Вход»: адрес сервиса запомнен, логин и пароль учётной записи
+  function loginHTML() {
     return `<div class="wbody"><div class="connect">
-      <div class="c-form">
+      <form class="c-form" id="lform">
         <span class="mark lg"></span>
-        <h1>Ваши серверы</h1>
-        <div class="c-servers">${S.servers.length ? `<div class="srv-list">${S.servers.map(serverRowHTML).join('')}</div>` : '<div class="srv-empty">Здесь появятся серверы, на которые вы входили.</div>'}</div>
-        <p class="hint ${S.badLink || S.noServer ? 'err' : ''}" id="listHint">${listHintHTML()}</p>
-        <div class="c-actions tight"><button class="btn primary lg" data-act="addServer">${ic('plus')}<span>Добавить сервер</span></button></div>
-      </div>
-      <p class="c-foot">${ic('lock')} Разговоры и экран шифруются на устройствах участников. Сервер их не видит.</p>
-    </div><div class="overlay" id="ov"></div></div>`;
-  }
-  function createDialogHTML() {
-    const err = (on, text) => `<p class="hint ${on ? 'err' : ''}">${on ? `${ic('x')} ${text}` : ''}</p>`;
-    return `<div class="back" data-act="close"><form class="dialog narrow" id="cform-create" role="dialog" aria-label="Создать сервер"><h2>Создать сервер</h2><p class="lead">Ссылку на новый сервер вы возьмёте в меню сервера — «Пригласить по ссылке».</p>
-      <div class="dlg-field"><label class="f-label" for="srv-name">Имя сервера</label><div class="field"><input id="srv-name" value="${esc(S.newName)}" maxlength="64" placeholder="Например, Штаб"></div>${err(S.createBadName, 'Введите имя сервера')}</div>
-      <div class="dlg-field"><label class="f-label" for="srv-secret">Секрет организатора</label><div class="field"><input id="srv-secret" type="password" value="${esc(S.newSecret)}" autocomplete="off"></div>${err(S.createBadSecret, 'Неверный секрет организатора')}</div>
-      <div class="dlg-field"><label class="f-label" for="srv-url">Адрес сервера</label><div class="field"><input id="srv-url" value="${esc(S.newUrl)}" spellcheck="false" autocomplete="off"></div></div>
-      ${S.createNoServer ? `<p class="hint err dlg-status">${ic('x')} Сервер недоступен<button class="retry" type="button" data-act="retryCreate">Повторить</button></p>` : ''}
-      <div class="dlg-actions"><button class="btn" type="button" data-act="close">Отмена</button><button class="btn primary" type="submit">Создать</button></div></form></div>`;
-  }
-  // «Добавить сервер»: ссылка и имя; создание сервера — здесь же
-  function connectHTML() {
-    const link = `<div class="c-row"><label class="f-label" for="link">Ссылка на сервер</label><div class="field"><input id="link" value="${esc(S.link)}" spellcheck="false" autocomplete="off"></div><p class="hint ${hintTone()}" id="linkHint">${linkHintHTML()}</p></div>`;
-    const name = `<div class="c-row"><label class="f-label" for="name">Ваше имя</label><div class="field"><input id="name" value="${esc(P.me.name)}" maxlength="64"></div><p class="hint">Так вас видят остальные.</p></div>`;
-    const actions = `<div class="c-actions"><button class="btn primary" type="submit" ${canEnter() ? '' : 'disabled'}>Войти</button><button class="btn" type="button" data-act="create">${ic('plus')}<span>Создать сервер</span></button><button class="btn ghost" type="button" data-act="back">Назад</button></div>`;
-    return `<div class="wbody"><div class="connect">
-      <form class="c-form" id="cform">
-        <span class="mark lg"></span>
-        <h1>Добавить сервер</h1>
-        <p class="lead">Вставьте ссылку на сервер. Её присылает любой участник.</p>
-        ${link}${name}${actions}
+        <h1>Вход</h1>
+        <div class="c-row"><label class="f-label" for="service">Адрес сервиса</label><div class="field"><input id="service" value="${esc(S.service)}" placeholder="Например, talk.example.com" spellcheck="false" autocomplete="off"></div></div>
+        <div class="c-row"><label class="f-label" for="login">Логин</label><div class="field"><input id="login" value="${esc(S.login)}" autocomplete="off"></div></div>
+        <div class="c-row"><label class="f-label" for="password">Пароль</label><div class="field"><input id="password" type="password" value="${esc(S.password)}"></div></div>
+        <p class="hint ${loginTone()}" id="loginHint">${loginHintHTML()}</p>
+        <div class="c-actions"><button class="btn primary lg" type="submit" ${canLogin() ? '' : 'disabled'}>Войти</button></div>
       </form>
       <p class="c-foot">${ic('lock')} Разговоры и экран шифруются на устройствах участников. Сервер их не видит.</p>
     </div><div class="overlay" id="ov"></div></div>`;
   }
-  // вход на сервер: клик по списку, «Войти» или только что созданный сервер
+  // «Профиль»: имя и пароль — две независимые секции; ошибки сервиса — под полем своей секции
+  function profileDialogHTML() {
+    return `<div class="back" data-act="close"><div class="dialog narrow" role="dialog" aria-label="Профиль"><h2>Профиль</h2>
+      <div class="pgroup">Отображаемое имя</div>
+      <div class="dlg-field"><div class="field"><input id="pf-name" value="${esc(P.me.name)}" maxlength="64"></div></div>
+      <p class="dlg-note">Новое имя появится при следующем входе в комнату.</p>
+      <div class="dlg-row"><button class="btn sm" id="pf-save" data-act="saveProfileName" disabled>Сохранить</button></div>
+      <div class="pgroup">Смена пароля</div>
+      <div class="dlg-field"><div class="field"><input id="pf-old" type="password" placeholder="Старый пароль" autocomplete="off"></div></div>
+      <div class="dlg-field"><div class="field"><input id="pf-new" type="password" placeholder="Новый пароль" autocomplete="off"></div></div>
+      <div class="dlg-row"><button class="btn sm" id="pf-pass" data-act="changePass" disabled>Сменить пароль</button></div>
+      <div class="dlg-actions"><button class="btn" data-act="close">Закрыть</button></div></div></div>`;
+  }
+  // «Ваши серверы»: список приходит с сервиса; строка пользователя внизу
+  function listHintHTML() {
+    if (S.loading) return '<span class="spin"></span>Получаем список…';
+    if (S.noServer) return `${ic('x')} Сервер недоступен<button class="retry" type="button" data-act="retryList">Повторить</button>`;
+    return '';
+  }
+  function serverRowHTML(s) {
+    return `<div class="srv"><button class="srv-open" data-act="openServer" data-id="${s.id}"><span class="sicon">${esc(s.name[0])}</span><span class="srv-name">${esc(s.name)}</span></button></div>`;
+  }
+  function userRowHTML() {
+    return `<footer class="c-self">${avatar(P.me)}<button class="selftxt" data-pop="user" data-tip="Профиль" data-tip-down><b>${P.me.name} · @${P.me.login}</b></button><button class="btn sm" data-act="logout">Выйти</button></footer>`;
+  }
+  function serversHTML() {
+    const list = S.loading || S.noServer ? '' : S.servers.length ? `<div class="srv-list">${S.servers.map(serverRowHTML).join('')}</div>` : '<div class="srv-empty">Пока серверов нет — попросите администратора добавить вас.</div>';
+    return `<div class="wbody"><div class="connect">
+      <div class="c-form">
+        <span class="mark lg"></span>
+        <h1>Ваши серверы</h1>
+        <div class="c-servers">${list}</div>
+        <p class="hint ${S.noServer ? 'err' : S.loading ? 'wait' : ''}" id="listHint">${listHintHTML()}</p>
+        ${userRowHTML()}
+      </div>
+      <p class="c-foot">${ic('lock')} Разговоры и экран шифруются на устройствах участников. Сервер их не видит.</p>
+    </div><div class="overlay" id="ov"></div></div>`;
+  }
+  // вход на сервер: клик по строке списка; состав сохраняется
   function enterServer(s) {
-    // сервер встаёт наверх списка — новый добавляется
     S.server = s;
-    S.servers = [s, ...S.servers.filter((x) => x.id !== s.id)];
-    S.firstRun = S.manyServers = false;
     S.screen = 'app';
     S.view = 'lobby';
   }
@@ -572,7 +579,7 @@ button.tsub:hover{text-decoration:underline}
         <div class="room ${S.view === 'room' ? 'active' : ''}">${ic('volume-2')}<b>Default</b><span class="rflags">${anyShare ? ic('monitor-up') : ''}${anyRec ? '<i class="recdot"></i>' : ''}</span></div>
         <div class="inroom">${ids.map((id) => `<div class="minirow" data-pid="${id}">${avatar(P[id])}<span class="mname">${P[id].name}${me(id)}</span>${micOff(id) ? ic('mic-off') : ''}</div>`).join('')}</div>
       </div>
-      <footer class="selfbar">${avatar(P.me)}<button class="selftxt" data-pop="name" data-tip="Изменить имя" data-tip-down><b>${P.me.name}</b><small class="${off ? 'off' : ''}">${status}</small></button></footer>
+      <footer class="selfbar">${avatar(P.me)}<button class="selftxt" data-pop="user" data-tip="Профиль" data-tip-down><b>${P.me.name}</b><small class="${off ? 'off' : ''}">${status}</small></button></footer>
     </aside>`;
   }
 
@@ -620,15 +627,22 @@ button.tsub:hover{text-decoration:underline}
   }
 
   function lobbyHTML() {
-    const n = OTHERS.length;
-    const sharer = OTHERS.find(shareOf);
+    const inRoom = inRoomIds();
+    const n = inRoom.length;
+    const sharer = S.sharing ? P.anna : null;
     const who = n ? `В комнате ${n} ${plural(n, 'человек', 'человека', 'человек')}` : 'В комнате пока никого нет';
+    // состав постоянный: кто в комнате — помечен, остальные приглушённые
+    const roster = ROSTER.map((id) => {
+      const here = inRoom.includes(id);
+      return `<div class="mem ${here ? '' : 'dim'}">${avatar(P[id])}<span class="mem-name">${P[id].name}${me(id)}</span>${here ? '<span class="mem-in">в комнате</span>' : ''}</div>`;
+    }).join('');
     return `<div class="lobby">
-      <div class="l-avs">${OTHERS.map((id) => avatar(P[id])).join('')}</div>
       <h1>Default</h1>
-      <p class="lead">${who}${sharer ? `. <span class="live">${P[sharer].name} показывает экран</span>` : '.'}</p>
+      <p class="lead">${who}${sharer ? `. <span class="live">${sharer.name} показывает экран</span>` : '.'}</p>
       <button class="btn primary lg" data-act="join">${ic('volume-2')} Присоединиться</button>
       <div class="l-dev"><label>Микрофон<select data-dev-sel="mic">${MICS.map((m, i) => `<option ${i === S.micDev ? 'selected' : ''}>${m}</option>`).join('')}</select></label><label>Выход<select data-dev-sel="out">${OUTS.map((m, i) => `<option ${i === S.outDev ? 'selected' : ''}>${m}</option>`).join('')}</select></label><span class="meter" data-tip="Уровень сигнала микрофона" data-tip-down><i></i></span></div>
+      <div class="mem-head">Состав · ${ROSTER.length} ${plural(ROSTER.length, 'человек', 'человека', 'человек')}</div>
+      <div class="mem-list">${roster}</div>
     </div>`;
   }
 
@@ -653,12 +667,11 @@ button.tsub:hover{text-decoration:underline}
       return `<div class="back" data-act="close"><div class="dialog" role="dialog" aria-label="Что показать"><h2>Что показать</h2><p class="lead">Участники увидят только выбранный экран или окно.</p>${PICK.map(([group, items], gi) => `<div class="pgroup">${group}</div><div class="prow2">${items.map((it, i) => `<button class="pick ${S.pick === it ? 'on' : ''}" data-pick="${gi}:${i}" aria-pressed="${S.pick === it}">${thumb(it)}<small>${it.label}</small></button>`).join('')}</div>`).join('')}<div class="dlg-actions"><button class="btn" data-act="close">Отмена</button><button class="btn primary" data-act="pick-ok" ${S.pick ? '' : 'disabled'}>Показывать</button></div></div></div>`;
     }
 
-    // «Забыть» в списке серверов спрашивает подтверждение: сервис не вернёт ссылку
-    if (S.forgetAsk) {
-      const s = S.servers.find((x) => x.id === S.forgetId);
-      if (s) return `<div class="back" data-act="close"><div class="dialog narrow" role="dialog" aria-label="Забыть сервер"><h2>Забыть сервер «${esc(s.name)}»?</h2><p class="lead">Сервис не вернёт ссылку на него — её придётся попросить у участников сервера.</p><div class="dlg-actions"><button class="btn" data-act="close">Отмена</button><button class="btn danger" data-act="forgetOk">Забыть</button></div></div></div>`;
+    // «Покинуть сервер» спрашивает подтверждение: обратно вернёт только администратор
+    if (S.leaveAsk) {
+      return `<div class="back" data-act="close"><div class="dialog narrow" role="dialog" aria-label="Покинуть сервер"><h2>Покинуть сервер?</h2><p class="lead">Вы выйдете из состава «${esc(S.server.name)}». Обратно вас сможет вернуть только администратор.</p><div class="dlg-actions"><button class="btn" data-act="close">Отмена</button><button class="btn danger" data-act="leaveOk">Покинуть сервер</button></div></div></div>`;
     }
-    if (S.create) return createDialogHTML();
+    if (S.profile) return profileDialogHTML();
     // запись, закрытая возвратом в комнату, — тост стоит, пока открыто состояние
     if (S.reenter && S.screen === 'app') return `<div class="toasts"><div class="toast">${recToast()}</div></div>`;
 
@@ -695,20 +708,19 @@ button.tsub:hover{text-decoration:underline}
   function openServerMenu() {
     const anchor = $('[data-pop="server"]');
     if (!anchor) return;
-    showPop(`<button class="pd-item pd-menu-item" data-act="invite">${ic('link')}<span>Пригласить по ссылке</span></button><button class="pd-item pd-menu-item danger" data-act="leaveServer">${ic('log-out')}<span>Выйти с сервера</span></button>`, 'pop-menu', (pop) => {
+    showPop(`<button class="pd-item pd-menu-item" data-act="toServers">${ic('server')}<span>К серверам</span></button><button class="pd-item pd-menu-item danger" data-act="askLeave">${ic('log-out')}<span>Покинуть сервер</span></button>`, 'pop-menu', (pop) => {
       const a = localRect(anchor);
       pop.style.left = `${a.left}px`;
       pop.style.top = `${a.top + a.height + 4}px`;
     });
   }
-  function openNamePop() {
-    const anchor = $('[data-pop="name"]');
+  function openUserPop() {
+    const anchor = $('[data-pop="user"]');
     if (!anchor) return;
-    showPop(`<div class="pd-sec">Имя</div><div class="pd-field"><input id="rename" value="${P.me.name}" maxlength="64"></div><div class="pd-actions"><button class="btn sm" data-act="closename">Отмена</button><button class="btn sm primary" data-act="savename">Сохранить</button></div>`, 'pop-name', (pop) => {
+    showPop(`<div class="pd-sec">${P.me.name} · @${P.me.login}</div><button class="pd-item pd-menu-item" data-act="openProfile">${ic('user')}<span>Профиль</span></button><button class="pd-item pd-menu-item danger" data-act="logout">${ic('log-out')}<span>Выйти из учётной записи</span></button>`, 'pop-menu', (pop) => {
       const a = localRect(anchor);
       pop.style.left = `${a.left}px`;
       pop.style.top = `${a.top - pop.offsetHeight - 8}px`;
-      $('#rename')?.focus();
     });
   }
   function openPreview(id) {
@@ -737,10 +749,9 @@ button.tsub:hover{text-decoration:underline}
   }
 
   // ---------- сценарий в адресе ----------
-  // #room,anna,preview — открывает нужное состояние; панель выше пишет тот же формат.
-  // #servers — «Ваши серверы», #connect — «Добавить сервер», #room,anna,preview — комната.
-  // #servers,badLink — запуск с неверной ссылкой; #connect,badLink — неверная ссылка в поле.
-  const syncServers = () => { S.servers = S.firstRun ? [] : S.manyServers ? SERVERS.slice() : SERVERS.slice(0, 2); };
+  // #login,badLogin — открывает нужное состояние; панель выше пишет тот же формат.
+  // #login и #servers — окна входа, #lobby и #room — окно сервера.
+  const syncServers = () => { S.servers = S.empty ? [] : SERVERS.slice(0, 3); };
   // папка записи называется по имени сервера
   const recToast = () => `Запись остановлена. Файлы: Документы\\Kiotalk\\2026-11-26 14.02 ${S.server.name}`;
   // переподключение не удалось — клиент входит в комнату заново: запись закрыта, показ снят, просмотр сброшен
@@ -754,7 +765,7 @@ button.tsub:hover{text-decoration:underline}
   function readHash() {
     const tokens = (location.hash || '').replace(/^#/, '').split(',').filter(Boolean);
     const first = tokens[0];
-    if (['servers', 'connect', 'lobby', 'room'].includes(first)) {
+    if (['login', 'servers', 'lobby', 'room'].includes(first)) {
       S.screen = first === 'lobby' || first === 'room' ? 'app' : first;
       S.view = first === 'room' ? 'room' : 'lobby';
     }
@@ -762,21 +773,18 @@ button.tsub:hover{text-decoration:underline}
       if (typeof S[k] === 'boolean') S[k] = true;
       if (k === 'meShare') S.meShare = PICK[0][1][0];
       if (k === 'meRec') S.meRecAt = Date.now() - 754000;
-      if (k === 'picker') S.picker = true;
-      if (k === 'micPop') S.micPop = true;
-      if (k === 'serverMenu') S.serverMenu = true;
-      if (k === 'nameOpen') S.nameOpen = true;
     }
     if (S.view === 'room' && !S.watching) S.watching = S.anna ? 'anna' : S.boris ? 'boris' : null;
     if (S.preview) { S.anna = true; S.watching = null; }
+    // «Первый запуск» из адреса: адрес сервиса ещё не запомнен
+    if (S.firstRun) S.service = '';
     stageReenter();
     syncServers();
-    if (S.forgetAsk && !S.servers.some((x) => x.id === S.forgetId)) S.forgetId = S.servers[0]?.id;
   }
   function writeHash() {
     const cur = S.screen === 'app' ? S.view : S.screen;
-    const extra = [S.meShare && 'meShare', S.meRecAt && 'meRec', S.picker && 'picker', S.micPop && 'micPop', S.serverMenu && 'serverMenu', S.nameOpen && 'nameOpen'].filter(Boolean);
-    history.replaceState(null, '', `#${[cur, ...[...FLAGS, ...LOGIN].filter(([k]) => S[k]).map(([k]) => k), ...extra].join(',')}`);
+    const extra = [S.meShare && 'meShare', S.meRecAt && 'meRec', S.picker && 'picker', S.micPop && 'micPop', S.menuServer && 'menuServer', S.popUser && 'popUser', S.profile && 'profile', S.leaveAsk && 'leaveAsk'].filter(Boolean);
+    history.replaceState(null, '', `#${[cur, ...[...FLAGS, ...LOBBY_F, ...LOGIN_F, ...SRV_F].filter(([k]) => S[k]).map(([k]) => k), ...extra].join(',')}`);
   }
 
   // ---------- отрисовка ----------
@@ -784,7 +792,7 @@ button.tsub:hover{text-decoration:underline}
     const cur = S.screen === 'app' ? S.view : S.screen;
     const chip = ([k, l]) => `<button class="chip" data-flag="${k}" aria-pressed="${!!S[k]}">${l}</button>`;
     // на экранах входа — их состояния, на сервере — состояния комнаты
-    const flags = S.screen === 'app' ? FLAGS : [FLAGS.find(([k]) => k === 'sim'), ...LOGIN];
+    const flags = S.screen === 'app' ? (S.view === 'lobby' ? [...LOBBY_F, ...FLAGS] : FLAGS) : S.screen === 'login' ? LOGIN_F : SRV_F;
     $('#nav').innerHTML = '<label>Экран</label>' + NAV.map(([k, l]) => `<button class="chip" data-nav="${k}" aria-pressed="${k === cur}">${l}</button>`).join('');
     $('#flags').innerHTML = '<label>Состояние</label>' + flags.map(chip).join('');
   }
@@ -799,21 +807,21 @@ button.tsub:hover{text-decoration:underline}
     win.style.setProperty('--ww', app ? '1280px' : '760px');
     win.style.setProperty('--wh', app ? '800px' : '600px');
     const caption = `<div class="titlebar"><span class="tb-app"><span class="mark"></span>${app ? `${S.server.name} — kiotalk` : 'kiotalk'}</span><span class="tb-btns"><span>${ic('minus')}</span><span>${ic('square')}</span><span>${ic('x')}</span></span></div>`;
-    win.innerHTML = caption + (app ? appHTML() : S.screen === 'connect' ? connectHTML() : serversHTML());
+    win.innerHTML = caption + (app ? appHTML() : S.screen === 'login' ? loginHTML() : serversHTML());
     toolbar();
     fitZoom();
     $('#ov').innerHTML = overlaysHTML();
     if (S.micPop) openMicPop();
-    if (S.serverMenu) openServerMenu();
-    if (S.nameOpen) openNamePop();
+    if (S.menuServer) openServerMenu();
+    if (S.popUser) openUserPop();
     if (S.preview) openPreview('anna');
     requestAnimationFrame(fitAll);
     writeHash();
   }
 
   // ---------- действия ----------
-  const POP = { mic: 'micPop', server: 'serverMenu', name: 'nameOpen' };
-  function closePops() { S.micPop = S.serverMenu = S.nameOpen = false; }
+  const POP = { mic: 'micPop', server: 'menuServer', user: 'popUser' };
+  function closePops() { S.micPop = S.menuServer = S.popUser = false; }
   function toggleFlag(k) {
     S[k] = !S[k];
     // правило автопереключения: новая демонстрация включается сама, если зритель ничего не смотрит
@@ -825,65 +833,69 @@ button.tsub:hover{text-decoration:underline}
       S.watching = null;
     }
     if (k === 'reenter') stageReenter();
-    // состояния строки ссылки исключают друг друга
-    if (LINK_STATES.includes(k) && S[k]) for (const o of LINK_STATES) if (o !== k) S[o] = false;
-    if (k === 'firstRun' || k === 'manyServers') {
-      if (S[k]) S[k === 'firstRun' ? 'manyServers' : 'firstRun'] = false;
-      syncServers();
-    }
-    // ошибки диалога создания показывают сам диалог
-    if (CREATE_ERR.includes(k) && S[k]) S.create = true;
-    if (k === 'create' && !S[k]) S.createBadSecret = S.createBadName = S.createNoServer = false;
+    // состояния одного экрана входа исключают друг друга
+    const grp = S.screen === 'login' ? LOGIN_F.map(([n]) => n) : S.screen === 'servers' ? SRV_F.map(([n]) => n) : [];
+    if (grp.includes(k) && S[k]) for (const o of grp) if (o !== k) S[o] = false;
+    if (k === 'firstRun') S.service = S[k] ? '' : SERVICE;
+    if (k === 'loading' || k === 'empty') syncServers();
   }
   function act(a, el) {
     switch (a) {
-      case 'login': {
-        // Enter во время проверки дожидается её результата
-        if (S.checking) { S.enterWhenChecked = true; break; }
-        if (!canEnter()) break;
-        const name = $('#name')?.value.trim();
-        if (name) P.me.name = name;
-        enterServer(SERVERS[0]);
+      // «Войти»: короткая проверка, затем «Ваши серверы»; отказы показывает стенд флагами
+      case 'loginSubmit':
+        if (!canLogin()) break;
+        S.checking = true;
+        refreshLoginHint();
+        writeHash();
+        setTimeout(() => {
+          S.checking = false;
+          if (S.badLogin || S.noServer) { render(); return; }
+          S.screen = 'servers';
+          render();
+        }, 600);
         break;
-      }
       case 'ns': S.nsOff = !S.nsOff; break;
-      case 'savename': {
-        const name = $('#rename')?.value.trim();
+      case 'openProfile': S.popUser = false; S.profile = true; break;
+      case 'saveProfileName': {
+        const name = $('#pf-name')?.value.trim();
         if (name) {
           P.me.name = name;
-          if (S.view === 'room') setTimeout(() => toast('Имя изменено. Оно вступит в силу при следующем входе в комнату'), 0);
+          setTimeout(() => toast('Имя изменено. Новое имя появится при следующем входе в комнату'), 0);
         }
-        S.nameOpen = false;
+        S.profile = false;
         break;
       }
-      case 'closename': S.nameOpen = false; break;
-      // «Выйти с сервера» возвращает к списку серверов, сервер остаётся в списке
-      case 'leaveServer':
+      case 'changePass':
+        // в прототипе сервис не отвечает отказом: тост и закрытие (перелогин — за У6)
+        S.profile = false;
+        setTimeout(() => toast('Пароль изменён'), 0);
+        break;
+      // «К серверам» — состав сохраняется
+      case 'toServers':
         S.screen = 'servers';
-        S.link = '';
-        S.checking = S.unreadable = S.badLink = S.noServer = false;
         closePops();
         break;
-      // «Назад» и повторное «Добавить сервер» сохраняют то, что уже ввели в поле ссылки
-      case 'addServer': S.screen = 'connect'; break;
-      case 'back': S.screen = 'servers'; break;
+      case 'askLeave': S.menuServer = false; S.leaveAsk = true; break;
+      case 'leaveOk':
+        S.leaveAsk = false;
+        S.servers = S.servers.filter((s) => s.id !== S.server.id);
+        S.screen = 'servers';
+        break;
+      // «Выйти из учётной записи» — без диалога: токен отзывается и стирается
+      case 'logout':
+        S.screen = 'login';
+        S.view = 'lobby';
+        S.login = '';
+        S.password = '';
+        S.badLogin = S.noServer = S.checking = false;
+        S.meShare = null;
+        S.meRecAt = 0;
+        S.watching = null;
+        closePops();
+        break;
+      case 'retryLogin': S.noServer = false; break;
+      case 'retryList': S.noServer = false; break;
       case 'openServer': { const s = S.servers.find((x) => x.id === el.dataset.id); if (s) enterServer(s); break; }
-      case 'askForget': S.forgetId = el.dataset.id; S.forgetAsk = true; break;
-      case 'forgetOk':
-        S.servers = S.servers.filter((s) => s.id !== S.forgetId);
-        S.forgetAsk = false;
-        S.firstRun = S.manyServers = false;
-        break;
-      case 'create': S.create = true; break;
-      case 'createServer':
-        // ошибки полей показаны флагами стенда; пустое имя проверяет сам прототип
-        if (!S.newName.trim()) S.createBadName = true;
-        if (CREATE_ERR.some((k) => S[k])) break;
-        S.create = false;
-        enterServer({ id: `new-${Date.now()}`, name: S.newName.trim() });
-        break;
-      case 'retry': S.noServer = false; break;
-      case 'retryCreate': S.createNoServer = false; break;
       case 'join': S.view = 'room'; break;
       case 'leave': S.view = 'lobby'; S.micPop = false; S.meShare = null; S.meRecAt = 0; S.watching = null; break;
       case 'mic': S.micOff = !S.micOff; break;
@@ -896,58 +908,39 @@ button.tsub:hover{text-decoration:underline}
           setTimeout(() => toast(recToast()), 0);
         } else S.meRecAt = Date.now();
         break;
-      case 'invite': setTimeout(() => toast('Ссылка скопирована'), 0); break;
-      case 'close': S.picker = false; closePops(); S.forgetAsk = S.create = false; break;
+      case 'close': S.picker = false; closePops(); S.profile = S.leaveAsk = false; break;
       case 'unwatch': S.watching = null; break;
       case 'people': S.peopleOpen = !S.peopleOpen; break;
     }
     render();
   }
 
-  // проверка ссылки по мере ввода: после паузы ссылка либо читается, либо нет
-  let checkT = 0;
+  // правка поля снимает ошибку входа и обновляет доступность «Войти»
   document.addEventListener('input', (e) => {
-    if (e.target.id === 'link') {
-      clearTimeout(checkT);
-      S.link = e.target.value;
-      S.checking = S.unreadable = S.badLink = S.noServer = false;
-      S.enterWhenChecked = false;
-      refreshHint();
-      if (!S.link.trim()) { writeHash(); return; }
-      S.checking = true;
-      refreshHint();
-      checkT = setTimeout(() => {
-        S.checking = false;
-        if (S.screen !== 'connect') return;
-        S.unreadable = !LINK_RE.test(S.link.trim());
-        refreshHint();
-        writeHash();
-        if (S.enterWhenChecked && !S.unreadable) act('login');
-      }, 450);
+    if (e.target.id === 'service') { S.service = e.target.value; if (S.firstRun && S.service.trim()) S.firstRun = false; }
+    if (e.target.id === 'login') S.login = e.target.value;
+    if (e.target.id === 'password') S.password = e.target.value;
+    if (['service', 'login', 'password'].includes(e.target.id)) {
+      S.badLogin = S.noServer = false;
+      refreshLoginHint();
     }
-    if (e.target.id === 'name') P.me.name = e.target.value;
-    // в диалоге создания правка поля снимает его ошибку
-    if (e.target.id.startsWith('srv-')) {
-      const [key, err] = { 'srv-name': ['newName', 'createBadName'], 'srv-secret': ['newSecret', 'createBadSecret'], 'srv-url': ['newUrl'] }[e.target.id];
-      S[key] = e.target.value;
-      if (err && S[err]) {
-        S[err] = false;
-        const h = e.target.closest('.dlg-field').querySelector('.hint');
-        h.className = 'hint';
-        h.innerHTML = '';
-      }
+    // профиль: «Сохранить» — когда имя менялось; «Сменить пароль» — поля заполнены и новый не короче 8
+    if (e.target.id === 'pf-name') { const b = $('#pf-save'); if (b) b.disabled = e.target.value.trim() === P.me.name; }
+    if (e.target.id === 'pf-old' || e.target.id === 'pf-new') {
+      const b = $('#pf-pass');
+      if (b) b.disabled = !$('#pf-old')?.value || $('#pf-new').value.length < 8;
     }
   });
   document.addEventListener('submit', (e) => {
     e.preventDefault();
-    act(e.target.id === 'cform-create' ? 'createServer' : 'login', e.target);
+    act('loginSubmit', e.target);
   });
   document.addEventListener('click', (e) => {
     const target = e.target.closest('button, [data-act]');
     if (!target) return;
     if (target.dataset.pop) { const key = POP[target.dataset.pop]; const was = S[key]; closePops(); if (!was) S[key] = true; render(); return; }
     if (!target.closest('.pop') && !target.closest('.back')) closePops();
-    if (target.dataset.nav) { closePops(); if (target.dataset.nav === 'servers' || target.dataset.nav === 'connect') S.screen = target.dataset.nav; else { S.screen = 'app'; S.view = target.dataset.nav; } render(); return; }
+    if (target.dataset.nav) { closePops(); if (target.dataset.nav === 'login' || target.dataset.nav === 'servers') S.screen = target.dataset.nav; else { S.screen = 'app'; S.view = target.dataset.nav; } render(); return; }
     if (target.dataset.flag) { toggleFlag(target.dataset.flag); render(); return; }
     if (target.dataset.pick) { const [g, i] = target.dataset.pick.split(':'); S.pick = PICK[g][1][i]; render(); return; }
     if (target.dataset.dev) { const [kind, i] = target.dataset.dev.split(':'); if (kind === 'mic') S.micDev = +i; else S.outDev = +i; render(); return; }
