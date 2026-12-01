@@ -22,7 +22,7 @@
 (развёртывание шага 6 «Сервер» на проде, <service-domain>). Удалённого
 репозитория нет — всё локальное.
 
-## Worktree: прогрев кэша
+## Worktree: прогрев и удаление
 
 Новый worktree не содержит `target/` и `webrtc-prebuilt/` (оба в .gitignore):
 без пребилда libwebrtc сборка не начнётся, а cargo начнёт её с нуля.
@@ -35,14 +35,25 @@ git-fallback в `/.worktrees/` — и до первой сборки прогр�
 junction-связи (мгновенно, без копирования и прав администратора).
 Повторный запуск безопасен.
 
+Удаление worktree — скриптом (сам сначала снимет связи, затем удалит
+worktree; это защищает кэш основной копии):
+
+    powershell -ExecutionPolicy Bypass -File scripts\wt-remove.ps1 <путь-worktree>
+
+Ключи: `-Force` — удалить, даже если есть незакоммиченные изменения;
+`-DeleteBranch` — заодно удалить ветку (безопасный `git branch -d`).
+Скрипт отказывается удалять основную рабочую копию и пути, не
+зарегистрированные как worktree.
+
 - Junction — не копия: обе стороны указывают на один каталог. Сборки основной
   копии и worktree идут по очереди (Cargo ставит файловую блокировку), а
   расхождение веток сбрасывает часть кэша другой стороне — это плата за
-  мгновенный прогрев. Полная изоляция кэша нужна редко; если понадобится —
-  `RUSTC_WRAPPER=sccache` вместо junction на `target`.
-- Снятие связи перед удалением worktree — только `cmd /c rmdir <путь>\target`
-  (не `Remove-Item -Recurse`: есть риск пройти внутрь и удалить содержимое
-  основной папки).
+  мгновенный прогрев. sccache (включён через `.cargo/config.toml`,
+  `build.rustc-wrapper`) смягчает расхождение: неизменившиеся крейты
+  собираются из общего по машине кэша компиляции.
+- Вручную связь снимается только `cmd /c rmdir <путь>\target` (не
+  `Remove-Item -Recurse`: есть риск пройти внутрь и удалить содержимое
+  основной папки); скрипт удаления делает это сам.
 
 ## Соглашения по коду
 
@@ -90,11 +101,12 @@ junction-связи (мгновенно, без копирования и пра
 ## Настройка машины
 
 - rustup (stable) + MSVC Build Tools; линкер rust-lld — часть тулчейна, отдельно не ставится.
-- Инструменты: `cargo install --locked cargo-nextest cargo-audit cargo-deny cargo-machete samply`.
+- Инструменты: `cargo install --locked cargo-nextest cargo-audit cargo-deny cargo-machete samply sccache`.
 - Docker Desktop (движок WSL2) — для приёмки E2E (`cargo nt-e2e`): установить,
   запустить один раз и дождаться зелёного статуса движка (`docker info` отвечает).
   Первый прогон приёмки сам вытянет образ livekit-server (фиксированный тег).
-- Исключения Defender (PowerShell от администратора): путь проекта, `~\.cargo`, `~\.rustup`.
+- Исключения Defender (PowerShell от администратора): путь проекта, `~\.cargo`,
+  `~\.rustup`, кэш sccache (`%LOCALAPPDATA%\Mozilla\sccache`).
 - `git config core.hooksPath .githooks` — включить pre-commit гейт.
 - `webrtc-prebuilt/` в .gitignore: скопировать с существующей машины или дать
   webrtc-sys-build скачать пребилд при первой сборке.

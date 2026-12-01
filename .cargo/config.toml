@@ -15,6 +15,13 @@ linker = "rust-lld"
 [env]
 LK_CUSTOM_WEBRTC = { value = "webrtc-prebuilt/win-x64-release", relative = true }
 
+# Общий кэш компиляции sccache: кэш по содержимому входов, поэтому одинаково
+# тёплые сборки во всех worktree и после переключений веток. Каталог кэша —
+# %LOCALAPPDATA%\Mozilla\sccache. Требует установленного sccache
+# (`cargo install --locked sccache`, см. «Настройку машины» в AGENTS.md).
+[build]
+rustc-wrapper = "sccache"
+
 # Канонические команды воркспейса — для агента и человека (гейты — conventions.md §19):
 # cargo c  — быстрая проверка сборки: check всего воркспейса, включая тесты;
 # cargo cl — clippy тем же охватом, короткий вывод;
