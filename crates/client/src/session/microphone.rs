@@ -1,6 +1,7 @@
-//! Свой микрофон на стороне сессии: публикация тракта в комнату и тап уровня
-//! для индикатора окна. «Выключение» — мгновенная заглушка публикации: трек
-//! остаётся в комнате, включение снимает заглушку тем же путём.
+//! Свой микрофон на стороне сессии: решение по приказу (`mic_action`), опции публикации
+//! и тап уровня для индикатора окна. Публикация с переговорками живёт в работнике
+//! (`mic_worker`); «выключение» — мгновенная заглушка публикации: трек остаётся
+//! в комнате, включение снимает заглушку тем же путём.
 
 use livekit::options::AudioEncoding;
 use livekit::prelude::*;
@@ -59,16 +60,6 @@ pub(crate) fn level_tap_follows(
     }
 }
 
-/// Разовый приказ микрофону: устройство, режим тракта, включённость и каналы, куда тракт
-/// и шумоподавление сообщают об отказах.
-pub(crate) struct MicSwitch<'a> {
-    pub(crate) device: Option<String>,
-    pub(crate) enhanced_noise_suppression: bool,
-    pub(crate) failures: &'a tokio::sync::mpsc::UnboundedSender<String>,
-    pub(crate) enhanced_failures: &'a tokio::sync::mpsc::UnboundedSender<String>,
-    pub(crate) on: bool,
-}
-
 /// Решение по приказу микрофона: чистая функция состояния — без `Room`, проверяется тестами.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MicAction {
@@ -101,65 +92,6 @@ pub(crate) fn mic_action(on: bool, published: bool, has_tract: bool, muted: bool
         (true, false, true, _) => MicAction::Publish,
         (true, false, false, _) => MicAction::StartAndPublish,
         (false, true, _, false) => MicAction::Mute,
-    }
-}
-
-/// Публикует трек микрофона по решению `mic_action`; заглушки (`Mute`/`Unmute`) цикл делает
-/// сам — синхронно на публикации, без этой функции. `muted` — текущая заглушка публикации:
-/// она входит в решение, пока функция жива (переезд публикации в работника — задача 5).
-/// Трек создаётся из собственного тракта (`MicTract`): встроенная обработка SDK выключена,
-/// обработка — в тракте.
-pub(crate) async fn set_microphone(
-    room: &Room,
-    tract: &mut Option<MicTract>,
-    published: &mut Option<TrackSid>,
-    muted: bool,
-    switch: MicSwitch<'_>,
-) -> Result<(), String> {
-    let MicSwitch {
-        device,
-        enhanced_noise_suppression,
-        failures,
-        enhanced_failures,
-        on,
-    } = switch;
-    match mic_action(on, published.is_some(), tract.is_some(), muted) {
-        MicAction::Idle | MicAction::Unmute | MicAction::Mute => Ok(()),
-        MicAction::Publish => {
-            let Some(existing) = tract.as_ref() else { return Ok(()) }; // недостижимо по машине состояний
-            let audio_track = LocalAudioTrack::create_audio_track("microphone", existing.rtc_source());
-            let publication = room
-                .local_participant()
-                .publish_track(LocalTrack::Audio(audio_track), microphone_publish_options())
-                .await
-                .map_err(|error| error.to_string())?;
-            *published = Some(publication.sid());
-            Ok(())
-        }
-        MicAction::StartAndPublish => {
-            let new_tract = MicTract::start(
-                device,
-                enhanced_noise_suppression,
-                failures.clone(),
-                enhanced_failures.clone(),
-            )?;
-            let audio_track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
-            match room
-                .local_participant()
-                .publish_track(LocalTrack::Audio(audio_track), microphone_publish_options())
-                .await
-            {
-                Ok(publication) => {
-                    *tract = Some(new_tract);
-                    *published = Some(publication.sid());
-                    Ok(())
-                }
-                Err(error) => {
-                    drop(new_tract);
-                    Err(error.to_string())
-                }
-            }
-        }
     }
 }
 

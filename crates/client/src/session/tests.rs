@@ -4,6 +4,7 @@ use std::{collections::HashSet, path::Path};
 use livekit::prelude::{DisconnectReason, TrackSource};
 
 use super::devices::devices_event;
+use super::mic_worker::{MicJob, MicOutcome};
 use super::microphone::{MicAction, drain_level, level_tap_follows, mic_action, microphone_publish_options};
 use super::participants::{
     codec_name, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
@@ -414,6 +415,33 @@ fn orders_repeating_the_state_change_nothing() {
 }
 
 #[test]
+fn mic_worker_job_and_outcome_carry_the_order_and_the_result() {
+    // Поверхность работника — конструируемые типы: приказ говорит, что публиковать
+    // и в каком состоянии оставить трек, исход возвращает факт в цикл. Поведение
+    // (сеть, захват) по §6 спеки не юнит-тестится.
+    let job = MicJob::StartAndPublish {
+        device: None,
+        enhanced: true,
+        on: false,
+    };
+    let MicJob::StartAndPublish { device, enhanced, on } = job else {
+        panic!("приказ StartAndPublish разбирается")
+    };
+    assert_eq!(device, None);
+    assert!(enhanced);
+    assert!(!on);
+    let outcome = MicOutcome {
+        on: true,
+        tract: None,
+        sid: None,
+        error: Some("нет тракта".to_string()),
+    };
+    assert!(outcome.on);
+    assert!(outcome.tract.is_none() && outcome.sid.is_none());
+    assert_eq!(outcome.error.as_deref(), Some("нет тракта"));
+}
+
+#[test]
 fn going_on_air_opens_the_missing_tap() {
     let (frames, tap_rx) = std::sync::mpsc::channel::<Vec<i16>>();
     let mut tap = None;
@@ -458,10 +486,6 @@ fn recording_and_share_notices_read_as_in_the_spec() {
     assert_eq!(
         recording_stopped_notice(Path::new("C:/Записи/встреча")),
         "Запись остановлена. Файлы: C:/Записи/встреча"
-    );
-    assert_eq!(
-        MICROPHONE_UNAVAILABLE,
-        "Микрофон недоступен: вы в комнате без микрофона"
     );
     assert_eq!(SOURCE_GONE_NOTICE, "Показ остановлен: источник исчез");
 }

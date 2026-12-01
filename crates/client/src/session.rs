@@ -5,6 +5,7 @@ use std::{
 
 pub(crate) mod devices;
 pub(crate) mod indicator;
+pub(crate) mod mic_worker;
 pub(crate) mod microphone;
 pub(crate) mod participants;
 pub(crate) mod reconcile;
@@ -68,8 +69,6 @@ const SUBSCRIPTION_SPACING: Duration = Duration::from_secs(1);
 /// Ритм опроса тапа своего микрофона: индикатор уровня живой, около 20 раз в секунду.
 const LEVEL_TICK: Duration = Duration::from_millis(50);
 const CONNECTION_LOST: &str = "Связь с комнатой потеряна";
-/// Отказ микрофона на входе (раздел 8): вход без микрофона.
-const MICROPHONE_UNAVAILABLE: &str = "Микрофон недоступен: вы в комнате без микрофона";
 /// Вывод не переключился: платформенного аудио нет.
 const AUDIO_UNAVAILABLE: &str = "аудиоустройства недоступны";
 /// Показ остановился сам: показываемый монитор или окно исчезли (раздел 8).

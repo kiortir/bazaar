@@ -16,7 +16,8 @@ use crate::audio::devices::LevelMeter;
 use crate::audio::tract::MicTract;
 use crate::session::devices::{device_lists, devices_event};
 use crate::session::indicator::{self, Recorders, Signal};
-use crate::session::microphone::{MicAction, MicSwitch, drain_level, mic_action, set_microphone, sync_level_tap};
+use crate::session::mic_worker::{MicJob, MicOutcome, spawn_mic_job};
+use crate::session::microphone::{MicAction, drain_level, mic_action, sync_level_tap};
 use crate::session::participants::{
     note_screen, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
 };
@@ -32,9 +33,9 @@ use crate::share::view::{PreviewSink, Viewer, Watch};
 
 use super::{
     ANNOUNCE, ANNOUNCE_FLUSH, AUDIO_UNAVAILABLE, CHOICE_GRACE, CLOSE_TIMEOUT, CONNECTION_CONNECTED, CONNECTION_LOST,
-    CURSOR_REPAINT, DEVICES_REFRESH, Device, JoinParams, LEVEL_TICK, MICROPHONE_UNAVAILABLE, ParticipantRow,
-    RECORD_STOP_TIMEOUT, RecordingState, SHARE_STOP_TIMEOUT, SOURCE_GONE_NOTICE, SOURCES_TIMEOUT,
-    SOURCES_TIMEOUT_NOTICE, SessionCommand, SessionSink, Sharing, Target, UiEvent, WATCH_STALL, WarmMic,
+    CURSOR_REPAINT, DEVICES_REFRESH, Device, JoinParams, LEVEL_TICK, ParticipantRow, RECORD_STOP_TIMEOUT,
+    RecordingState, SHARE_STOP_TIMEOUT, SOURCE_GONE_NOTICE, SOURCES_TIMEOUT, SOURCES_TIMEOUT_NOTICE, SessionCommand,
+    SessionSink, Sharing, Target, UiEvent, WATCH_STALL, WarmMic,
 };
 
 /// Подключается к комнате и обслуживает встречу, пока не случится `End`.
@@ -98,13 +99,14 @@ pub(crate) async fn run(
         notices.push("Аудиоустройства недоступны: списки устройств и вывод звука не работают".to_string());
     }
 
-    // Идентификатор публикации трека микрофона: нет публикации — микрофон выключен.
-    // Публикуется только включённый микрофон: иначе вход делал две лишние переговорки —
-    // публикацию с немедленным снятием, на которых ломался ранний показ экрана.
+    // Идентификатор публикации трека микрофона. Трек публикуется всегда (решение 7.1:
+    // «выключено» — это заглушка, а не снятие трека), нет публикации — публикация ещё
+    // в работе у работника или потеряна в отказе.
     let mut published: Option<TrackSid> = None;
     // Заглушка публикации: «выключение» не снимает трек, а глушит его мгновенно.
-    // «Микрофон включён» = `published.is_some() && !mic_muted`.
-    let mut mic_muted = false;
+    // «Микрофон включён» = `published.is_some() && !mic_muted`. Вход задаёт целевое
+    // состояние: трек публикуется всегда (решение 7.1), заглушка — когда выключен.
+    let mut mic_muted = !microphone_on;
     // Тёплый тракт из лобби: захват и обработка уже идут. Устройство сессии — устройство
     // тракта: выбор в комнате совпадает с выбором приложения, и пришедшее после входа
     // `SelectMicrophone` не перезапускает захват заново.
@@ -141,31 +143,46 @@ pub(crate) async fn run(
     let _ = tx.send(UiEvent::Connected {
         room: target.room_name.clone(),
     });
-    if microphone_on {
-        let switch = MicSwitch {
-            device: microphone.clone(),
-            enhanced_noise_suppression,
-            failures: &tract_failed_tx,
-            enhanced_failures: &enhanced_failed_tx,
-            on: true,
-        };
-        if let Err(error) = set_microphone(&room, &mut tract, &mut published, mic_muted, switch).await {
-            log::warn!("микрофон: {error}");
-            notices.push(MICROPHONE_UNAVAILABLE.to_string());
+    // Микрофонный работник: публикация и подъём тракта живут вне цикла — цикл только
+    // ставит приказы и принимает исходы (шаблон переключения вывода: флаг «идёт»,
+    // очередь «последний выигрывает», канал результата). Входная публикация — обе,
+    // «включён» и «выключен» заглушенным треком (решения 7.1, 7.8), — уходит работнику
+    // строго после старта цикла: одноразовый приказ в `initial_mic_*`.
+    let (initial_mic_tx, mut initial_mic_rx) = mpsc::unbounded_channel::<MicJob>();
+    let (mic_result_tx, mut mic_result_rx) = mpsc::unbounded_channel::<MicOutcome>();
+    // Входная публикация уже в полёте у работника: до её исхода пути публикации
+    // встают в очередь, мгновенные заглушки применяются сразу.
+    let mut mic_busy = true;
+    let mut mic_queued: Option<bool> = None;
+    // Выбор устройства и улучшенное шумоподавление, пришедшие, пока работник строит
+    // или держит тракт: применяются к вернувшемуся тракту (решение 7.9).
+    let mut deferred_mic_device: Option<String> = None;
+    let mut deferred_enhanced: Option<bool> = None;
+    // Кнопке — оптимистичное состояние при входе: включённый микрофон «в процессе»,
+    // выключенный уже совпадает с целью.
+    let _ = tx.send(UiEvent::Microphone {
+        on: microphone_on,
+        pending: microphone_on,
+    });
+    let initial_job = if let Some(existing) = tract.as_ref() {
+        MicJob::Publish {
+            source: existing.rtc_source(),
+            on: microphone_on,
         }
-    }
+    } else {
+        MicJob::StartAndPublish {
+            device: microphone.clone(),
+            enhanced: enhanced_noise_suppression,
+            on: microphone_on,
+        }
+    };
+    let _ = initial_mic_tx.send(initial_job);
     sync_level_tap(
         tract.as_ref(),
         published.is_some() && !mic_muted,
         &mut level_tap,
         &mut level_meter,
     );
-    // Кнопка вошла с состоянием из настроек: публикация кончилась — сессия говорит факт
-    // (отказ публикации возвращает кнопку на выключенное).
-    let _ = tx.send(UiEvent::Microphone {
-        on: published.is_some() && !mic_muted,
-        pending: false,
-    });
 
     for notice in notices {
         let _ = tx.send(UiEvent::Notice(notice));
@@ -305,7 +322,6 @@ pub(crate) async fn run(
             }
         };
     }
-    #[expect(unused_macros, reason = "форс-отправка понадобится задаче 5")]
     macro_rules! send_participants_now {
         () => {
             let next = participants_list(
@@ -332,6 +348,74 @@ pub(crate) async fn run(
                 on: published.is_some() && !mic_muted,
                 pending: false,
             });
+        };
+    }
+    // Приказ микрофону по кнопке: мгновенные заглушки — в цикле, пути публикации —
+    // в работника (кнопка «в процессе», очередь «последний выигрывает»).
+    macro_rules! apply_microphone {
+        ($on:expr) => {
+            // Включение во время переподключения публикует трек в мёртвую комнату:
+            // после восстановления связи микрофон остаётся выключенным. Заглушки —
+            // локальные операции на живой публикации, соединение им не нужно.
+            if $on && published.is_none() && room.connection_state() != ConnectionState::Connected {
+                let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
+                // Приказ не принят: кнопка осталась в оптимистичном состоянии — на факт.
+                send_microphone!();
+            } else {
+                match mic_action($on, published.is_some(), tract.is_some(), mic_muted) {
+                    MicAction::Idle => {
+                        send_microphone!();
+                    }
+                    MicAction::Unmute => {
+                        // Публикация на месте: заглушка снимается мгновенно, без переговорок.
+                        if let Some(publication) =
+                            published.as_ref().and_then(|sid| local.get_track_publication(sid))
+                        {
+                            publication.unmute();
+                        }
+                        mic_muted = false;
+                        send_microphone!();
+                    }
+                    MicAction::Mute => {
+                        if let Some(publication) =
+                            published.as_ref().and_then(|sid| local.get_track_publication(sid))
+                        {
+                            publication.mute();
+                        }
+                        mic_muted = true;
+                        send_microphone!();
+                    }
+                    MicAction::Publish | MicAction::StartAndPublish => {
+                        if mic_busy {
+                            // Работник занят: побеждает последний приказ.
+                            mic_queued = Some($on);
+                        } else {
+                            // Публикация с переговорками не мгновенна: кнопка «в процессе».
+                            mic_busy = true;
+                            let _ = tx.send(UiEvent::Microphone { on: $on, pending: true });
+                            let job = if let Some(existing) = tract.as_ref() {
+                                MicJob::Publish {
+                                    source: existing.rtc_source(),
+                                    on: $on,
+                                }
+                            } else {
+                                MicJob::StartAndPublish {
+                                    device: microphone.clone(),
+                                    enhanced: enhanced_noise_suppression,
+                                    on: $on,
+                                }
+                            };
+                            spawn_mic_job(
+                                job,
+                                local.clone(),
+                                tract_failed_tx.clone(),
+                                enhanced_failed_tx.clone(),
+                                mic_result_tx.clone(),
+                            );
+                        }
+                    }
+                }
+            }
         };
     }
     // Задача приёма стартует, как только у выбранного экрана есть трек: событие о подписке
@@ -654,59 +738,7 @@ pub(crate) async fn run(
                 match command {
                     SessionCommand::Leave => break End::Left,
                     SessionCommand::SetMicrophone(on) => {
-                        // Включение во время переподключения публикует трек в мёртвую комнату:
-                        // после восстановления связи микрофон остаётся выключенным. Заглушки —
-                        // локальные операции на живой публикации, соединение им не нужно.
-                        if on && published.is_none() && room.connection_state() != ConnectionState::Connected {
-                            let _ = tx.send(UiEvent::Notice("Не удалось включить микрофон: соединение восстанавливается".to_string()));
-                            // Приказ не принят: кнопка осталась в оптимистичном состоянии — на факт.
-                            send_microphone!();
-                        } else {
-                            match mic_action(on, published.is_some(), tract.is_some(), mic_muted) {
-                                MicAction::Idle => {
-                                    send_microphone!();
-                                }
-                                MicAction::Unmute => {
-                                    // Публикация на месте: заглушка снимается мгновенно, без переговорок.
-                                    if let Some(publication) =
-                                        published.as_ref().and_then(|sid| local.get_track_publication(sid))
-                                    {
-                                        publication.unmute();
-                                    }
-                                    mic_muted = false;
-                                    send_microphone!();
-                                }
-                                MicAction::Mute => {
-                                    if let Some(publication) =
-                                        published.as_ref().and_then(|sid| local.get_track_publication(sid))
-                                    {
-                                        publication.mute();
-                                    }
-                                    mic_muted = true;
-                                    send_microphone!();
-                                }
-                                MicAction::Publish | MicAction::StartAndPublish => {
-                                    let switch = MicSwitch {
-                                        device: microphone.clone(),
-                                        enhanced_noise_suppression,
-                                        failures: &tract_failed_tx,
-                                        enhanced_failures: &enhanced_failed_tx,
-                                        on,
-                                    };
-                                    // Публикация с переговорками не мгновенна: кнопка «в процессе».
-                                    let _ = tx.send(UiEvent::Microphone { on, pending: true });
-                                    if let Err(error) =
-                                        set_microphone(&room, &mut tract, &mut published, mic_muted, switch).await
-                                    {
-                                        log::warn!("микрофон: {error}");
-                                        let verb = if on { "включить" } else { "выключить" };
-                                        let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
-                                    }
-                                    // Переговорки кончились — успех или отказ: фактическое состояние.
-                                    send_microphone!();
-                                }
-                            }
-                        }
+                        apply_microphone!(on);
                         sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
                         send_participants!();
                     }
@@ -715,7 +747,11 @@ pub(crate) async fn run(
                         // тракт на выбранном устройстве. Тот же идентификатор — захват не
                         // перезапускается: комната слала выбор приложения сразу после входа,
                         // устройство тракта уже то же.
-                        if microphone.as_deref() != Some(id.as_str()) {
+                        if mic_busy {
+                            // Работник строит или держит тракт: выбор ушёл бы «в никуда» и
+                            // молча потерялся — откладывается к вернувшемуся тракту.
+                            deferred_mic_device = Some(id);
+                        } else if microphone.as_deref() != Some(id.as_str()) {
                             if let Some(tract) = &tract {
                                 tract.switch_device(Some(id.clone()));
                             }
@@ -725,8 +761,12 @@ pub(crate) async fn run(
                         request_devices!();
                     }
                     SessionCommand::SetEnhancedNoiseSuppression(on) => {
+                        // Локальный тумблер помнит выбор сразу: подъём тракта (очередь,
+                        // работник) стартует с ним же.
                         enhanced_noise_suppression = on;
-                        if let Some(tract) = &tract {
+                        if mic_busy {
+                            deferred_enhanced = Some(on);
+                        } else if let Some(tract) = &tract {
                             tract.set_enhanced_noise_suppression(on);
                         }
                     }
@@ -868,6 +908,67 @@ pub(crate) async fn run(
                 }
                 request_devices!();
             }
+            // Входная публикация: одноразовый приказ уходит работнику на первом проходе
+            // цикла — ожиданий до `select!` нет (решение 7.8).
+            job = initial_mic_rx.recv() => {
+                let Some(job) = job else { continue };
+                spawn_mic_job(
+                    job,
+                    local.clone(),
+                    tract_failed_tx.clone(),
+                    enhanced_failed_tx.clone(),
+                    mic_result_tx.clone(),
+                );
+            }
+            // Исход работника: факт тракта и публикации — циклу, кнопке — факт,
+            // очереди приказов — ход.
+            outcome = mic_result_rx.recv() => {
+                let Some(MicOutcome { on, tract: returned_tract, sid, error }) = outcome else { continue };
+                mic_busy = false;
+                if let Some(new_tract) = returned_tract {
+                    tract = Some(new_tract);
+                }
+                if let Some(error) = error {
+                    log::warn!("микрофон: {error}");
+                    // Глагол — по приказу: работник может не выполнить и входную
+                    // публикацию заглушенного трека.
+                    let verb = if on { "включить" } else { "выключить" };
+                    let _ = tx.send(UiEvent::Notice(format!("Не удалось {verb} микрофон: {error}")));
+                    // Подъём тракта (StartAndPublish) не удался — тракта у цикла и не было:
+                    // чистить нечего, следующее включение стартует свежий. Путь Publish
+                    // живой тракт не трогает: работник публиковал клон его источника,
+                    // неудавшаяся переговорка тракт не убивает.
+                    send_microphone!();
+                    // Форс-откат оптимистичной строки: дифф увидел бы «без изменений»
+                    // и не вернул бы её к истине.
+                    send_participants_now!();
+                } else if let Some(sid) = sid {
+                    // Факт заглушки читаем из публикации: работник ставил её по приказу.
+                    mic_muted = local.get_track_publication(&sid).is_some_and(|p| p.is_muted());
+                    published = Some(sid);
+                    sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
+                    send_microphone!();
+                    // Отложенные к вернувшемуся тракту настройки — по одной, «последний выигрывает».
+                    if let Some(device) = deferred_mic_device.take()
+                        && microphone.as_deref() != Some(device.as_str())
+                    {
+                        if let Some(new_tract) = &tract {
+                            new_tract.switch_device(Some(device.clone()));
+                        }
+                        microphone = Some(device);
+                    }
+                    if let Some(enhanced) = deferred_enhanced.take()
+                        && let Some(new_tract) = &tract
+                    {
+                        new_tract.set_enhanced_noise_suppression(enhanced);
+                    }
+                    send_participants!();
+                }
+                // Последний приказ, пришедший во время работы, применяется после исхода.
+                if let Some(queued) = mic_queued.take() {
+                    apply_microphone!(queued);
+                }
+            }
             error = tract_failed_rx.recv() => {
                 let Some(error) = error else {
                     break End::Lost("тракт микрофона прервался без причины".to_string());
@@ -875,9 +976,15 @@ pub(crate) async fn run(
                 log::warn!("тракт микрофона: {error}");
                 // Тракт уже остановлен: публикация без источника кадров — тишина в эфире.
                 // Тракт чистим безусловно: во время переподключения публикация могла быть
-                // снята SDK раньше смерти тракта.
+                // снята SDK раньше смерти тракта. Снятие уходит в сторону — цикл событий
+                // не ждёт сеть.
                 if let Some(sid) = published.take() {
-                    let _ = room.local_participant().unpublish_track(&sid).await;
+                    let lp = room.local_participant();
+                    tokio::spawn(async move {
+                        if let Err(e) = lp.unpublish_track(&sid).await {
+                            log::warn!("аварийное снятие микрофона: {e}");
+                        }
+                    });
                 }
                 tract = None;
                 // Заглушки без публикации не бывает: следующее включение публикует заново.
