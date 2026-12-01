@@ -8,19 +8,20 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::store::{Store, StoreError, StoredAccount, StoredRoom, StoredServer, StoredSession};
+use crate::store::{Store, StoreError, StoredAccount, StoredMember, StoredRoom, StoredServer, StoredSession};
 
 /// Версия схемы в `PRAGMA user_version`: проверяется при старте.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
-/// Серверы и комнаты: единственный блок — свежая база (версия 2).
+/// Серверы и комнаты: единственный блок — свежая база (версия 3). У `servers`
+/// нет внешнего ключа на учётки: ссылочную целостность состава держит `members`.
 const SERVERS_SCHEMA: &str = "
     CREATE TABLE servers (
-        id         TEXT PRIMARY KEY,
-        name       TEXT NOT NULL,
-        key        BLOB NOT NULL,
-        link_hash  BLOB NOT NULL UNIQUE,
-        created_at INTEGER NOT NULL
+        id                 TEXT PRIMARY KEY,
+        name               TEXT NOT NULL,
+        key                BLOB NOT NULL,
+        creator_account_id TEXT,
+        created_at         INTEGER NOT NULL
     );
     CREATE TABLE rooms (
         server_id TEXT NOT NULL,
@@ -46,6 +47,17 @@ const ACCOUNTS_SCHEMA: &str = "
         account_id TEXT NOT NULL REFERENCES accounts(id),
         created_at INTEGER NOT NULL,
         last_used  INTEGER NOT NULL
+    );
+";
+
+/// Состав участников: пара «сервер ↔ учётка» уникальна. Один и тот же блок идёт
+/// и на свежую базу, и в миграцию 2→3 — дрейф SQL невозможен.
+const MEMBERS_SCHEMA: &str = "
+    CREATE TABLE members (
+        server_id  TEXT NOT NULL REFERENCES servers(id)  ON DELETE CASCADE,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (server_id, account_id)
     );
 ";
 
@@ -83,13 +95,18 @@ impl SqliteStore {
             0 => {
                 conn.execute_batch(SERVERS_SCHEMA)?;
                 conn.execute_batch(ACCOUNTS_SCHEMA)?;
+                conn.execute_batch(MEMBERS_SCHEMA)?;
                 conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             }
             1 => {
-                // Доработка базы версии 1: таблицы учётных записей и сессий.
-                // Серверы и комнаты остаются — старый клиент работает до шага У2.
+                // Доработка базы версии 1: сначала таблицы учётных записей и сессий
+                // (шаг У1), затем общий переход 2→3.
                 conn.execute_batch(ACCOUNTS_SCHEMA)?;
-                conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+                Self::migrate_2_to_3(&conn)?;
+            }
+            2 => {
+                // Доработка базы версии 2: состав участников вместо ссылок.
+                Self::migrate_2_to_3(&conn)?;
             }
             SCHEMA_VERSION => {}
             newer => {
@@ -101,6 +118,29 @@ impl SqliteStore {
         Ok(Self(Mutex::new(conn)))
     }
 
+    /// Переход 2→3: `servers` пересоздаётся без `link_hash` и с `creator_account_id`,
+    /// заводится состав. Пересоздание, а не `DROP COLUMN`: у `link_hash` было
+    /// ограничение `UNIQUE`, то есть неявный автоиндекс `sqlite_autoindex` — SQLite
+    /// отказывается удалять индексированные колонки независимо от версии.
+    /// Учётные записи к этому моменту уже есть: внешние ключи состава выполнятся.
+    fn migrate_2_to_3(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch(&format!(
+            "CREATE TABLE servers_new (
+                 id                 TEXT PRIMARY KEY,
+                 name               TEXT NOT NULL,
+                 key                BLOB NOT NULL,
+                 creator_account_id TEXT,
+                 created_at         INTEGER NOT NULL
+             );
+             INSERT INTO servers_new (id, name, key, creator_account_id, created_at)
+                 SELECT id, name, key, NULL, created_at FROM servers;
+             DROP TABLE servers;
+             ALTER TABLE servers_new RENAME TO servers;
+             {MEMBERS_SCHEMA}
+             PRAGMA user_version = {SCHEMA_VERSION};"
+        ))
+    }
+
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -110,70 +150,194 @@ fn error(error: impl std::fmt::Display) -> StoreError {
     StoreError(error.to_string())
 }
 
+/// Комнаты сервера в порядке их идентификаторов.
+fn rooms_of(conn: &Connection, server_id: &str) -> Result<Vec<StoredRoom>, StoreError> {
+    let mut statement = conn
+        .prepare("SELECT id, name FROM rooms WHERE server_id = ?1 ORDER BY id")
+        .map_err(error)?;
+    statement
+        .query_map(params![server_id], |row| {
+            Ok(StoredRoom {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })
+        .map_err(error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)
+}
+
+/// Ключ сервера из `BLOB`: длина проверяется при чтении, не при хранении.
+fn server_key(id: &str, key: Vec<u8>) -> Result<[u8; 32], StoreError> {
+    key.try_into()
+        .map_err(|_| StoreError(format!("ключ сервера {id} не из 32 байтов")))
+}
+
 impl Store for SqliteStore {
-    fn server_by_link(&self, link_hash: &[u8; 32]) -> Result<Option<StoredServer>, StoreError> {
+    fn server_by_id(&self, id: &str) -> Result<Option<StoredServer>, StoreError> {
         let conn = self.lock();
         let found = conn
-            .query_row(
-                "SELECT id, name, key FROM servers WHERE link_hash = ?1",
-                params![link_hash.as_slice()],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                    ))
-                },
-            )
+            .query_row("SELECT name, key FROM servers WHERE id = ?1", params![id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
             .optional()
             .map_err(error)?;
-        let Some((id, name, key)) = found else {
+        let Some((name, key)) = found else {
             return Ok(None);
         };
+        let rooms = rooms_of(&conn, id)?;
+        Ok(Some(StoredServer {
+            id: id.to_string(),
+            name,
+            key: server_key(id, key)?,
+            rooms,
+        }))
+    }
+
+    #[expect(clippy::cast_possible_wrap, reason = "unix-секунды укладываются в i64 до 2262 года")]
+    fn create_server(
+        &self,
+        server: &StoredServer,
+        creator_account_id: &str,
+        created_at: u64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock();
+        let transaction = conn.transaction().map_err(error)?;
+        let result = (|| {
+            transaction
+                .execute(
+                    "INSERT INTO servers (id, name, key, creator_account_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        server.id,
+                        server.name,
+                        server.key.as_slice(),
+                        creator_account_id,
+                        created_at as i64
+                    ],
+                )
+                .map_err(error)?;
+            for room in &server.rooms {
+                transaction
+                    .execute(
+                        "INSERT INTO rooms (server_id, id, name) VALUES (?1, ?2, ?3)",
+                        params![server.id, room.id, room.name],
+                    )
+                    .map_err(error)?;
+            }
+            transaction
+                .execute(
+                    "INSERT INTO members (server_id, account_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![server.id, creator_account_id, created_at as i64],
+                )
+                .map_err(error)?;
+            Ok(())
+        })();
+        // Провал любой вставки откатывает всё: и сервер, и комнаты, и состав.
+        match result {
+            Ok(()) => transaction.commit().map_err(error),
+            Err(rollback) => {
+                transaction.rollback().map_err(error)?;
+                Err(rollback)
+            }
+        }
+    }
+
+    fn my_servers(&self, account_id: &str) -> Result<Vec<StoredServer>, StoreError> {
+        let conn = self.lock();
         let mut statement = conn
-            .prepare("SELECT id, name FROM rooms WHERE server_id = ?1 ORDER BY id")
+            .prepare(
+                "SELECT s.id, s.name, s.key FROM servers s \
+                 JOIN members m ON m.server_id = s.id \
+                 WHERE m.account_id = ?1 ORDER BY s.id",
+            )
             .map_err(error)?;
-        let rooms = statement
-            .query_map(params![id], |row| {
-                Ok(StoredRoom {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                })
+        let rows = statement
+            .query_map(params![account_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
             })
             .map_err(error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(error)?;
-        let key: [u8; 32] = key
-            .try_into()
-            .map_err(|_| StoreError(format!("ключ сервера {id} не из 32 байтов")))?;
-        Ok(Some(StoredServer { id, name, key, rooms }))
+        let mut servers = Vec::with_capacity(rows.len());
+        for (id, name, key) in rows {
+            let rooms = rooms_of(&conn, &id)?;
+            servers.push(StoredServer {
+                id: id.clone(),
+                name,
+                key: server_key(&id, key)?,
+                rooms,
+            });
+        }
+        Ok(servers)
+    }
+
+    fn members_of(&self, server_id: &str) -> Result<Vec<StoredMember>, StoreError> {
+        let conn = self.lock();
+        let mut statement = conn
+            .prepare(
+                "SELECT m.account_id, a.username, a.display_name, a.is_admin \
+                 FROM members m JOIN accounts a ON a.id = m.account_id \
+                 WHERE m.server_id = ?1 ORDER BY m.created_at, m.account_id",
+            )
+            .map_err(error)?;
+        statement
+            .query_map(params![server_id], |row| {
+                Ok(StoredMember {
+                    account_id: row.get(0)?,
+                    username: row.get(1)?,
+                    display_name: row.get(2)?,
+                    is_admin: row.get::<_, i64>(3)? != 0,
+                })
+            })
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)
     }
 
     #[expect(clippy::cast_possible_wrap, reason = "unix-секунды укладываются в i64 до 2262 года")]
-    fn create_server(&self, server: &StoredServer, link_hash: &[u8; 32], created_at: u64) -> Result<(), StoreError> {
-        let mut conn = self.lock();
-        let transaction = conn.transaction().map_err(error)?;
-        transaction
+    fn add_member(&self, server_id: &str, account_id: &str, created_at: u64) -> Result<(), StoreError> {
+        let conn = self.lock();
+        match conn.execute(
+            "INSERT INTO members (server_id, account_id, created_at) VALUES (?1, ?2, ?3)",
+            params![server_id, account_id, created_at as i64],
+        ) {
+            Ok(_) => Ok(()),
+            // Нарушение уникальности пары «сервер ↔ учётка»: участник уже в составе.
+            Err(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(StoreError("участник уже в составе".to_string()))
+            }
+            Err(other) => Err(error(other)),
+        }
+    }
+
+    fn remove_member(&self, server_id: &str, account_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock();
+        let removed = conn
             .execute(
-                "INSERT INTO servers (id, name, key, link_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    server.id,
-                    server.name,
-                    server.key.as_slice(),
-                    link_hash.as_slice(),
-                    created_at as i64
-                ],
+                "DELETE FROM members WHERE server_id = ?1 AND account_id = ?2",
+                params![server_id, account_id],
             )
             .map_err(error)?;
-        for room in &server.rooms {
-            transaction
-                .execute(
-                    "INSERT INTO rooms (server_id, id, name) VALUES (?1, ?2, ?3)",
-                    params![server.id, room.id, room.name],
-                )
-                .map_err(error)?;
-        }
-        transaction.commit().map_err(error)
+        Ok(removed == 1)
+    }
+
+    fn is_member(&self, server_id: &str, account_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM members WHERE server_id = ?1 AND account_id = ?2 LIMIT 1",
+                params![server_id, account_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(error)?;
+        Ok(found.is_some())
     }
 
     #[expect(clippy::cast_possible_wrap, reason = "unix-секунды укладываются в i64 до 2262 года")]
@@ -313,7 +477,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::store::{DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, StoredSession, link_hash};
+    use crate::store::{DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -339,10 +503,6 @@ mod tests {
         }
     }
 
-    fn hash(byte: u8) -> [u8; 32] {
-        [byte; 32]
-    }
-
     fn server(id: &str, name: &str) -> StoredServer {
         StoredServer {
             id: id.to_string(),
@@ -356,75 +516,25 @@ mod tests {
     }
 
     #[test]
-    fn created_server_is_found_by_link_hash_with_its_room() {
-        let store = SqliteStore::open_in_memory().unwrap();
-        store
-            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &hash(1), 1_700_000_000)
-            .unwrap();
-        assert_eq!(
-            store.server_by_link(&hash(1)).unwrap(),
-            Some(server("Ab3xYzQwEr12", "Штаб"))
-        );
-        assert_eq!(store.server_by_link(&hash(2)).unwrap(), None, "чужой хеш");
-    }
-
-    #[test]
-    fn creation_is_one_operation() {
-        let store = SqliteStore::open_in_memory().unwrap();
-        store
-            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &hash(1), 0)
-            .unwrap();
-        // Тот же идентификатор снова: сервер не создан — и его комната тоже.
-        let mut clashing = server("Ab3xYzQwEr12", "Другой");
-        clashing.rooms.push(StoredRoom {
-            id: "extra".to_string(),
-            name: "Лишняя".to_string(),
-        });
-        assert!(store.create_server(&clashing, &hash(3), 0).is_err());
-        assert_eq!(store.server_by_link(&hash(3)).unwrap(), None, "сервер не создан");
-        let first = store.server_by_link(&hash(1)).unwrap().unwrap();
-        assert_eq!(first.name, "Штаб");
-        assert_eq!(first.rooms.len(), 1, "лишняя комната не попала в базу");
-        // Хеш ссылки уникален: две ссылки на один хеш не заводятся.
-        assert!(
-            store
-                .create_server(&server("Kl9mNopQrSt8", "Кладовка"), &hash(1), 0)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn link_hash_matches_the_service_function() {
-        let store = SqliteStore::open_in_memory().unwrap();
-        store
-            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &link_hash("Ab3xYzQwEr12Cd5LmNo9Pq"), 0)
-            .unwrap();
-        assert!(
-            store
-                .server_by_link(&link_hash("Ab3xYzQwEr12Cd5LmNo9Pq"))
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            store
-                .server_by_link(&link_hash("Kl9mNopQrSt8Uv7Wx6Yz5Q"))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
     fn schema_is_created_on_first_start_and_survives_reopen() {
         let path = temp_path();
+        let anna = user("anna");
         {
             let store = SqliteStore::open(&path).unwrap();
+            store.create_account(&anna, 0).unwrap();
             store
-                .create_server(&server("Ab3xYzQwEr12", "Штаб"), &hash(1), 0)
+                .create_server(&server("Ab3xYzQwEr12", "Штаб"), &anna.id, 0)
                 .unwrap();
+        }
+        // Свежая база сразу схемы v3.
+        {
+            let probe = Connection::open(&path).unwrap();
+            let version: i64 = probe.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+            assert_eq!(version, 3, "свежая база — схема v3");
         }
         let reopened = SqliteStore::open(&path).unwrap();
         assert_eq!(
-            reopened.server_by_link(&hash(1)).unwrap().unwrap().name,
+            reopened.server_by_id("Ab3xYzQwEr12").unwrap().unwrap().name,
             "Штаб",
             "данные пережили перезапуск"
         );
@@ -438,21 +548,131 @@ mod tests {
         let path = temp_path();
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("PRAGMA user_version = 3").unwrap();
+            conn.execute_batch("PRAGMA user_version = 4").unwrap();
         }
         let error = SqliteStore::open(&path).unwrap_err();
-        assert!(error.to_string().contains("версии 3"), "{error}");
+        assert!(error.to_string().contains("версии 4"), "{error}");
         remove_file_wait(&path);
     }
 
-    fn user(username: &str) -> StoredAccount {
+    /// Сеет таблицы серверов версии 2: у `servers` был `link_hash`, у `rooms` — составной ключ.
+    fn seed_servers_with_link_hash(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE servers (
+                id         TEXT PRIMARY KEY,
+                name       TEXT NOT NULL,
+                key        BLOB NOT NULL,
+                link_hash  BLOB NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE rooms (
+                server_id TEXT NOT NULL,
+                id        TEXT NOT NULL,
+                name      TEXT NOT NULL,
+                PRIMARY KEY (server_id, id)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO servers (id, name, key, link_hash, created_at) VALUES ('srv', 'Штаб', ?1, ?2, 0)",
+            params![vec![7u8; 32], vec![1u8; 32]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rooms (server_id, id, name) VALUES ('srv', 'default', 'Default')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn version_2_database_gains_members_and_loses_link_hash() {
+        let path = temp_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 2").unwrap();
+            seed_servers_with_link_hash(&conn);
+            // Учётки и сессии в базе версии 2 уже есть (шаг У1).
+            conn.execute_batch(ACCOUNTS_SCHEMA).unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        // Версия поднята до 3, колонки пересозданы: `link_hash` исчезла, `creator_account_id` появилась.
+        let probe = Connection::open(&path).unwrap();
+        let version: i64 = probe.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 3);
+        let columns: Vec<String> = probe
+            .prepare("PRAGMA table_info(servers)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!columns.iter().any(|name| name == "link_hash"), "{columns:?}");
+        assert!(columns.iter().any(|name| name == "creator_account_id"), "{columns:?}");
+        assert_eq!(
+            probe
+                .query_row("SELECT COUNT(*) FROM members", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "состав пуст: участники заводятся через новое API"
+        );
+        drop(probe);
+        // Сеянный сервер найден по идентификатору, с комнатами.
+        let stored = store.server_by_id("srv").unwrap().unwrap();
+        assert_eq!(stored.name, "Штаб");
+        assert_eq!(stored.rooms.len(), 1);
+        assert_eq!(stored.rooms[0].id, "default");
+        // Учётки и сессии работают после миграции.
+        let anna = user("anna");
+        store.create_account(&anna, 0).unwrap();
+        assert!(store.account_by_username("anna").unwrap().is_some());
+        store.create_session(&session(&anna, [1; 32])).unwrap();
+        assert!(store.session_by_token(&[1; 32]).unwrap().is_some());
+        drop(store);
+        remove_file_wait(&path);
+    }
+
+    #[test]
+    fn version_1_database_runs_the_whole_chain_to_the_roster() {
+        let path = temp_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1").unwrap();
+            seed_servers_with_link_hash(&conn);
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        // Вся цепочка 1→2→3: учётки заводятся, сервер цел, состав существует.
+        store.create_account(&user("anna"), 0).unwrap();
+        assert!(store.account_by_username("anna").unwrap().is_some());
+        assert_eq!(store.server_by_id("srv").unwrap().unwrap().name, "Штаб");
+        let probe = Connection::open(&path).unwrap();
+        let version: i64 = probe.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 3, "цепочка миграций довела базу до v3");
+        assert_eq!(
+            probe
+                .query_row("SELECT COUNT(*) FROM members", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(probe);
+        drop(store);
+        remove_file_wait(&path);
+    }
+
+    /// Учётка для сеяния: идентификатор выводится из номера, чтобы в одном
+    /// хранилище жили несколько участников.
+    fn user_with_id(username: &str, number: u16) -> StoredAccount {
         StoredAccount {
-            id: "019543c0-0000-7000-8000-000000000001".to_string(),
+            id: format!("019543c0-0000-7000-8000-{number:012}"),
             username: username.to_string(),
             display_name: "Анна".to_string(),
             password_hash: "$argon2id$placeholder".to_string(),
             is_admin: false,
         }
+    }
+
+    fn user(username: &str) -> StoredAccount {
+        user_with_id(username, 1)
     }
 
     #[test]
@@ -502,43 +722,96 @@ mod tests {
     }
 
     #[test]
-    fn version_1_database_gains_accounts_and_keeps_servers() {
-        let path = temp_path();
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("PRAGMA user_version = 1").unwrap();
-            conn.execute_batch(
-                "CREATE TABLE servers (
-                    id         TEXT PRIMARY KEY,
-                    name       TEXT NOT NULL,
-                    key        BLOB NOT NULL,
-                    link_hash  BLOB NOT NULL UNIQUE,
-                    created_at INTEGER NOT NULL
-                );
-                CREATE TABLE rooms (
-                    server_id TEXT NOT NULL,
-                    id        TEXT NOT NULL,
-                    name      TEXT NOT NULL,
-                    PRIMARY KEY (server_id, id)
-                );",
-            )
+    fn creation_writes_server_room_and_creator_member_in_one_operation() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let anna = user("anna");
+        store.create_account(&anna, 0).unwrap();
+        store
+            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &anna.id, 1_700_000_000)
             .unwrap();
-            conn.execute(
-                "INSERT INTO servers (id, name, key, link_hash, created_at) VALUES ('srv', 'Штаб', ?1, ?2, 0)",
-                params![vec![7u8; 32], vec![1u8; 32]],
-            )
-            .unwrap();
-        }
-        let store = SqliteStore::open(&path).unwrap();
-        store.create_account(&user("anna"), 0).unwrap();
-        assert!(store.account_by_username("anna").unwrap().is_some());
-        // Серверы версии 1 живы: запрос по ссылке отвечает (комнат не заводили).
+        let stored = store.server_by_id("Ab3xYzQwEr12").unwrap().unwrap();
+        assert_eq!(stored.name, "Штаб");
         assert_eq!(
-            store.server_by_link(&[1; 32]).unwrap().map(|s| s.name),
-            Some("Штаб".to_string())
+            (stored.rooms[0].id.as_str(), stored.rooms[0].name.as_str()),
+            (DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME)
         );
-        drop(store);
-        remove_file_wait(&path);
+        let members = store.members_of("Ab3xYzQwEr12").unwrap();
+        assert_eq!(members.len(), 1, "создатель попал в состав при создании");
+        assert_eq!(members[0].account_id, anna.id);
+        // Тот же идентификатор снова: операция целиком откатывается — комната не создана.
+        let mut clashing = server("Ab3xYzQwEr12", "Другой");
+        clashing.rooms.push(StoredRoom {
+            id: "extra".to_string(),
+            name: "Лишняя".to_string(),
+        });
+        assert!(store.create_server(&clashing, &anna.id, 0).is_err());
+        let after = store.server_by_id("Ab3xYzQwEr12").unwrap().unwrap();
+        assert_eq!(after.name, "Штаб", "сервер не перезаписан");
+        assert_eq!(after.rooms.len(), 1, "лишняя комната не попала в базу");
+    }
+
+    #[test]
+    fn duplicate_membership_is_refused() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let anna = user("anna");
+        store.create_account(&anna, 0).unwrap();
+        store
+            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &anna.id, 0)
+            .unwrap();
+        let peter = user_with_id("peter", 2);
+        store.create_account(&peter, 0).unwrap();
+        store.add_member("Ab3xYzQwEr12", &peter.id, 0).unwrap();
+        assert!(
+            store.add_member("Ab3xYzQwEr12", &peter.id, 0).is_err(),
+            "второй add_member той же пары — ошибка"
+        );
+    }
+
+    #[test]
+    fn membership_round_trip_add_find_remove() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let anna = user("anna");
+        store.create_account(&anna, 0).unwrap();
+        store
+            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &anna.id, 0)
+            .unwrap();
+        let peter = user_with_id("peter", 2);
+        store.create_account(&peter, 0).unwrap();
+        store.add_member("Ab3xYzQwEr12", &peter.id, 0).unwrap();
+        assert!(store.is_member("Ab3xYzQwEr12", &peter.id).unwrap());
+        let members = store.members_of("Ab3xYzQwEr12").unwrap();
+        let peter_in_roster = members
+            .iter()
+            .find(|member| member.account_id == peter.id)
+            .expect("peter в составе");
+        assert_eq!(peter_in_roster.username, "peter");
+        assert!(!peter_in_roster.is_admin);
+        assert!(
+            store.remove_member("Ab3xYzQwEr12", &peter.id).unwrap(),
+            "первое убирание — удалён"
+        );
+        assert!(
+            !store.remove_member("Ab3xYzQwEr12", &peter.id).unwrap(),
+            "повторного участия нет"
+        );
+        assert!(!store.is_member("Ab3xYzQwEr12", &peter.id).unwrap());
+    }
+
+    #[test]
+    fn my_servers_keeps_a_stable_order() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let anna = user("anna");
+        store.create_account(&anna, 0).unwrap();
+        // Создание в порядке «B», «A»: выдача — по servers.id, не по времени создания.
+        store.create_server(&server("Bsrv", "Второй"), &anna.id, 0).unwrap();
+        store.create_server(&server("Asrv", "Первый"), &anna.id, 0).unwrap();
+        let servers = store.my_servers(&anna.id).unwrap();
+        let ids: Vec<_> = servers.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["Asrv", "Bsrv"], "порядок по servers.id");
+        // Чужой состав пуст.
+        let peter = user_with_id("peter", 2);
+        store.create_account(&peter, 0).unwrap();
+        assert_eq!(store.my_servers(&peter.id).unwrap(), Vec::new(), "чужих серверов нет");
     }
 
     fn session(account: &StoredAccount, token_hash: [u8; 32]) -> StoredSession {

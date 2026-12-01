@@ -1,4 +1,4 @@
-//! Тесты HTTP: маршруты, проверки секретов, ошибки хранилища; `LiveKit` подменяется
+//! Тесты HTTP: маршруты, состав участников, ошибки хранилища; `LiveKit` подменяется
 //! заглушкой `RoomGate`.
 
 use livekit_api::services::{ServerError, ServerErrorCode, ServiceError};
@@ -25,7 +25,9 @@ use crate::sqlite::SqliteStore;
 use crate::store::{StoredAccount, StoredSession, now_unix, session_token_hash};
 use serde_json::{Value, json};
 
-const ORGANIZER: &str = "org-secret";
+/// Идентификаторы сеянных учёток: детерминированные, чтобы тесты могли их называть.
+const ADMIN_ID: &str = "019543c0-0000-7000-8000-000000000002";
+const SECOND_ADMIN_ID: &str = "019543c0-0000-7000-8000-000000000003";
 
 /// Комнаты `LiveKit` подменой: помнит запросы, отдаёт заготовленных участников.
 #[derive(Default)]
@@ -69,12 +71,10 @@ fn test_app() -> (Router, Arc<FakeGate>, Arc<SqliteStore>, Arc<LoginLimiter>) {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let cfg = Arc::new(Config {
         listen: "127.0.0.1:8080".to_string(),
-        public_url: "https://voice.example.com".to_string(),
         livekit_url: "wss://voice.example.com".to_string(),
         livekit_api: "http://127.0.0.1:7880".to_string(),
         livekit_key: "key".to_string(),
         livekit_secret: "secret".to_string(),
-        organizer_secret: ORGANIZER.to_string(),
         token_ttl_secs: 600,
         db: String::new(),
     });
@@ -99,8 +99,8 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>, auth: 
         .method(method)
         .uri(uri)
         .header("content-type", "application/json");
-    if let Some(secret) = auth {
-        request = request.header("authorization", format!("Bearer {secret}"));
+    if let Some(token) = auth {
+        request = request.header("authorization", format!("Bearer {token}"));
     }
     let body = match body {
         Some(value) => Body::from(value.to_string()),
@@ -127,6 +127,22 @@ fn account(username: &str, password_hash: &str) -> StoredAccount {
     }
 }
 
+/// Сеет администратора с заданными логином, именем и идентификатором.
+fn seed_admin(store: &SqliteStore, username: &str, display_name: &str, id: &str) {
+    store
+        .create_account(
+            &StoredAccount {
+                id: id.to_string(),
+                username: username.to_string(),
+                display_name: display_name.to_string(),
+                password_hash: hash_password(PASSWORD).unwrap(),
+                is_admin: true,
+            },
+            0,
+        )
+        .unwrap();
+}
+
 /// Приложение с одной сеянной учёткой `anna` (или другим логином).
 /// Четвёрка — как у `test_app`, чтобы тесты разбирали их одинаково.
 fn seeded_app(username: &str) -> (Router, Arc<FakeGate>, Arc<SqliteStore>, Arc<LoginLimiter>) {
@@ -138,22 +154,43 @@ fn seeded_app(username: &str) -> (Router, Arc<FakeGate>, Arc<SqliteStore>, Arc<L
 }
 
 /// Приложение с сеянным администратором `root`; возвращает его токен сессии.
+/// Админ сеется напрямую в базу, токен берётся через `POST /api/login` — регресс У1.
 async fn admin_app() -> (Router, String) {
     let (app, _, store, _) = test_app();
-    store
-        .create_account(
-            &StoredAccount {
-                id: "019543c0-0000-7000-8000-000000000002".to_string(),
-                username: "root".to_string(),
-                display_name: "Админ".to_string(),
-                password_hash: hash_password(PASSWORD).unwrap(),
-                is_admin: true,
-            },
-            0,
-        )
-        .unwrap();
+    seed_admin(&store, "root", "Админ", ADMIN_ID);
     let token = login_token(&app, "root", PASSWORD).await;
     (app, token)
+}
+
+/// Готовая сцена: администратор `root`, сервер «Штаб», участница `anna` в составе.
+struct Scene {
+    app: Router,
+    gate: Arc<FakeGate>,
+    store: Arc<SqliteStore>,
+    admin: String,
+    member: String,
+    server: String,
+}
+
+/// Собирает сцену: админ сеется в базу и входит, создаёт сервер, заводит `anna`
+/// через API и добавляет её в состав.
+async fn seeded_server() -> Scene {
+    let (app, gate, store, _) = test_app();
+    seed_admin(&store, "root", "Админ", ADMIN_ID);
+    let admin = login_token(&app, "root", PASSWORD).await;
+    let created = create_server(&app, &admin, "Штаб").await;
+    let server = created["id"].as_str().unwrap().to_string();
+    let member = member_token(&app, &admin, "anna", "Анна").await;
+    let (status, json) = add_member(&app, &admin, &server, "anna").await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    Scene {
+        app,
+        gate,
+        store,
+        admin,
+        member,
+        server,
+    }
 }
 
 /// Запрос входа: статус и тело.
@@ -175,25 +212,80 @@ async fn login_token(app: &Router, username: &str, password: &str) -> String {
     json["token"].as_str().unwrap().to_string()
 }
 
-/// Создаёт сервер «Штаб» организатором и возвращает ответ сервиса.
-async fn create(app: &Router, name: &str) -> Value {
+/// Администратор заводит учётку через API и входит с ней; возвращает токен сессии.
+async fn member_token(app: &Router, admin: &str, username: &str, display_name: &str) -> String {
     let (status, json) = call(
         app,
         "POST",
-        "/api/servers",
-        Some(json!({ "name": name })),
-        Some(ORGANIZER),
+        "/api/accounts",
+        Some(json!({ "username": username, "display_name": display_name, "password": PASSWORD })),
+        Some(admin),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    login_token(app, username, PASSWORD).await
+}
+
+/// Идентификатор учётки по её токену сессии: `GET /api/me`.
+async fn account_id_of(app: &Router, token: &str) -> String {
+    let (status, me) = call(app, "GET", "/api/me", None, Some(token)).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    me["id"].as_str().unwrap().to_string()
+}
+
+/// Создаёт сервер от имени администратора; возвращает тело ответа.
+async fn create_server(app: &Router, admin: &str, name: &str) -> Value {
+    let (status, json) = call(app, "POST", "/api/servers", Some(json!({ "name": name })), Some(admin)).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     json
 }
 
-/// Создаёт сервер и возвращает ответ и секрет ссылки из него.
-async fn create_with_secret(app: &Router) -> (Value, String) {
-    let created = create(app, "Штаб").await;
-    let secret = Link::parse(created["url"].as_str().unwrap()).unwrap().secret;
-    (created, secret)
+/// Добавляет участника в состав сервера.
+async fn add_member(app: &Router, admin: &str, server: &str, username: &str) -> (StatusCode, Value) {
+    call(
+        app,
+        "POST",
+        &format!("/api/servers/{server}/members"),
+        Some(json!({ "username": username })),
+        Some(admin),
+    )
+    .await
+}
+
+/// Убирает участника из состава сервера.
+async fn remove_member(app: &Router, admin: &str, server: &str, username: &str) -> (StatusCode, Value) {
+    call(
+        app,
+        "DELETE",
+        &format!("/api/servers/{server}/members/{username}"),
+        None,
+        Some(admin),
+    )
+    .await
+}
+
+/// Просит токен связи комнаты сервера.
+async fn room_token(app: &Router, member: &str, server: &str, room: &str, body: Option<Value>) -> (StatusCode, Value) {
+    call(
+        app,
+        "POST",
+        &format!("/api/servers/{server}/rooms/{room}/token"),
+        body,
+        Some(member),
+    )
+    .await
+}
+
+/// Просит список участников комнаты сервера.
+async fn participants(app: &Router, member: &str, server: &str, room: &str) -> (StatusCode, Value) {
+    call(
+        app,
+        "GET",
+        &format!("/api/servers/{server}/rooms/{room}/participants"),
+        None,
+        Some(member),
+    )
+    .await
 }
 
 fn participant(identity: &str, name: &str, source: proto::TrackSource, muted: bool) -> proto::ParticipantInfo {
@@ -216,319 +308,86 @@ fn jwt_payload(token: &str) -> Value {
 }
 
 #[tokio::test]
-async fn servers_without_secret_is_401() {
-    let (app, _, _, _) = test_app();
-    let (status, json) = call(&app, "POST", "/api/servers", Some(json!({ "name": "Штаб" })), None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(json["error"], "unauthorized");
+async fn requests_without_a_session_are_unauthorized() {
+    let (app, _, store, _) = test_app();
+    // Нет заголовка и мусор вместо Bearer — с телом и без, на GET и POST.
+    for (method, uri, body, auth) in [
+        ("GET", "/api/my/servers", None, None),
+        ("POST", "/api/servers", Some(json!({ "name": "Штаб" })), None),
+        ("GET", "/api/my/servers", None, Some("мусор")),
+        (
+            "POST",
+            "/api/servers/Ab3xYzQwEr12/members",
+            Some(json!({ "username": "peter" })),
+            Some("мусор"),
+        ),
+    ] {
+        let (status, json) = call(&app, method, uri, body, auth).await;
+        assert_eq!(
+            (status, json["error"].clone()),
+            (StatusCode::UNAUTHORIZED, json!("unauthorized")),
+            "{method} {uri} {auth:?}"
+        );
+    }
+    // Истёкшая сессия — тоже 401.
+    let anna = account("anna", "$argon2id$placeholder");
+    store.create_account(&anna, 0).unwrap();
+    store
+        .create_session(&StoredSession {
+            token_hash: session_token_hash("old-token"),
+            account_id: anna.id.clone(),
+            created_at: 0,
+            last_used: now_unix().saturating_sub(SESSION_TTL_SECS + 1),
+        })
+        .unwrap();
+    let (status, json) = call(&app, "GET", "/api/my/servers", None, Some("old-token")).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::UNAUTHORIZED, json!("unauthorized")),
+        "сессия старше месяца"
+    );
 }
 
 #[tokio::test]
-async fn servers_with_wrong_secret_is_401() {
-    let (app, _, store, _) = test_app();
+async fn creating_a_server_needs_an_admin() {
+    let (app, _, _, _) = seeded_app("anna");
+    let anna = login_token(&app, "anna", PASSWORD).await;
     let (status, json) = call(
         &app,
         "POST",
         "/api/servers",
         Some(json!({ "name": "Штаб" })),
-        Some("nope"),
+        Some(&anna),
     )
     .await;
     assert_eq!(
         (status, json["error"].clone()),
-        (StatusCode::UNAUTHORIZED, json!("unauthorized"))
+        (StatusCode::FORBIDDEN, json!("forbidden")),
+        "не администратор серверы не создаёт"
     );
-    assert_eq!(store.server_by_link(&store::link_hash("nope")).unwrap(), None);
-}
-
-#[tokio::test]
-async fn link_secret_does_not_create_servers() {
-    let (app, _, _, _) = test_app();
-    let (_, secret) = create_with_secret(&app).await;
-    let (status, _) = call(
-        &app,
-        "POST",
-        "/api/servers",
-        Some(json!({ "name": "Ещё" })),
-        Some(&secret),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "секрет ссылки открывает вход, но не создание"
-    );
-}
-
-#[tokio::test]
-async fn created_link_opens_its_server() {
-    let (app, _, _, _) = test_app();
-    let (created, secret) = create_with_secret(&app).await;
-    // Ссылка, которую вернул сервис, читается клиентом.
-    let link = Link::parse(created["url"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        link,
-        Link {
-            base: "https://voice.example.com".to_string(),
-            secret: secret.clone()
-        }
-    );
+    // Администратор создаёт: в ответе сервер с комнатой Default, ссылки больше нет.
+    let (app, admin) = admin_app().await;
+    let created = create_server(&app, &admin, "Штаб").await;
+    assert!(created["id"].is_string());
     assert_eq!(created["name"], "Штаб");
     assert_eq!(
         created["rooms"],
         json!([{ "id": "default", "name": "Default" }]),
         "комната одна — Default"
     );
-    let (status, server) = call(&app, "GET", "/api/server", None, Some(&secret)).await;
-    assert_eq!(status, StatusCode::OK, "{server}");
-    assert_eq!(server["server"], json!({ "id": created["id"], "name": "Штаб" }));
-    assert_eq!(server["rooms"], json!([{ "id": "default", "name": "Default" }]));
+    assert!(created.get("url").is_none(), "ссылка ушла вместе с ссылками");
 }
 
 #[tokio::test]
-async fn creation_stores_the_hash_of_the_secret() {
-    let (app, _, store, _) = test_app();
-    let (created, secret) = create_with_secret(&app).await;
-    // Сервер находится по SHA-256 секрета — значит, в базе лежит хеш, а не секрет.
-    let stored = store
-        .server_by_link(&store::link_hash(&secret))
-        .unwrap()
-        .expect("сервер найден по хешу ссылки");
-    assert_eq!(stored.id, created["id"].as_str().unwrap());
-    assert_eq!(stored.key.len(), 32);
-    assert_eq!(stored.rooms.len(), 1, "комната одна");
-    assert_eq!(
-        (stored.rooms[0].id.as_str(), stored.rooms[0].name.as_str()),
-        ("default", "Default")
-    );
-    assert_eq!(
-        store
-            .server_by_link(&store::link_hash("Kl9mNopQrSt8Uv7Wx6Yz5Q"))
-            .unwrap(),
-        None
-    );
-}
-
-#[tokio::test]
-async fn checking_a_link_reads_only_the_database() {
-    let (app, gate, _, _) = test_app();
-    let (_, secret) = create_with_secret(&app).await;
-    for _ in 0..2 {
-        let (status, _) = call(&app, "GET", "/api/server", None, Some(&secret)).await;
-        assert_eq!(status, StatusCode::OK);
-    }
-    assert_eq!(
-        gate.ensured.load(Ordering::SeqCst),
-        0,
-        "проверка ссылки не создаёт комнату LiveKit"
-    );
-    assert!(gate.asked.lock().unwrap().is_empty(), "в LiveKit не ходили");
-}
-
-#[tokio::test]
-async fn unknown_link_is_403() {
-    let (app, gate, _, _) = test_app();
-    for auth in [None, Some("nope"), Some("Kl9mNopQrSt8Uv7Wx6Yz5Q"), Some("")] {
-        let (status, json) = call(&app, "GET", "/api/server", None, auth).await;
-        assert_eq!(
-            (status, json["error"].clone()),
-            (StatusCode::FORBIDDEN, json!("invalid_link")),
-            "секрет {auth:?}"
-        );
-    }
-    assert!(
-        gate.asked.lock().unwrap().is_empty(),
-        "по неверной ссылке в LiveKit не ходили"
-    );
-}
-
-#[tokio::test]
-async fn participants_come_from_the_room_api() {
-    let (app, gate, _, _) = test_app();
-    let (created, secret) = create_with_secret(&app).await;
-    *gate.participants.lock().unwrap() = vec![
-        participant("p_a", "Анна", proto::TrackSource::Microphone, false),
-        participant("p_b", "Борис", proto::TrackSource::ScreenShare, false),
-        participant("p_v", "Вера", proto::TrackSource::Microphone, true),
-    ];
-    let (status, json) = call(&app, "GET", "/api/rooms/default/participants", None, Some(&secret)).await;
-    assert_eq!(status, StatusCode::OK, "{json}");
-    assert_eq!(
-        json["participants"],
-        json!([
-            { "identity": "p_a", "name": "Анна", "microphone_on": true, "screen_on": false },
-            { "identity": "p_b", "name": "Борис", "microphone_on": false, "screen_on": true },
-            { "identity": "p_v", "name": "Вера", "microphone_on": false, "screen_on": false },
-        ])
-    );
-    // Спрошена комната LiveKit этого сервера: `<id сервера>-<id комнаты>`.
-    let livekit_room = format!("{}-default", created["id"].as_str().unwrap());
-    assert_eq!(*gate.asked.lock().unwrap(), [livekit_room]);
-}
-
-#[tokio::test]
-async fn participants_are_empty_while_the_livekit_room_does_not_exist() {
-    let (app, _, _, _) = test_app();
-    let (_, secret) = create_with_secret(&app).await;
-    let (status, json) = call(&app, "GET", "/api/rooms/default/participants", None, Some(&secret)).await;
-    assert_eq!(status, StatusCode::OK, "{json}");
-    assert_eq!(json["participants"], json!([]));
-}
-
-#[tokio::test]
-async fn participants_are_503_when_livekit_does_not_answer() {
-    let (app, gate, _, _) = test_app();
-    let (_, secret) = create_with_secret(&app).await;
-    gate.participants_fail.store(true, Ordering::SeqCst);
-    let (status, json) = call(&app, "GET", "/api/rooms/default/participants", None, Some(&secret)).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(json["error"], "room_unavailable");
-    assert!(json["detail"].is_string(), "у 503 есть поле detail: {json}");
-}
-
-#[tokio::test]
-async fn token_carries_the_key_and_grants_and_ensures_the_room() {
-    let (app, gate, store, _) = test_app();
-    let (created, secret) = create_with_secret(&app).await;
-    let (status, json) = call(
-        &app,
-        "POST",
-        "/api/rooms/default/token",
-        Some(json!({ "name": "Анна" })),
-        Some(&secret),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{json}");
-    assert_eq!(json["url"], "wss://voice.example.com");
-    let livekit_room = format!("{}-default", created["id"].as_str().unwrap());
-    let payload = jwt_payload(json["token"].as_str().unwrap());
-    assert_eq!(payload["video"]["room"], livekit_room.as_str());
-    assert_eq!(payload["video"]["roomJoin"], true);
-    assert_eq!(payload["video"]["canPublish"], true);
-    assert_eq!(payload["video"]["canSubscribe"], true);
-    assert_eq!(payload["video"]["canPublishData"], true);
-    assert_eq!(payload["name"], "Анна");
-    assert!(
-        payload["sub"]
-            .as_str()
-            .is_some_and(|identity| identity.starts_with("p_")),
-        "случайный идентификатор"
-    );
-    // Ключ шифрования едет с токеном: тот самый, что лежит в базе.
-    assert_eq!(
-        json["key"].as_str().unwrap().len(),
-        43,
-        "32 байта в base64url без заполнения"
-    );
-    let stored = store.server_by_link(&store::link_hash(&secret)).unwrap().unwrap();
-    assert_eq!(json["key"], B64.encode(stored.key));
-    assert_eq!(
-        *gate.asked.lock().unwrap(),
-        [livekit_room],
-        "комната LiveKit создана при выдаче токена"
-    );
-}
-
-#[tokio::test]
-async fn token_is_503_when_the_livekit_room_cannot_be_ensured() {
-    let (app, gate, _, _) = test_app();
-    let (_, secret) = create_with_secret(&app).await;
-    gate.ensure_fails.store(true, Ordering::SeqCst);
-    let (status, json) = call(
-        &app,
-        "POST",
-        "/api/rooms/default/token",
-        Some(json!({ "name": "Анна" })),
-        Some(&secret),
-    )
-    .await;
-    assert_eq!(
-        (status, json["error"].clone()),
-        (StatusCode::SERVICE_UNAVAILABLE, json!("room_unavailable"))
-    );
-}
-
-#[tokio::test]
-async fn refusals_are_checked_in_order_link_room_name() {
-    let (app, gate, _, _) = test_app();
-    let (_, secret) = create_with_secret(&app).await;
-    // Ссылка: неизвестный секрет — 403, даже с испорченным телом.
-    let (status, json) = call(&app, "POST", "/api/rooms/default/token", None, Some("nope")).await;
-    assert_eq!(
-        (status, json["error"].clone()),
-        (StatusCode::FORBIDDEN, json!("invalid_link"))
-    );
-    let (status, json) = call(&app, "GET", "/api/rooms/default/participants", None, Some("nope")).await;
-    assert_eq!(
-        (status, json["error"].clone()),
-        (StatusCode::FORBIDDEN, json!("invalid_link"))
-    );
-    // Комната: не из списка комнат сервера — 404.
-    let (status, json) = call(
-        &app,
-        "POST",
-        "/api/rooms/other/token",
-        Some(json!({ "name": "Анна" })),
-        Some(&secret),
-    )
-    .await;
-    assert_eq!(
-        (status, json["error"].clone()),
-        (StatusCode::NOT_FOUND, json!("unknown_room"))
-    );
-    let (status, json) = call(&app, "GET", "/api/rooms/other/participants", None, Some(&secret)).await;
-    assert_eq!(
-        (status, json["error"].clone()),
-        (StatusCode::NOT_FOUND, json!("unknown_room"))
-    );
-    // Имя: пустое, из пробелов и длиннее 64 символов — 400; без тела и с не-JSON — тоже.
-    for body in [
-        json!({ "name": "" }),
-        json!({ "name": "   " }),
-        json!({ "name": "я".repeat(65) }),
-    ] {
-        let (status, json) = call(&app, "POST", "/api/rooms/default/token", Some(body), Some(&secret)).await;
-        assert_eq!(
-            (status, json["error"].clone()),
-            (StatusCode::BAD_REQUEST, json!("bad_request"))
-        );
-    }
-    for body in [None, Some(json!("не json"))] {
-        let (status, _) = call(&app, "POST", "/api/rooms/default/token", body, Some(&secret)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-    // Поля срока нет ни в одном ответе: у ссылки и токена его больше нет.
-    let (_, server) = call(&app, "GET", "/api/server", None, Some(&secret)).await;
-    let (_, created) = call(
-        &app,
-        "POST",
-        "/api/servers",
-        Some(json!({ "name": "Ещё" })),
-        Some(ORGANIZER),
-    )
-    .await;
-    assert!(
-        !server.to_string().contains("expires") && !created.to_string().contains("expires"),
-        "{server} {created}"
-    );
-    // До верного имени в LiveKit не ходили.
-    assert!(
-        gate.asked.lock().unwrap().is_empty(),
-        "{:?}",
-        gate.asked.lock().unwrap()
-    );
-}
-
-#[tokio::test]
-async fn create_rejects_blank_and_long_names() {
-    let (app, gate, _, _) = test_app();
+async fn an_empty_or_oversized_server_name_is_refused() {
+    let (app, admin) = admin_app().await;
     for name in ["", "   ", &"я".repeat(65)] {
         let (status, json) = call(
             &app,
             "POST",
             "/api/servers",
             Some(json!({ "name": name })),
-            Some(ORGANIZER),
+            Some(&admin),
         )
         .await;
         assert_eq!(
@@ -537,16 +396,450 @@ async fn create_rejects_blank_and_long_names() {
             "имя {name:?}"
         );
     }
-    for body in [None, Some(json!({ "name": 7 })), Some(json!("не json"))] {
-        let (status, _) = call(&app, "POST", "/api/servers", body, Some(ORGANIZER)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
     // Граничное имя из 64 символов проходит, пробелы по краям отбрасываются.
-    let created = create(&app, &format!(" {} ", "я".repeat(64))).await;
+    let created = create_server(&app, &admin, &format!(" {} ", "я".repeat(64))).await;
     assert_eq!(created["name"], "я".repeat(64));
+}
+
+#[tokio::test]
+async fn created_server_is_visible_to_its_creator_at_once() {
+    let (app, admin) = admin_app().await;
+    let created = create_server(&app, &admin, "Штаб").await;
+    let id = created["id"].as_str().unwrap();
+    // Сразу в «моих серверах».
+    let (status, mine) = call(&app, "GET", "/api/my/servers", None, Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(mine["servers"], json!([created]), "созданный сервер в списке создателя");
+    // Создатель — в составе сервера.
+    let (status, view) = call(&app, "GET", &format!("/api/servers/{id}"), None, Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["server"], json!({ "id": id, "name": "Штаб" }));
+    assert_eq!(view["rooms"], json!([{ "id": "default", "name": "Default" }]));
+    let members = view["members"].as_array().unwrap();
+    assert_eq!(members.len(), 1, "в составе один создатель");
+    assert_eq!(
+        members[0],
+        json!({ "id": ADMIN_ID, "username": "root", "display_name": "Админ", "is_admin": true })
+    );
+}
+
+#[tokio::test]
+async fn adding_a_member_needs_an_admin() {
+    let (app, admin) = admin_app().await;
+    let created = create_server(&app, &admin, "Штаб").await;
+    let id = created["id"].as_str().unwrap();
+    let anna = member_token(&app, &admin, "anna", "Анна").await;
+    let (status, json) = add_member(&app, &anna, id, "peter").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden")),
+        "не администратор состав не меняет"
+    );
+    // Администратор добавляет существующую учётку: в ответе — данные добавленного.
+    let _ = member_token(&app, &admin, "peter", "Пётр").await;
+    let (status, json) = add_member(&app, &admin, id, "peter").await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(json["id"].is_string(), "id учётки — постоянный identity");
+    assert_eq!(json["username"], "peter");
+    assert_eq!(json["display_name"], "Пётр");
+    assert_eq!(json["is_admin"], false);
+}
+
+#[tokio::test]
+async fn an_unknown_server_is_refused_when_adding() {
+    let (app, admin) = admin_app().await;
+    let (status, json) = add_member(&app, &admin, "ghost", "peter").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_server"))
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_login_is_refused_when_adding() {
+    let (app, admin) = admin_app().await;
+    let created = create_server(&app, &admin, "Штаб").await;
+    let id = created["id"].as_str().unwrap();
+    // Логина нет среди учёток.
+    let (status, json) = add_member(&app, &admin, id, "ghost").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_account"))
+    );
+    // Невалидный формат логина — тот же отказ: не совпадёт ни с одной учёткой.
+    let (status, json) = add_member(&app, &admin, id, "не валя").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_account"))
+    );
+}
+
+#[tokio::test]
+async fn adding_the_same_member_twice_is_refused() {
+    let (app, admin) = admin_app().await;
+    let created = create_server(&app, &admin, "Штаб").await;
+    let id = created["id"].as_str().unwrap();
+    let _ = member_token(&app, &admin, "peter", "Пётр").await;
+    let (first, _) = add_member(&app, &admin, id, "peter").await;
+    assert_eq!(first, StatusCode::OK);
+    let (second, json) = add_member(&app, &admin, id, "peter").await;
+    assert_eq!(
+        (second, json["error"].clone()),
+        (StatusCode::BAD_REQUEST, json!("bad_request"))
+    );
+}
+
+#[tokio::test]
+async fn removing_a_member_needs_an_admin() {
+    let (app, admin) = admin_app().await;
+    let created = create_server(&app, &admin, "Штаб").await;
+    let id = created["id"].as_str().unwrap();
+    let anna = member_token(&app, &admin, "anna", "Анна").await;
+    let (status, _) = add_member(&app, &admin, id, "anna").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, json) = remove_member(&app, &anna, id, "anna").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden"))
+    );
+}
+
+#[tokio::test]
+async fn removing_an_unknown_login_or_membership_is_refused() {
+    let (app, admin) = admin_app().await;
+    let created = create_server(&app, &admin, "Штаб").await;
+    let id = created["id"].as_str().unwrap();
+    // Неизвестный сервер.
+    let (status, json) = remove_member(&app, &admin, "ghost", "peter").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_server"))
+    );
+    // Учётки нет.
+    let (status, json) = remove_member(&app, &admin, id, "ghost").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_account"))
+    );
+    // Невалидный формат логина — тот же отказ: не совпадёт ни с одной учёткой
+    // (два `@`; кириллица в пути URI не едет, поэтому проверяем телом маршрута).
+    let (status, json) = remove_member(&app, &admin, id, "a@b@c").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_account"))
+    );
+    // Учётка есть, участия нет.
+    let _ = member_token(&app, &admin, "peter", "Пётр").await;
+    let (status, json) = remove_member(&app, &admin, id, "peter").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_membership"))
+    );
+}
+
+#[tokio::test]
+async fn removed_member_loses_the_server_and_the_token() {
+    let scene = seeded_server().await;
+    let (status, mine) = call(&scene.app, "GET", "/api/my/servers", None, Some(&scene.member)).await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(mine["servers"].as_array().unwrap().len(), 1, "участник видит сервер");
+    let (status, _) = room_token(&scene.app, &scene.member, &scene.server, "default", None).await;
+    assert_eq!(status, StatusCode::OK, "пока в составе — токен выдают");
+    // Убрали: сервер пропал из «моих», токен больше не выдают.
+    let (status, _) = remove_member(&scene.app, &scene.admin, &scene.server, "anna").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, mine) = call(&scene.app, "GET", "/api/my/servers", None, Some(&scene.member)).await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(mine["servers"], json!([]), "сервер пропал из «моих»");
+    let (status, json) = room_token(&scene.app, &scene.member, &scene.server, "default", None).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden")),
+        "право на связь — строго по составу"
+    );
+}
+
+#[tokio::test]
+async fn removing_a_member_does_not_touch_the_gate() {
+    let scene = seeded_server().await;
+    let (status, _) = room_token(&scene.app, &scene.member, &scene.server, "default", None).await;
+    assert_eq!(status, StatusCode::OK, "встреча идёт");
+    let asked_before = scene.gate.asked.lock().unwrap().len();
+    let (status, _) = remove_member(&scene.app, &scene.admin, &scene.server, "anna").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        scene.gate.asked.lock().unwrap().len(),
+        asked_before,
+        "убранный участник не выкидывается из идущей встречи: у типажа нет такой операции"
+    );
+}
+
+#[tokio::test]
+async fn leaving_removes_the_membership() {
+    let scene = seeded_server().await;
+    let (status, _) = call(
+        &scene.app,
+        "DELETE",
+        &format!("/api/my/servers/{}", scene.server),
+        None,
+        Some(&scene.member),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, mine) = call(&scene.app, "GET", "/api/my/servers", None, Some(&scene.member)).await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(mine["servers"], json!([]), "сервер пропал из «моих»");
+    let (status, json) = room_token(&scene.app, &scene.member, &scene.server, "default", None).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden")),
+        "токен после ухода не выдают"
+    );
+}
+
+#[tokio::test]
+async fn leaving_without_a_membership_is_refused() {
+    let scene = seeded_server().await;
+    // `anna` — единственная участница: создаём вторую учётку без состава.
+    let admin = &scene.admin;
+    let peter = member_token(&scene.app, admin, "peter", "Пётр").await;
+    let (status, json) = call(
+        &scene.app,
+        "DELETE",
+        &format!("/api/my/servers/{}", scene.server),
+        None,
+        Some(&peter),
+    )
+    .await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_membership"))
+    );
+    // Неизвестный сервер — тот же отказ: участия всё равно нет.
+    let (status, json) = call(&scene.app, "DELETE", "/api/my/servers/ghost", None, Some(&peter)).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_membership"))
+    );
+}
+
+#[tokio::test]
+async fn my_servers_lists_only_the_accounts_servers() {
+    let (app, admin) = admin_app().await;
+    let first = create_server(&app, &admin, "Альфа").await;
+    let second = create_server(&app, &admin, "Бета").await;
+    let anna = member_token(&app, &admin, "anna", "Анна").await;
+    let _ = add_member(&app, &admin, first["id"].as_str().unwrap(), "anna").await;
+    let (status, mine) = call(&app, "GET", "/api/my/servers", None, Some(&anna)).await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(mine["servers"], json!([first]), "только тот, где состою");
+    // У администратора оба: он создатель каждого.
+    let (status, admins) = call(&app, "GET", "/api/my/servers", None, Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{admins}");
+    let listed = admins["servers"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "оба сервера в списке");
     assert!(
-        gate.asked.lock().unwrap().is_empty(),
-        "создание сервера не трогает LiveKit"
+        listed.iter().any(|s| s["id"] == first["id"]) && listed.iter().any(|s| s["id"] == second["id"]),
+        "и «Альфа», и «Бета»"
+    );
+}
+
+#[tokio::test]
+async fn the_roster_shows_logins_names_and_admin_flags() {
+    let (app, admin) = admin_app().await;
+    let created = create_server(&app, &admin, "Штаб").await;
+    let id = created["id"].as_str().unwrap();
+    let anna = member_token(&app, &admin, "anna", "Анна").await;
+    let peter = member_token(&app, &admin, "peter", "Пётр").await;
+    let _ = add_member(&app, &admin, id, "anna").await;
+    let (status, view) = call(&app, "GET", &format!("/api/servers/{id}"), None, Some(&anna)).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    // Полный состав с флагами: создатель-администратор и добавленная участница.
+    let members = view["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2, "полный состав");
+    let root = members.iter().find(|m| m["username"] == "root").unwrap();
+    assert_eq!(
+        root,
+        &json!({ "id": ADMIN_ID, "username": "root", "display_name": "Админ", "is_admin": true })
+    );
+    let anna_entry = members.iter().find(|m| m["username"] == "anna").unwrap();
+    assert_eq!(anna_entry["display_name"], "Анна");
+    assert_eq!(anna_entry["is_admin"], false);
+    // Не-участник сервер не видит.
+    let (status, json) = call(&app, "GET", &format!("/api/servers/{id}"), None, Some(&peter)).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden"))
+    );
+}
+
+#[tokio::test]
+async fn an_admin_who_is_not_a_member_can_view_a_server() {
+    let (app, _, store, _) = test_app();
+    seed_admin(&store, "root", "Админ", ADMIN_ID);
+    seed_admin(&store, "boss", "Босс", SECOND_ADMIN_ID);
+    let root = login_token(&app, "root", PASSWORD).await;
+    let boss = login_token(&app, "boss", PASSWORD).await;
+    let created = create_server(&app, &boss, "Штаб").await;
+    let id = created["id"].as_str().unwrap();
+    // root — администратор, но не участник: просматривать может.
+    let (status, view) = call(&app, "GET", &format!("/api/servers/{id}"), None, Some(&root)).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let members = view["members"].as_array().unwrap();
+    assert_eq!(members.len(), 1, "в составе только создатель");
+    assert_eq!(members[0]["username"], "boss");
+    // Право на связь остаётся строго по составу: root токен не получает.
+    let (status, json) = room_token(&app, &root, id, "default", None).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden")),
+        "админ-не-участник смотрит состав, но не входит в комнату"
+    );
+}
+
+#[tokio::test]
+async fn room_participants_follow_the_roster() {
+    let scene = seeded_server().await;
+    let peter = member_token(&scene.app, &scene.admin, "peter", "Пётр").await;
+    let anna_id = account_id_of(&scene.app, &scene.member).await;
+    *scene.gate.participants.lock().unwrap() =
+        vec![participant(&anna_id, "Анна", proto::TrackSource::Microphone, false)];
+    // Участник видит список комнаты.
+    let (status, json) = participants(&scene.app, &scene.member, &scene.server, "default").await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(
+        json["participants"],
+        json!([{ "identity": anna_id, "name": "Анна", "microphone_on": true, "screen_on": false }])
+    );
+    // Спрошена комната LiveKit этого сервера: `<id сервера>-<id комнаты>`.
+    assert_eq!(*scene.gate.asked.lock().unwrap(), [format!("{}-default", scene.server)]);
+    // Не-участник — 403.
+    let (status, json) = participants(&scene.app, &peter, &scene.server, "default").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden"))
+    );
+    // Неизвестный сервер — 404, неизвестная комната — 404.
+    let (status, json) = participants(&scene.app, &scene.member, "ghost", "default").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_server"))
+    );
+    let (status, json) = participants(&scene.app, &scene.member, &scene.server, "other").await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_room"))
+    );
+}
+
+#[tokio::test]
+async fn room_token_requires_the_roster() {
+    let scene = seeded_server().await;
+    // Не-участник: `peter` — учётка без состава.
+    let _ = member_token(&scene.app, &scene.admin, "peter", "Пётр").await;
+    let peter = login_token(&scene.app, "peter", PASSWORD).await;
+    let (status, json) = room_token(&scene.app, &peter, &scene.server, "default", None).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden"))
+    );
+    assert!(
+        scene.gate.asked.lock().unwrap().is_empty(),
+        "комната LiveKit из-за отказа не создавалась"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_room_is_refused() {
+    let scene = seeded_server().await;
+    let (status, json) = room_token(&scene.app, &scene.member, &scene.server, "other", None).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::NOT_FOUND, json!("unknown_room"))
+    );
+    assert!(
+        scene.gate.asked.lock().unwrap().is_empty(),
+        "до отказа по комнате в LiveKit не ходили"
+    );
+}
+
+#[tokio::test]
+async fn the_token_carries_the_accounts_identity_and_name() {
+    let scene = seeded_server().await;
+    let anna_id = account_id_of(&scene.app, &scene.member).await;
+    let (status, json) = room_token(&scene.app, &scene.member, &scene.server, "default", None).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["url"], "wss://voice.example.com");
+    let payload = jwt_payload(json["token"].as_str().unwrap());
+    assert_eq!(payload["sub"], anna_id.as_str(), "identity — идентификатор учётки");
+    assert_eq!(payload["name"], "Анна", "имя — отображаемое имя учётки");
+    assert_eq!(payload["video"]["room"], format!("{}-default", scene.server));
+    assert_eq!(payload["video"]["roomJoin"], true);
+    assert_eq!(payload["video"]["canPublish"], true);
+    assert_eq!(payload["video"]["canSubscribe"], true);
+    assert_eq!(payload["video"]["canPublishData"], true);
+    // Ключ шифрования едет с токеном: тот самый, что лежит в базе.
+    assert_eq!(
+        json["key"].as_str().unwrap().len(),
+        43,
+        "32 байта в base64url без заполнения"
+    );
+    let stored = scene.store.server_by_id(&scene.server).unwrap().unwrap();
+    assert_eq!(json["key"], B64.encode(stored.key));
+}
+
+#[tokio::test]
+async fn a_name_sent_in_the_body_is_ignored() {
+    let scene = seeded_server().await;
+    let anna_id = account_id_of(&scene.app, &scene.member).await;
+    // Тела больше нет: переданное имя не влияет на личность в токене.
+    let (status, json) = room_token(
+        &scene.app,
+        &scene.member,
+        &scene.server,
+        "default",
+        Some(json!({ "name": "Кто-то другой" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let payload = jwt_payload(json["token"].as_str().unwrap());
+    assert_eq!(payload["name"], "Анна", "имя берётся из учётки, тело игнорируется");
+    assert_eq!(payload["sub"], anna_id.as_str());
+}
+
+#[tokio::test]
+async fn two_tokens_for_the_same_account_carry_the_same_identity() {
+    let scene = seeded_server().await;
+    let anna_id = account_id_of(&scene.app, &scene.member).await;
+    let (_, first) = room_token(&scene.app, &scene.member, &scene.server, "default", None).await;
+    let (_, second) = room_token(&scene.app, &scene.member, &scene.server, "default", None).await;
+    let first_payload = jwt_payload(first["token"].as_str().unwrap());
+    let second_payload = jwt_payload(second["token"].as_str().unwrap());
+    assert_eq!(
+        first_payload["sub"], second_payload["sub"],
+        "identity постоянный: одна учётка — один гость"
+    );
+    assert_eq!(first_payload["sub"], anna_id.as_str());
+}
+
+#[tokio::test]
+async fn participants_are_503_when_livekit_does_not_answer() {
+    let scene = seeded_server().await;
+    scene.gate.participants_fail.store(true, Ordering::SeqCst);
+    let (status, json) = participants(&scene.app, &scene.member, &scene.server, "default").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json["error"], "room_unavailable");
+    assert!(json["detail"].is_string(), "у 503 есть поле detail: {json}");
+}
+
+#[tokio::test]
+async fn token_is_503_when_the_livekit_room_cannot_be_ensured() {
+    let scene = seeded_server().await;
+    scene.gate.ensure_fails.store(true, Ordering::SeqCst);
+    let (status, json) = room_token(&scene.app, &scene.member, &scene.server, "default", None).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("room_unavailable"))
     );
 }
 
@@ -923,12 +1216,4 @@ fn names_are_1_to_64_characters_after_trimming() {
     assert!(name_is_valid(&"я".repeat(64)));
     assert!(!name_is_valid("   "));
     assert!(!name_is_valid(&"я".repeat(65)));
-}
-
-#[test]
-fn secret_matches_only_identical_secrets() {
-    assert!(secret_matches("organizer", "organizer"));
-    assert!(!secret_matches("organizer", "organize"));
-    assert!(!secret_matches("organizer", "organizers"));
-    assert!(!secret_matches("organizer", "organizeS"));
 }

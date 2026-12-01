@@ -9,16 +9,17 @@ use axum::{
 use livekit_protocol as proto;
 use serde::{Deserialize, Serialize};
 
-use crate::store::{StoredAccount, StoredRoom};
+use crate::store::{StoredAccount, StoredMember, StoredRoom, StoredServer};
 
 #[derive(Deserialize)]
 pub struct CreateServerRequestDto {
     pub name: String,
 }
 
+/// Тело `POST /api/servers/<id>/members`: логин добавляемого участника.
 #[derive(Deserialize)]
-pub struct TokenRequestDto {
-    pub name: String,
+pub struct AddMemberRequestDto {
+    pub username: String,
 }
 
 #[derive(Deserialize)]
@@ -63,13 +64,28 @@ impl From<StoredRoom> for RoomDto {
     }
 }
 
-/// Ответ `POST /api/servers`. Ссылка показывается один раз: в базе остаётся только её хеш.
+/// Сервер с комнатами: ответ создания и элемент «моих серверов».
 #[derive(Serialize)]
-pub struct CreatedServerResponse {
+pub struct ServerOverviewDto {
     pub id: String,
     pub name: String,
-    pub url: String,
     pub rooms: Vec<RoomDto>,
+}
+
+impl From<&StoredServer> for ServerOverviewDto {
+    fn from(server: &StoredServer) -> Self {
+        Self {
+            id: server.id.clone(),
+            name: server.name.clone(),
+            rooms: server.rooms.iter().cloned().map(RoomDto::from).collect(),
+        }
+    }
+}
+
+/// Ответ `GET /api/my/servers`.
+#[derive(Serialize)]
+pub struct MyServersResponse {
+    pub servers: Vec<ServerOverviewDto>,
 }
 
 #[derive(Serialize)]
@@ -78,11 +94,33 @@ pub struct ServerDto {
     pub name: String,
 }
 
-/// Ответ `GET /api/server`.
+/// Участник сервера в ответах API. `id` — постоянный идентификатор учётки, он же
+/// identity в `LiveKit`: ключ сопоставления состава и комнаты в У6 (решение плана).
+#[derive(Serialize)]
+pub struct MemberDto {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+}
+
+impl From<&StoredMember> for MemberDto {
+    fn from(member: &StoredMember) -> Self {
+        Self {
+            id: member.account_id.clone(),
+            username: member.username.clone(),
+            display_name: member.display_name.clone(),
+            is_admin: member.is_admin,
+        }
+    }
+}
+
+/// Ответ `GET /api/servers/<id>`: сервер, комнаты и полный состав.
 #[derive(Serialize)]
 pub struct ServerResponse {
     pub server: ServerDto,
     pub rooms: Vec<RoomDto>,
+    pub members: Vec<MemberDto>,
 }
 
 #[derive(Serialize)]
@@ -142,10 +180,11 @@ pub struct LoginResponse {
 pub enum ApiError {
     Unauthorized,
     BadRequest,
-    InvalidLink,
     UnknownRoom,
-    Forbidden,      // 403 "forbidden": сессия есть, прав нет
-    UnknownAccount, // 404 "unknown_account": логина нет
+    Forbidden,         // 403 "forbidden": сессия есть, прав нет
+    UnknownAccount,    // 404 "unknown_account": логина нет
+    UnknownServer,     // 404 "unknown_server": сервера нет
+    UnknownMembership, // 404 "unknown_membership": участия в составе нет
     /// `LiveKit` или база не ответили; в значении — причина.
     RoomUnavailable(String),
 }
@@ -155,10 +194,11 @@ impl IntoResponse for ApiError {
         let (status, code, detail) = match self {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized", String::new()),
             Self::BadRequest => (StatusCode::BAD_REQUEST, "bad_request", String::new()),
-            Self::InvalidLink => (StatusCode::FORBIDDEN, "invalid_link", String::new()),
             Self::UnknownRoom => (StatusCode::NOT_FOUND, "unknown_room", String::new()),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden", String::new()),
             Self::UnknownAccount => (StatusCode::NOT_FOUND, "unknown_account", String::new()),
+            Self::UnknownServer => (StatusCode::NOT_FOUND, "unknown_server", String::new()),
+            Self::UnknownMembership => (StatusCode::NOT_FOUND, "unknown_membership", String::new()),
             Self::RoomUnavailable(detail) => (StatusCode::SERVICE_UNAVAILABLE, "room_unavailable", detail),
         };
         let body = if detail.is_empty() {
