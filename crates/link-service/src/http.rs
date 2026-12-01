@@ -205,12 +205,7 @@ async fn add_member(
             "участник уже в составе" => ApiError::BadRequest,
             _ => storage_error(&error),
         })?;
-    Ok(Json(MemberDto {
-        id: account.id,
-        username: account.username,
-        display_name: account.display_name,
-        is_admin: account.is_admin,
-    }))
+    Ok(Json(MemberDto::from(&account)))
 }
 
 /// Убирание участника по логину: только администратор.
