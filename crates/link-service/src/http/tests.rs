@@ -8,7 +8,7 @@ use super::dto::ParticipantDto;
 use super::gate::{BoxFut, RoomError, RoomGate, listed, room_options};
 use super::*;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use http_body_util::BodyExt;
@@ -131,6 +131,20 @@ async fn call_raw(app: &Router, method: &str, uri: &str, body: &str, auth: Optio
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, json)
+}
+
+/// Запрос без авторизации и без JSON: статус, заголовки и тело — для статики консоли.
+async fn call_full(app: &Router, uri: &str) -> (StatusCode, HeaderMap, String) {
+    let response = app
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    (status, headers, body)
 }
 
 const PASSWORD: &str = "parol-12345";
@@ -1339,4 +1353,46 @@ fn names_are_1_to_64_characters_after_trimming() {
     assert!(name_is_valid(&"я".repeat(64)));
     assert!(!name_is_valid("   "));
     assert!(!name_is_valid(&"я".repeat(65)));
+}
+
+/// Консоль отдаётся без сессии: страница сама и есть форма входа (спека У4, раздел 6).
+#[tokio::test]
+async fn the_admin_page_is_served_without_a_session() {
+    let (app, _gate, _store, _limiter) = test_app();
+    let (status, headers, body) = call_full(&app, "/admin").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(headers["cache-control"], "no-store");
+    let csp = headers["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert!(body.contains("<title>kiotalk — консоль администратора</title>"));
+}
+
+/// Ассеты консоли: свои типы, тот же запрет кэша и CSP (спека У4, разделы 3 и 6).
+#[tokio::test]
+async fn admin_assets_carry_types_and_no_store() {
+    let (app, _gate, _store, _limiter) = test_app();
+    for (uri, content_type) in [
+        ("/admin/admin.css", "text/css; charset=utf-8"),
+        ("/admin/admin.js", "text/javascript; charset=utf-8"),
+    ] {
+        let (status, headers, _body) = call_full(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(headers["content-type"], content_type, "{uri}");
+        assert_eq!(headers["cache-control"], "no-store", "{uri}");
+        let csp = headers["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("default-src 'none'"), "{uri}: {csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{uri}: {csp}");
+    }
+}
+
+/// Прочие пути под `/admin` не существуют — страница ровно одна (спека У4, раздел 6).
+#[tokio::test]
+async fn unknown_admin_paths_are_not_found() {
+    let (app, _gate, _store, _limiter) = test_app();
+    for uri in ["/admin/", "/admin/nope"] {
+        let (status, _headers, _body) = call_full(&app, uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
 }

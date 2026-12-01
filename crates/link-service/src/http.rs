@@ -4,7 +4,11 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{
+        HeaderMap, HeaderName, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_TYPE},
+    },
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 
@@ -50,7 +54,48 @@ pub fn router(state: AppState) -> Router {
         .route("/api/servers/{id}/members/{username}", delete(remove_member))
         .route("/api/servers/{id}/rooms/{room}/participants", get(participants))
         .route("/api/servers/{id}/rooms/{room}/token", post(token))
+        .route("/admin", get(admin_page))
+        .route("/admin/admin.css", get(admin_stylesheet))
+        .route("/admin/admin.js", get(admin_script))
         .with_state(state)
+}
+
+/// Страница и ассеты веб-консоли администратора: собираются Vite из `admin-ui/`,
+/// встраиваются в бинарь — деплой не везёт файлы отдельно (спека У4, разделы 3 и 6).
+const ADMIN_PAGE_HTML: &str = include_str!("../assets/admin/index.html");
+const ADMIN_STYLESHEET_CSS: &str = include_str!("../assets/admin/admin.css");
+const ADMIN_SCRIPT_JS: &str = include_str!("../assets/admin/admin.js");
+
+/// CSP консоли: внешних ресурсов нет по построению; `frame-ancestors` — отдельно,
+/// у неё нет значения по умолчанию из `default-src` (спека У4, раздел 3).
+const ADMIN_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+/// Ответ со статикой консоли: тип, запрет кэша и CSP на каждом файле.
+fn admin_asset(content_type: &'static str, body: &'static str) -> Response {
+    (
+        [
+            (CONTENT_TYPE, content_type),
+            (CACHE_CONTROL, "no-store"),
+            (HeaderName::from_static("content-security-policy"), ADMIN_CSP),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Страница консоли: отдаётся без сессии — сама и есть форма входа (спека У4, раздел 6).
+async fn admin_page() -> Response {
+    admin_asset("text/html; charset=utf-8", ADMIN_PAGE_HTML)
+}
+
+/// Стили консоли (спека У4, раздел 6).
+async fn admin_stylesheet() -> Response {
+    admin_asset("text/css; charset=utf-8", ADMIN_STYLESHEET_CSS)
+}
+
+/// Скрипт консоли (спека У4, раздел 6).
+async fn admin_script() -> Response {
+    admin_asset("text/javascript; charset=utf-8", ADMIN_SCRIPT_JS)
 }
 
 /// Секрет из заголовка `Authorization: Bearer …`.
