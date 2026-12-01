@@ -96,13 +96,12 @@ async fn publish_and_report(
         Ok(publication) => {
             let sid = publication.sid();
             // Заглушка ставится сразу после публикации: вход с «выключено» появляется
-            // в комнате с уже заглушенным треком.
-            if let Some(publication) = lp.get_track_publication(&sid) {
-                if on {
-                    publication.unmute();
-                } else {
-                    publication.mute();
-                }
+            // в комнате с уже заглушенным треком. Глушится дескриптор из переговорки:
+            // повторный поиск мог не найти публикацию и молча оставить трек открытым.
+            if on {
+                publication.unmute();
+            } else {
+                publication.mute();
             }
             let _ = result.send(MicOutcome {
                 on,

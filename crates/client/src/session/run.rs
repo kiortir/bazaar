@@ -393,6 +393,13 @@ pub(crate) async fn run(
                             publication.unmute();
                         }
                         mic_muted = false;
+                        // Эфир вернулся: запись своего микрофона продолжается тем же
+                        // тапом, что и при публикации (включение при идущей записи).
+                        if let (Some(recording), Some(tract)) = (&mut recording, &tract) {
+                            if let Err(error) = recording.attach_local(tract.add_tap()) {
+                                log::warn!("запись своего микрофона: {error}");
+                            }
+                        }
                         send_microphone!();
                     }
                     MicAction::Mute => {
@@ -402,6 +409,11 @@ pub(crate) async fn run(
                             publication.mute();
                         }
                         mic_muted = true;
+                        // Эфир кончился: заглушенный трек комната не слышит, и запись
+                        // его не ведёт — то же, что при снятии публикации.
+                        if let Some(recording) = &mut recording {
+                            recording.detach(&local_identity);
+                        }
                         send_microphone!();
                     }
                     MicAction::Publish | MicAction::StartAndPublish => {
@@ -643,6 +655,12 @@ pub(crate) async fn run(
                         // Эхо собственного мьюта: заглушка — факт SDK, цикл держит флаг при нём.
                         if identity == local_identity && publication.source() == TrackSource::Microphone {
                             mic_muted = true;
+                            // Эфир кончился и по эху сервера (мьют мог прийти не по кнопке):
+                            // запись и уровень показывают то, что уходит в комнату.
+                            if let Some(recording) = &mut recording {
+                                recording.detach(&local_identity);
+                            }
+                            sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
                         }
                         send_participants!();
                     }
@@ -652,6 +670,13 @@ pub(crate) async fn run(
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
                         if identity == local_identity && publication.source() == TrackSource::Microphone {
                             mic_muted = false;
+                            // Эфир вернулся: запись своего микрофона продолжается тем же
+                            // тапом. По кнопке она уже началась в `Unmute` — замена безопасна.
+                            if let (Some(recording), Some(tract)) = (&mut recording, &tract) {
+                                if let Err(error) = recording.attach_local(tract.add_tap()) {
+                                    log::warn!("запись своего микрофона: {error}");
+                                }
+                            }
                         }
                         send_participants!();
                     }
@@ -683,8 +708,11 @@ pub(crate) async fn run(
                         mic_muted = local.get_track_publication(&sid).is_some_and(|p| p.is_muted());
                         published = Some(sid);
                         // Свой микрофон в запись идёт подпиской на обработанные кадры тракта:
-                        // там то, что ушло в эфир. Чтение живёт, пока трек опубликован.
-                        if let (Some(recording), Some(tract)) = (&mut recording, &tract) {
+                        // там то, что ушло в эфир. Заглушенный при публикации трек эфир не
+                        // получает — чтение начинается, только когда микрофон «в эфире».
+                        if !mic_muted
+                            && let (Some(recording), Some(tract)) = (&mut recording, &tract)
+                        {
                             if let Err(error) = recording.attach_local(tract.add_tap()) {
                                 log::warn!("запись своего микрофона: {error}");
                             }
@@ -997,7 +1025,10 @@ pub(crate) async fn run(
                     // Подъём тракта (StartAndPublish) не удался — тракта у цикла и не было:
                     // чистить нечего, следующее включение стартует свежий. Путь Publish
                     // живой тракт не трогает: работник публиковал клон его источника,
-                    // неудавшаяся переговорка тракт не убивает.
+                    // неудавшаяся переговорка тракт не убивает. Отложенный `SelectMicrophone`
+                    // при неудаче не сбрасывается: он применится к следующему удачному
+                    // тракту через `switch_device` — пользователь услышит один перезапуск
+                    // захвата устройства, так задумано (отложенные записи при отказе живут).
                     send_microphone!();
                     // Форс-откат оптимистичной строки: дифф увидел бы «без изменений»
                     // и не вернул бы её к истине.
@@ -1029,6 +1060,16 @@ pub(crate) async fn run(
                     mic_muted = local.get_track_publication(&sid).is_some_and(|p| p.is_muted());
                     published = Some(sid);
                     sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
+                    // Событие SDK о публикации могло обогнать исход работника: тракта тогда
+                    // ещё не было, и запись своего микрофона не началась. Здесь обе части
+                    // на месте — запись начинается сразу, не дожидаясь републикации.
+                    if !mic_muted
+                        && let (Some(recording), Some(tract)) = (&mut recording, &tract)
+                    {
+                        if let Err(error) = recording.attach_local(tract.add_tap()) {
+                            log::warn!("запись своего микрофона: {error}");
+                        }
+                    }
                     send_microphone!();
                     // Отложенные к вернувшемуся тракту настройки — по одной, «последний выигрывает».
                     if let Some(device) = deferred_mic_device.take()
@@ -1286,6 +1327,10 @@ pub(crate) async fn run(
 /// Снимок присутствующих по комнате: с ним список окна сверяется на тике и при
 /// `Reconnected`. «Микрофон включён» — публикация микрофона не заглушена; экран —
 /// есть публикация показа, и кодек читается из неё же.
+///
+/// `remote_participants()` — `HashMap`: порядок обхода не задан, и новые ряды
+/// `remote_rows` приходят в непредсказуемом порядке. Ничто не вправе полагаться
+/// на порядок строк: окно сортирует список само (`participants_list`).
 fn snapshot_present(room: &Room) -> Vec<ParticipantSnapshot> {
     room.remote_participants()
         .into_values()

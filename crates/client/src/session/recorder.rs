@@ -4,7 +4,11 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    sync::mpsc::{self, RecvTimeoutError, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -23,6 +27,10 @@ use crate::session::ParticipantRow;
 
 /// Так часто писатель сверяет дорожки со временем.
 const TICK: Duration = Duration::from_millis(100);
+/// Столько нить пересылки ждёт кадр между проверками сигнала остановки. Живой тракт
+/// присылает кадры каждые ~10 мс — сигнал замечается по следующему кадру; интервал
+/// нужен, только если кадры встали (застрявший захват): и тогда ожидание незаметно.
+const FORWARD_POLL: Duration = Duration::from_millis(50);
 /// Столько сессия ждёт от писателя подтверждения, что файлы закрыты. Меньше запасного таймера
 /// окна (`EXIT_GRACE` в `app.rs`): окно не закроется раньше, чем сессия сдастся сама.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -70,6 +78,10 @@ pub struct Recorder {
 /// Чтение своего микрофона: обработанные кадры тракта и нить пересылки писателю.
 struct LocalReading {
     identity: String,
+    /// Сигнал «эфир кончился»: нить пересылки уходит по нему, не дожидаясь смерти
+    /// тракта. Заглушенный микрофон тракт не роняет — без сигнала `join` в
+    /// `detach_local` ждал бы, пока тракт умрёт, и висел бы вечно.
+    stopped: Arc<AtomicBool>,
     forwarding: Option<thread::JoinHandle<()>>,
 }
 
@@ -193,28 +205,47 @@ impl Recorder {
     /// Подключает запись СВОЕГО микрофона: готовые обработанные кадры тракта (`tract.rs`).
     /// Запись ведёт то, что услышали участники; фильтр выключен — те же кадры без обработки.
     /// Повторный вызов заменяет подписку: так звучит включение микрофона при идущей записи.
+    /// Прежняя нить уходит по сигналу остановки — замена не ждёт смерти тракта.
     pub fn attach_local(&mut self, incoming: mpsc::Receiver<Vec<i16>>) -> Result<(), String> {
         self.detach_local();
         let identity = self.local_identity.clone();
         let tx = self.tx.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
         let forwarding = thread::Builder::new()
             .name("recording-local".to_string())
-            .spawn(move || {
-                for samples in incoming {
-                    // Время кадра отмечается здесь: затор писателя не должен превращаться в тишину.
-                    let audio = Message::Audio {
-                        identity: identity.clone(),
-                        at: Instant::now(),
-                        samples,
-                    };
-                    if tx.send(audio).is_err() {
-                        break;
+            .spawn({
+                let stopped = Arc::clone(&stopped);
+                move || loop {
+                    match incoming.recv_timeout(FORWARD_POLL) {
+                        Ok(samples) => {
+                            // Сигнал проверяется до пересылки: кадры, пришедшие после
+                            // «эфир кончился», в запись не попадают. Не пересланное
+                            // попутно теряется — это меньше кадра тишины.
+                            if stopped.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let audio = Message::Audio {
+                                identity: identity.clone(),
+                                at: Instant::now(),
+                                samples,
+                            };
+                            if tx.send(audio).is_err() {
+                                break;
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            if stopped.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
             })
             .map_err(|error| format!("нить пересылки: {error}"))?;
         self.local = Some(LocalReading {
             identity: self.local_identity.clone(),
+            stopped,
             forwarding: Some(forwarding),
         });
         Ok(())
@@ -233,8 +264,10 @@ impl Recorder {
     /// Останавливает чтение своего микрофона, если оно шло.
     fn detach_local(&mut self) {
         if let Some(mut local) = self.local.take() {
-            // Приёмник дропается нитью пересылки по концу цикла: тракт уберёт свой канал
-            // при следующей отправке. Пересылку дожидаемся, чтобы хвост не попал в новую запись.
+            // Сигнал будит нить пересылки даже при живом тракте: тракт уберёт свой
+            // канал при следующей отправке (приёмник дропается нитью по концу цикла).
+            // Пересылку дожидаемся, чтобы хвост не попал в новую запись.
+            local.stopped.store(true, Ordering::Relaxed);
             if let Some(forwarding) = local.forwarding.take() {
                 let _ = forwarding.join();
             }
