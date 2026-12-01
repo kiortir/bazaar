@@ -469,6 +469,26 @@ impl Store for SqliteStore {
     }
 }
 
+/// Тестовый зонд: колонки базы, которых нет в `Store`.
+#[cfg(test)]
+impl SqliteStore {
+    /// Прямой зонд колонки `creator_account_id`: база в памяти заново не открывается,
+    /// тестам остаётся коннекшн самого хранилища.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку SQLite, если запрос не выполнился.
+    pub fn creator_account_id_of(&self, server_id: &str) -> rusqlite::Result<Option<String>> {
+        self.lock()
+            .query_row(
+                "SELECT creator_account_id FROM servers WHERE id = ?1",
+                params![server_id],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -609,6 +629,13 @@ mod tests {
             .unwrap();
         assert!(!columns.iter().any(|name| name == "link_hash"), "{columns:?}");
         assert!(columns.iter().any(|name| name == "creator_account_id"), "{columns:?}");
+        // У старых серверов создатель пуст: миграция сознательно не восстанавливает связь.
+        let creator: Option<String> = probe
+            .query_row("SELECT creator_account_id FROM servers WHERE id = 'srv'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(creator, None, "у старого сервера создатель не заполнен");
         assert_eq!(
             probe
                 .query_row("SELECT COUNT(*) FROM members", [], |row| row.get::<_, i64>(0))

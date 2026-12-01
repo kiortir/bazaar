@@ -403,9 +403,18 @@ async fn an_empty_or_oversized_server_name_is_refused() {
 
 #[tokio::test]
 async fn created_server_is_visible_to_its_creator_at_once() {
-    let (app, admin) = admin_app().await;
+    // Приложение собирается вручную: зонду колонки нужен коннекшн хранилища.
+    let (app, _, store, _) = test_app();
+    seed_admin(&store, "root", "Админ", ADMIN_ID);
+    let admin = login_token(&app, "root", PASSWORD).await;
     let created = create_server(&app, &admin, "Штаб").await;
     let id = created["id"].as_str().unwrap();
+    // Создатель заполнен в самой колонке `creator_account_id`, а не только по составу.
+    assert_eq!(
+        store.creator_account_id_of(id).unwrap(),
+        Some(ADMIN_ID.to_string()),
+        "у нового сервера создатель в колонке creator_account_id"
+    );
     // Сразу в «моих серверах».
     let (status, mine) = call(&app, "GET", "/api/my/servers", None, Some(&admin)).await;
     assert_eq!(status, StatusCode::OK, "{mine}");

@@ -115,6 +115,17 @@ impl From<&StoredMember> for MemberDto {
     }
 }
 
+impl From<&StoredAccount> for MemberDto {
+    fn from(account: &StoredAccount) -> Self {
+        Self {
+            id: account.id.clone(),
+            username: account.username.clone(),
+            display_name: account.display_name.clone(),
+            is_admin: account.is_admin,
+        }
+    }
+}
+
 /// Ответ `GET /api/servers/<id>`: сервер, комнаты и полный состав.
 #[derive(Serialize)]
 pub struct ServerResponse {
