@@ -12,9 +12,10 @@ use crate::{
     auth::{self, Identity, LoginLimiter},
     config::Config,
     http::dto::{
-        AccountDto, AddMemberRequestDto, ApiError, ChangePasswordRequestDto, CreateAccountRequestDto,
+        AccountDto, AccountsResponse, AddMemberRequestDto, ApiError, ChangePasswordRequestDto, CreateAccountRequestDto,
         CreateServerRequestDto, LoginRequestDto, LoginResponse, MemberDto, MyServersResponse, ParticipantDto,
-        ParticipantsResponse, RoomDto, ServerDto, ServerOverviewDto, ServerResponse, SetPasswordRequestDto,
+        ParticipantsResponse, RoomDto, ServerDto, ServerOverviewDto, ServerResponse, ServersResponse,
+        SetPasswordRequestDto,
     },
     http::gate::RoomGate,
     ident::{random_account_id, random_id, random_key, random_session_token},
@@ -39,11 +40,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me", get(me))
         .route("/api/logout", post(logout))
         .route("/api/me/password", post(change_password))
-        .route("/api/accounts", post(create_account))
+        .route("/api/accounts", post(create_account).get(list_accounts))
         .route("/api/accounts/{username}/password", post(admin_set_password))
         .route("/api/my/servers", get(my_servers))
         .route("/api/my/servers/{id}", delete(leave_server))
-        .route("/api/servers", post(create_server))
+        .route("/api/servers", post(create_server).get(list_servers))
         .route("/api/servers/{id}", get(server_view))
         .route("/api/servers/{id}/members", post(add_member))
         .route("/api/servers/{id}/members/{username}", delete(remove_member))
@@ -123,6 +124,30 @@ async fn my_servers(State(state): State<AppState>, headers: HeaderMap) -> Result
         .my_servers(&account.id)
         .map_err(|error| storage_error(&error))?;
     Ok(Json(MyServersResponse {
+        servers: servers.iter().map(ServerOverviewDto::from).collect(),
+    }))
+}
+
+/// Все учётные записи: только администратору; хеши паролей наружу не выходят.
+async fn list_accounts(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<AccountsResponse>, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let accounts = state.store.accounts().map_err(|error| storage_error(&error))?;
+    Ok(Json(AccountsResponse {
+        accounts: accounts.iter().map(AccountDto::from).collect(),
+    }))
+}
+
+/// Все серверы: только администратору; тот же вид, что у «моих серверов».
+async fn list_servers(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<ServersResponse>, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let servers = state.store.servers().map_err(|error| storage_error(&error))?;
+    Ok(Json(ServersResponse {
         servers: servers.iter().map(ServerOverviewDto::from).collect(),
     }))
 }

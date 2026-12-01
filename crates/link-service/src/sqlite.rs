@@ -282,6 +282,55 @@ impl Store for SqliteStore {
         Ok(servers)
     }
 
+    fn accounts(&self) -> Result<Vec<StoredAccount>, StoreError> {
+        let conn = self.lock();
+        let mut statement = conn
+            .prepare("SELECT id, username, display_name, password_hash, is_admin FROM accounts ORDER BY username")
+            .map_err(error)?;
+        statement
+            .query_map([], |row| {
+                Ok(StoredAccount {
+                    id: row.get(0)?,
+                    username: row.get(1)?,
+                    display_name: row.get(2)?,
+                    password_hash: row.get(3)?,
+                    is_admin: row.get::<_, i64>(4)? != 0,
+                })
+            })
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)
+    }
+
+    fn servers(&self) -> Result<Vec<StoredServer>, StoreError> {
+        let conn = self.lock();
+        let mut statement = conn
+            .prepare("SELECT id, name, key FROM servers ORDER BY id")
+            .map_err(error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        let mut servers = Vec::with_capacity(rows.len());
+        for (id, name, key) in rows {
+            let rooms = rooms_of(&conn, &id)?;
+            servers.push(StoredServer {
+                id: id.clone(),
+                name,
+                key: server_key(&id, key)?,
+                rooms,
+            });
+        }
+        Ok(servers)
+    }
+
     fn members_of(&self, server_id: &str) -> Result<Vec<StoredMember>, StoreError> {
         let conn = self.lock();
         let mut statement = conn

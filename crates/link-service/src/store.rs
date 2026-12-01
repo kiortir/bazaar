@@ -120,6 +120,18 @@ pub trait Store: Send + Sync {
     ///
     /// Возвращает `StoreError`, если база недоступна или ответила ошибкой.
     fn my_servers(&self, account_id: &str) -> Result<Vec<StoredServer>, StoreError>;
+    /// Все учётные записи в порядке логинов: список для администратора.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна или ответила ошибкой.
+    fn accounts(&self) -> Result<Vec<StoredAccount>, StoreError>;
+    /// Все серверы в порядке их идентификаторов: список для администратора.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если база недоступна или ответила ошибкой.
+    fn servers(&self) -> Result<Vec<StoredServer>, StoreError>;
     /// Состав сервера: данные учёток участников.
     ///
     /// # Errors

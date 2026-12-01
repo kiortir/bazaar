@@ -548,6 +548,71 @@ async fn malformed_body_on_member_addition_is_bad_request() {
 }
 
 #[tokio::test]
+async fn accounts_listing_requires_admin() {
+    let (app, admin) = admin_app().await;
+    let anna = member_token(&app, &admin, "anna", "Анна").await;
+    let (status, json) = call(&app, "GET", "/api/accounts", None, Some(&anna)).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden"))
+    );
+}
+
+#[tokio::test]
+async fn accounts_listing_lists_every_account_by_username() {
+    let (app, admin) = admin_app().await;
+    let _ = member_token(&app, &admin, "boris", "Борис").await;
+    let _ = member_token(&app, &admin, "anna", "Анна").await;
+    let (status, json) = call(&app, "GET", "/api/accounts", None, Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let accounts = json["accounts"].as_array().unwrap();
+    let logins: Vec<_> = accounts.iter().map(|a| a["username"].as_str().unwrap()).collect();
+    assert_eq!(logins, ["anna", "boris", "root"], "все учётки в порядке логинов");
+    assert!(
+        accounts.iter().all(|a| a.get("password_hash").is_none()),
+        "хеш пароля наружу не выходит"
+    );
+    assert!(
+        accounts
+            .iter()
+            .all(|a| a["id"].is_string() && a["display_name"].is_string() && a["is_admin"].is_boolean()),
+        "поля AccountDto на месте"
+    );
+}
+
+#[tokio::test]
+async fn servers_listing_requires_admin() {
+    let (app, admin) = admin_app().await;
+    let anna = member_token(&app, &admin, "anna", "Анна").await;
+    let (status, json) = call(&app, "GET", "/api/servers", None, Some(&anna)).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::FORBIDDEN, json!("forbidden"))
+    );
+}
+
+#[tokio::test]
+async fn servers_listing_lists_every_server_by_id() {
+    let (app, admin) = admin_app().await;
+    create_server(&app, &admin, "Второй").await;
+    create_server(&app, &admin, "Первый").await;
+    let (status, json) = call(&app, "GET", "/api/servers", None, Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let servers = json["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2, "все серверы, не только свои");
+    let ids: Vec<_> = servers.iter().map(|s| s["id"].as_str().unwrap()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    assert_eq!(ids, sorted, "порядок по идентификаторам");
+    let entry = &servers[0];
+    assert!(
+        entry["rooms"].is_array() && entry["name"].is_string(),
+        "вид как у my/servers"
+    );
+    assert!(entry.get("key").is_none(), "ключ шифрования наружу не выходит");
+}
+
+#[tokio::test]
 async fn removing_a_member_needs_an_admin() {
     let (app, admin) = admin_app().await;
     let created = create_server(&app, &admin, "Штаб").await;
