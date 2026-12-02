@@ -12,7 +12,7 @@ use crate::ui::screens::profile::{NAME_NOT_SAVED, PASSWORD_CHANGED, WRONG_OLD_PA
 use crate::ui::screens::room::Room;
 use crate::ui::screens::servers::{Servers, ServersStatus};
 
-use super::{ApiOutcome, App, LoginAttempt, PendingLeave, Screen, ServerState, ServerView};
+use super::{ApiOutcome, App, LoginAttempt, PasswordWindow, PendingLeave, Screen, ServerState, ServerView};
 
 /// Чей 401 вне входа (OW-24): старого токена в окне смены пароля или истёкшей
 /// сессии. Один диспетчер решает для всех «401 вне входа» — иначе ветки расходятся.
@@ -56,7 +56,7 @@ impl App {
         // или догнавший уже вышедшего пользователя ответ — чужой, молча опускается.
         match attempt {
             LoginAttempt::Relogin => {
-                if self.pending_relogin {
+                if self.password_window == PasswordWindow::Relogining {
                     self.apply_relogin(result);
                 }
                 return;
@@ -99,7 +99,7 @@ impl App {
     /// встречи встреча закрывается первой, и за «Входом» не остаётся живых
     /// микрофона и записи; без встречи — обычный тихий выход.
     fn apply_relogin(&mut self, result: Result<api::Login, ApiError>) {
-        self.pending_relogin = false;
+        self.password_window = PasswordWindow::None;
         if let Ok(login) = result {
             self.settings.session_token = login.token;
             self.account = Some(login.account);
@@ -146,7 +146,9 @@ impl App {
     fn apply_password(&mut self, new: String, result: Result<(), ApiError>) {
         match result {
             Ok(()) => {
-                self.pending_relogin = true;
+                // Смена прошла: окно продолжается авто-перелогином — его ответ
+                // применится по метке `LoginAttempt::Relogin`.
+                self.password_window = PasswordWindow::Relogining;
                 let base = self.settings.service_url.clone();
                 let username = self
                     .account
@@ -157,6 +159,7 @@ impl App {
             }
             Err(ApiError::Unauthorized) => self.session_expired(),
             Err(error) => {
+                self.password_window = PasswordWindow::None;
                 if let Some(profile) = self.profile.as_mut() {
                     profile.busy = false;
                     profile.password_error = Some(match error {
@@ -248,7 +251,7 @@ impl App {
         self.settings.session_token.clear();
         self.account = None;
         self.profile = None;
-        self.pending_relogin = false;
+        self.password_window = PasswordWindow::None;
         self.pending = None;
         self.leave_ask = None;
         self.save_settings();
@@ -273,10 +276,10 @@ impl App {
         self.sign_out_silently();
     }
 
-    /// Идёт ли смена пароля: запрос профиля в полёте (`busy`) или авто-перелогин
-    /// (Р15).
+    /// Идёт ли смена пароля: запрос в полёте (`Changing`) или авто-перелогин
+    /// (`Relogining`) — любое открытое состояние окна смены пароля (Р15).
     fn password_change_in_flight(&self) -> bool {
-        self.pending_relogin || self.profile.as_ref().is_some_and(|profile| profile.busy)
+        self.password_window != PasswordWindow::None
     }
 
     /// Чей пришёл 401 вне входа (Р8, OW-24): в окне смены пароля сервис уже отозвал
