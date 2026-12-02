@@ -94,6 +94,7 @@ fn app_signing_in() -> App {
 fn login_ok() -> ApiOutcome {
     ApiOutcome::Login {
         base: "https://talk.example.com".into(),
+        attempt: LoginAttempt::Manual,
         result: Ok(api::Login {
             token: TOKEN.into(),
             account: account(),
@@ -105,6 +106,7 @@ fn login_ok() -> ApiOutcome {
 fn login_err(error: ApiError) -> ApiOutcome {
     ApiOutcome::Login {
         base: "https://talk.example.com".into(),
+        attempt: LoginAttempt::Manual,
         result: Err(error),
     }
 }
@@ -481,10 +483,11 @@ fn login_sends_the_password_exactly_as_typed() {
     };
     let ApiOutcome::Login {
         base: gone,
+        attempt: LoginAttempt::Manual,
         result: Ok(login),
     } = outcome
     else {
-        panic!("вход на сервер-петлю — исход Ok: {outcome:?}")
+        panic!("вход на сервер-петлю — исход Ok ручной попытки: {outcome:?}")
     };
     assert_eq!(gone, base, "исход несёт адрес, куда ушёл запрос (ревью У6 M2)");
     assert_eq!(login.token, TOKEN);
@@ -1477,10 +1480,21 @@ fn password_draft(app: &mut App, old: &str, new: &str) {
 fn relogin_ok(token: &str) -> ApiOutcome {
     ApiOutcome::Login {
         base: SERVICE.into(),
+        attempt: LoginAttempt::Relogin,
         result: Ok(api::Login {
             token: token.into(),
             account: account(),
         }),
+    }
+}
+
+/// Отказ авто-перелогина: сессий больше нет — токен отозван сменой пароля.
+/// Адрес запроса — тот, что хранится в настройках окна.
+fn relogin_err(error: ApiError) -> ApiOutcome {
+    ApiOutcome::Login {
+        base: SERVICE.into(),
+        attempt: LoginAttempt::Relogin,
+        result: Err(error),
     }
 }
 
@@ -1573,7 +1587,7 @@ fn password_success_relogins_and_keeps_token() {
             result: Ok(()),
         },
     );
-    assert!(app.pending_relogin, "авто-перелогин пошёл");
+    assert_eq!(app.password_window, PasswordWindow::Relogining, "авто-перелогин пошёл");
     feed_outcome(&mut app, relogin_ok("новый-токен"));
     assert_eq!(
         app.settings.session_token, "новый-токен",
@@ -1604,7 +1618,7 @@ fn password_relogin_failure_opens_login() {
             result: Ok(()),
         },
     );
-    feed_outcome(&mut app, login_err(ApiError::BadCredentials));
+    feed_outcome(&mut app, relogin_err(ApiError::BadCredentials));
     assert!(
         matches!(app.screen, Screen::Login(_)),
         "неудавшийся авто-перелогин — экран «Вход»"
@@ -1649,7 +1663,11 @@ fn name_401_and_password_401_expire_session_quietly() {
     assert!(matches!(app.screen, Screen::Login(_)), "401 пароля — «Вход»");
     assert!(app.profile.is_none(), "диалог закрыт — резервного текста в нём нет");
     assert!(app.settings.session_token.is_empty(), "токен стёрт");
-    assert!(!app.pending_relogin, "перелогин не заводится: сессия кончилась");
+    assert_eq!(
+        app.password_window,
+        PasswordWindow::None,
+        "перелогин не заводится: сессия кончилась"
+    );
     assert!(app.toasts.texts(Instant::now()).is_empty(), "тихо: без тостов");
 }
 
@@ -1719,7 +1737,7 @@ fn relogin_failure_in_room_closes_the_meeting_first() {
             result: Ok(()),
         },
     );
-    feed_outcome(&mut app, login_err(ApiError::Unavailable));
+    feed_outcome(&mut app, relogin_err(ApiError::Unavailable));
     assert!(app.forced_sign_out, "принудительный выход, как при 401 встречи");
     assert_eq!(
         drain(&mut rx),
@@ -1747,7 +1765,11 @@ fn relogin_failure_in_room_closes_the_meeting_first() {
     assert!(matches!(app.screen, Screen::Login(_)), "после `Left` — «Вход»");
     assert!(app.settings.session_token.is_empty(), "токен стёрт");
     assert!(!app.forced_sign_out, "флаг принудительного выхода снят");
-    assert!(!app.pending_relogin, "перелогин не висит: сессия кончилась");
+    assert_eq!(
+        app.password_window,
+        PasswordWindow::None,
+        "перелогин не висит: сессия кончилась"
+    );
     assert!(app.account.is_none(), "учётной записи больше нет");
     assert!(
         app.toasts.texts(Instant::now()).is_empty(),
@@ -1786,13 +1808,13 @@ fn password_change_poll_401_during_relogin_is_ignored() {
             result: Ok(()),
         },
     );
-    assert!(app.pending_relogin, "авто-перелогин пошёл");
+    assert_eq!(app.password_window, PasswordWindow::Relogining, "авто-перелогин пошёл");
     feed_outcome(&mut app, poll_401());
     assert!(
         matches!(app.screen, Screen::Server(_)),
         "401 в окне перелогина не уводит на «Вход»"
     );
-    assert!(app.pending_relogin, "перелогин не сломан");
+    assert_eq!(app.password_window, PasswordWindow::Relogining, "перелогин не сломан");
     assert_eq!(app.settings.session_token, TOKEN, "старый токен до ответа перелогина");
     assert!(app.toasts.texts(Instant::now()).is_empty(), "тихо: без тостов");
 
@@ -1856,6 +1878,75 @@ fn password_change_poll_401_during_relogin_is_ignored() {
     );
 }
 
+/// 401 открытия сервера в окне смены пароля (OW-24): клик по серверу ушёл со
+/// старым токеном, сервис отозвал все сессии — это не конец сессии: «Сервер
+/// недоступен» с «Повторить» (повтор уйдёт уже с новым токеном перелогина),
+/// а не «Вход», на котором пользователь застревал бы с живым токеном.
+#[test]
+fn server_open_401_during_password_change_shows_unavailable_not_login() {
+    let mut app = signed_in(&[shtab()]);
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Ok(()),
+        },
+    );
+    assert_eq!(app.password_window, PasswordWindow::Relogining, "авто-перелогин пошёл");
+
+    // Клик по серверу со старым токеном: в ответе — 401 отзыва.
+    app.handle_servers_action(ServersAction::Enter(shtab()));
+    feed_outcome(
+        &mut app,
+        ApiOutcome::View {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Unauthorized),
+        },
+    );
+    assert!(matches!(app.screen, Screen::Servers(_)), "сессия жива: не «Вход»");
+    assert!(
+        matches!(&app.screen, Screen::Servers(servers) if servers.status == ServersStatus::Unavailable),
+        "«Сервер недоступен» с «Повторить»"
+    );
+    assert_eq!(app.settings.session_token, TOKEN, "токен не тронут");
+    assert!(app.account.is_some(), "учётная запись на месте");
+}
+
+/// Диалог профиля закрыт, пока запрос смены пароля в полёте (OW-24): busy-флаг
+/// смены живёт в `App`, а не в открытом диалоге — 401 опроса от старого токена
+/// игнорируется, сессия не заканчивается, перелогин не заводится.
+#[test]
+fn room_poll_401_with_closed_dialog_during_password_change_is_ignored() {
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    // Пользователь закрыл диалог, не дожидаясь ответа (Esc и «Закрыть» работают
+    // и в busy): раньше busy читался из диалога и окно смены «терялось».
+    app.handle_profile_action(ProfileAction::Close);
+    assert!(app.profile.is_none(), "диалог закрыт");
+    feed_outcome(
+        &mut app,
+        ApiOutcome::RoomPoll {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Unauthorized),
+        },
+    );
+    assert!(
+        matches!(app.screen, Screen::Server(_)),
+        "401 в окне смены не уводит на «Вход»"
+    );
+    assert_eq!(app.settings.session_token, TOKEN, "токен на месте");
+    assert_eq!(
+        app.password_window,
+        PasswordWindow::Changing,
+        "ответ смены ещё не пришёл — перелогина нет"
+    );
+}
+
 /// Выход во время авто-перелогина (Р15/Р16, ревью У6 M4): пользователь вышел, пока
 /// шёл перелогин, — поздний успех не возвращает токен на «Вход».
 #[test]
@@ -1871,11 +1962,11 @@ fn late_relogin_success_after_sign_out_does_not_restore_the_token() {
             result: Ok(()),
         },
     );
-    assert!(app.pending_relogin, "авто-перелогин пошёл");
+    assert_eq!(app.password_window, PasswordWindow::Relogining, "авто-перелогин пошёл");
     app.handle_user_line_action(UserLineAction::SignOut);
     assert!(matches!(app.screen, Screen::Login(_)), "выход — экран «Вход»");
     assert!(app.settings.session_token.is_empty(), "токен стёрт локально сразу");
-    assert!(!app.pending_relogin, "выход снимает и перелогин");
+    assert_eq!(app.password_window, PasswordWindow::None, "выход снимает и перелогин");
 
     // Поздний успех перелогина: окно уже вышло — ответ чужой.
     feed_outcome(&mut app, relogin_ok("новый-токен"));
@@ -1886,6 +1977,91 @@ fn late_relogin_success_after_sign_out_does_not_restore_the_token() {
         app.toasts.texts(Instant::now()).is_empty(),
         "тоста «Пароль изменён» нет — пользователь уже вышел"
     );
+}
+
+/// Поздний успех смены пароля после выхода из учётной записи (ревью ветки
+/// уборки остатков): пользователь вышел, пока смена была в полёте
+/// (`Changing`, диалог закрыт) — ответ мёртвого окна не заводит
+/// авто-перелогин и не трогает уже заполненный «Вход».
+#[test]
+fn late_password_change_success_after_sign_out_does_not_start_relogin() {
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    assert_eq!(app.password_window, PasswordWindow::Changing, "смена в полёте");
+
+    // Диалог закрыли во время запроса (безопасно после фикса окна в App),
+    // затем пользователь вышел из учётной записи.
+    app.handle_profile_action(ProfileAction::Close);
+    app.handle_user_line_action(UserLineAction::SignOut);
+    assert!(matches!(app.screen, Screen::Login(_)), "выход — экран «Вход»");
+    assert_eq!(app.password_window, PasswordWindow::None, "выход снял окно смены");
+
+    // Пользователь принялся вводить логин заново.
+    app.screen = Screen::Login(login_filled());
+
+    // Поздний успех смены: окно уже мёртво — ответ не применяется.
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Ok(()),
+        },
+    );
+    assert_eq!(app.password_window, PasswordWindow::None, "перелогин не заводится");
+
+    // Чужой ответ перелогина (не должен был отправляться) не выкидывает
+    // пользователя с заполняемого «Входа».
+    feed_outcome(&mut app, relogin_err(ApiError::BadCredentials));
+    assert!(
+        matches!(&app.screen, Screen::Login(state) if state.username == "dima"),
+        "экран «Вход» не пересоздаётся — введённое на месте"
+    );
+    assert!(app.settings.session_token.is_empty(), "токен не появляется");
+}
+
+/// Поздний ответ авто-перелогина при ручном входе (OW-24): пользователь вышел из
+/// окна перелогина и стал входить вручную — попытка (`LoginAttempt`) различает
+/// ответы, чужой ответ перелогина не завершает «Подключаемся…» ручного входа.
+#[test]
+fn late_relogin_answer_is_not_applied_as_the_manual_login_answer() {
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Ok(()),
+        },
+    );
+    assert_eq!(app.password_window, PasswordWindow::Relogining, "авто-перелогин пошёл");
+    app.handle_user_line_action(UserLineAction::SignOut);
+    assert_eq!(app.password_window, PasswordWindow::None, "выход снимает перелогин");
+
+    // Пользователь стал входить вручную: «Подключаемся…» ждёт ответ ручного входа.
+    app.screen = Screen::Login(login_filled());
+    app.handle_login_action(LoginAction::SignIn);
+    assert!(
+        matches!(&app.screen, Screen::Login(state) if state.status == LoginStatus::Checking),
+        "ручной вход в полёте"
+    );
+
+    // Догнал ответ авто-перелогина: попытка не та — ответ не применяется.
+    feed_outcome(&mut app, relogin_ok("чужой-токен"));
+    assert!(
+        matches!(&app.screen, Screen::Login(state) if state.status == LoginStatus::Checking),
+        "чужой ответ перелогина «Подключаемся…» не завершает"
+    );
+    assert!(app.settings.session_token.is_empty(), "чужой токен не сохранён");
+    assert!(app.account.is_none(), "чужой учётной записи нет");
+
+    // Настоящий ответ ручного входа применяется как обычно.
+    feed_outcome(&mut app, login_ok());
+    assert!(matches!(app.screen, Screen::Servers(_)), "ручной вход завершён");
+    assert_eq!(app.settings.session_token, TOKEN, "токен ручного входа сохранён");
 }
 
 /// «Выйти» из строки пользователя в лобби — полный выход (Р16): токен стёрт

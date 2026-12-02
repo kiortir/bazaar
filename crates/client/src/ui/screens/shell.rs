@@ -446,8 +446,16 @@ pub fn user_line(
     };
     if let Some(status) = status {
         // Сайдбар сервера (У5 5.4): подпись и строка статуса — столбцом; обе срезаются
-        // многоточием, чтобы длинное имя или комната не вылезли из строки.
+        // многоточием, чтобы длинное имя или комната не вылезли из строки — и не
+        // зашли под видимую кнопку «Выйти» (инцидент приёмки 2026-12-02). Предел
+        // колонки — левый край кнопки минус тот же запас, что в `show_button`.
+        let text_limit = if show_button {
+            rect.right() - widgets::ROW_INSET - sign_out_size - 24.0
+        } else {
+            rect.right() - widgets::ROW_INSET
+        };
         row.vertical(|ui| {
+            ui.set_max_width(text_limit - ui.max_rect().left());
             ui.spacing_mut().item_spacing.y = STATUS_GAP;
             ui.add(caption_label());
             ui.add(
@@ -739,11 +747,62 @@ mod tests {
             !disks.contains(&(widgets::avatar_color("Дима"), 16.0)),
             "цвета по имени больше нет: аватар — по `Account.id`"
         );
-        // В сайдбаре 232 px кнопки нет (У5 5.4: «на списке серверов»), подпись точна.
-        let (_, narrow, _) = draw_user_line(&ctx, SIDEBAR_WIDTH, false);
-        let narrow_text = |s: &str| narrow.iter().any(|(t, _)| t == s);
-        assert!(narrow_text("Дима · @dima"), "подпись не срезана");
-        assert!(!narrow_text(SIGN_OUT), "в узкой строке «Выйти» нет — выход в поповере");
+    }
+
+    /// Длинная строка статуса срезается раньше видимой кнопки «Выйти» (OW-24,
+    /// инцидент приёмки 2026-12-02): колонка текста не заходит под кнопку — правый
+    /// край статуса левее левого края «Выйти».
+    #[test]
+    fn status_line_truncates_before_the_visible_sign_out_button() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 120.0))),
+            ..Default::default()
+        };
+        let mut chrome = Chrome {
+            menu_open: false,
+            user_open: false,
+        };
+        // Длинное имя комнаты: статус заведомо не влезает и срезается многоточием.
+        let long_room = RoomInfo {
+            id: "long".into(),
+            name: "Очень длинное название совещания по планированию".into(),
+        };
+        let status = UserStatus {
+            state: StatusLine::InRoom,
+            room: &long_room,
+        };
+        let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+        // Два кадра, как живое окно; смотрим второй.
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                let _ = user_line(ui, &account(), Some(status), &mut chrome);
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            texts.clear();
+            for clipped in &shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    // Гелей хранится в локальных координатах — переводим в экранные.
+                    texts.push((
+                        text.galley.text().to_string(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    ));
+                }
+            }
+        }
+        let rect_of = |s: &str| texts.iter().find(|(t, _)| t == s).map(|(_, r)| *r);
+        assert!(rect_of("Дима · @dima").is_some(), "подпись на месте");
+        let sign_out = rect_of(SIGN_OUT).expect("на ширине 400 кнопка «Выйти» видна");
+        let status_text = texts
+            .iter()
+            .find(|(t, _)| t.starts_with("В комнате"))
+            .map(|(_, r)| *r)
+            .expect("строка статуса нарисована");
+        assert!(
+            status_text.right() < sign_out.left(),
+            "статус срезан раньше кнопки: правый край {status_text:?} левее «Выйти» {sign_out:?}",
+        );
     }
 
     /// Поповер строки пользователя (У5 5.4): заголовок «Имя · @логин», пункты
@@ -751,7 +810,9 @@ mod tests {
     #[test]
     fn popover_lists_profile_and_sign_out() {
         let ctx = egui::Context::default();
-        let (_, texts, _) = draw_user_line(&ctx, SIDEBAR_WIDTH, true);
+        // 616 px — живая конфигурация «Ваших серверов»: поповер открывается кликом
+        // по строке пользователя на списке серверов.
+        let (_, texts, _) = draw_user_line(&ctx, 616.0, true);
         let text = |s: &str| texts.iter().any(|(t, _)| t == s);
         assert!(text("Дима · @dima"), "заголовок поповера — «Имя · @логин»");
         assert!(text(PROFILE), "пункт «Профиль» — открывает диалог (У5 5.4)");
@@ -852,6 +913,9 @@ mod tests {
             text("В комнате Default"),
             "под именем — строка статуса «В комнате <комната>» (У5 5.4)"
         );
+        // В узком сайдбаре 232 px кнопки «Выйти» нет — подпись и статус занимают
+        // всю строку, выход из учётной записи живёт в поповере (У5 5.4).
+        assert!(!text(SIGN_OUT), "в узкой строке сайдбара «Выйти» нет");
         assert!(!text("Без шумоподавления"), "строки «Без шумоподавления» больше нет");
     }
 

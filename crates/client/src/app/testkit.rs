@@ -111,7 +111,7 @@ pub(super) fn app() -> App {
         settings_path: settings_path(),
         account: None,
         profile: None,
-        pending_relogin: false,
+        password_window: PasswordWindow::None,
         pending: None,
         leave_ask: None,
         forced_sign_out: false,

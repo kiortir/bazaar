@@ -18,7 +18,7 @@ use crate::ui::screens::room::{RoomAction, RoomMedia};
 use crate::ui::screens::servers::{Servers, ServersAction, ServersStatus};
 use crate::ui::screens::shell::UserLineAction;
 
-use super::{App, EXIT_GRACE, PendingLeave, Screen, ServerView};
+use super::{App, EXIT_GRACE, LoginAttempt, PasswordWindow, PendingLeave, Screen, ServerView};
 
 impl App {
     /// Вход в комнату из лобби (8.6, Р12): лобби передаёт сессии тёплый тракт и
@@ -195,8 +195,8 @@ impl App {
         // передаёт содержимое как есть), обрезаются только логин и адрес.
         let password = state.password.clone();
         // Запрос — общий с авто-перелогином: оба ответа приходят как `ApiOutcome::Login`
-        // (Р15), чей это ответ, различает `pending_relogin`.
-        self.request_login(base, username, password);
+        // (Р15), чья это попытка, помечает `LoginAttempt`.
+        self.request_login(base, username, password, LoginAttempt::Manual);
     }
 
     pub(crate) fn handle_servers_action(&mut self, action: ServersAction) {
@@ -339,6 +339,9 @@ impl App {
                 let old = profile.old_password.clone();
                 let new = profile.new_password.clone();
                 profile.busy = true;
+                // Окно смены пароля открывается здесь, а не в диалоге: диалог
+                // можно закрыть, не дожидаясь ответа (OW-24).
+                self.password_window = PasswordWindow::Changing;
                 self.request_password_change(old, new);
             }
         }

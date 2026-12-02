@@ -237,6 +237,7 @@ mod tests {
         store.revoke_account_sessions(ADMIN_ID).unwrap();
         let error = admin.call("GET", "/api/me", None).unwrap_err();
         assert!(matches!(error, AdminError::SessionInvalid), "{error}");
+        assert_eq!(error.to_string(), "Сессия недействительна");
 
         // Заново вошедший администратор: 404 unknown_account.
         let mut admin = admin_api(&app);
@@ -249,6 +250,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(error, AdminError::UnknownAccount), "{error}");
+        assert_eq!(error.to_string(), "Учётка не найдена");
 
         // 403 forbidden: сессия не-администратора у админского маршрута.
         store.create_account(&account(MEMBER_ID, "anna", false), 0).unwrap();
@@ -265,5 +267,61 @@ mod tests {
             .call("POST", "/api/accounts", Some("не json".to_string()))
             .unwrap_err();
         assert!(matches!(error, AdminError::Rejected), "{error}");
+        assert_eq!(error.to_string(), "Сервис отклонил операцию");
+
+        // 404 unknown_server: сервера нет — «Сервер не найден» (OW-18).
+        let error = admin.call("GET", "/api/servers/ghost", None).unwrap_err();
+        assert!(matches!(error, AdminError::UnknownServer), "{error}");
+        assert_eq!(error.to_string(), "Сервер не найден");
+
+        // 404 unknown_membership: учётка есть, в составе не состоит (OW-18).
+        let created = admin.create_server("Штаб").unwrap();
+        assert!(created["id"].is_string(), "в ответе создания — id сервера");
+        let server_id = created["id"].as_str().unwrap().to_string();
+        let error = admin.remove_member(&server_id, "anna").unwrap_err();
+        assert!(matches!(error, AdminError::UnknownMembership), "{error}");
+        assert_eq!(error.to_string(), "Участия в составе нет");
+    }
+
+    /// Характеризация OW-18: у каждого варианта `AdminError` готовое русское
+    /// сообщение (conventions.md, раздел 11); молчивое переименование текста
+    /// ловится этим перечнем.
+    #[test]
+    fn every_admin_error_reports_its_russian_message() {
+        let cases: [(AdminError, &str); 9] = [
+            (AdminError::BadCredentials, "Неверный логин или пароль"),
+            (AdminError::SessionInvalid, "Сессия недействительна"),
+            (AdminError::Forbidden, "Доступно только администратору"),
+            (AdminError::UnknownAccount, "Учётка не найдена"),
+            (AdminError::UnknownServer, "Сервер не найден"),
+            (AdminError::UnknownMembership, "Участия в составе нет"),
+            (AdminError::Rejected, "Сервис отклонил операцию"),
+            (
+                AdminError::ServiceUnreachable("код 503: шлюз молчит".to_string()),
+                "Сервис недоступен: код 503: шлюз молчит",
+            ),
+            // Реальный текст локальной валидации имени (local.rs), не выдуманный.
+            (
+                AdminError::Invalid("Имя должно быть от 1 до 64 символов".to_string()),
+                "Имя должно быть от 1 до 64 символов",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected, "{error:?}");
+        }
+    }
+
+    /// Характеризация OW-18: 5xx с телом сервиса — «Сервис недоступен: …»
+    /// с причиной из `detail`; через настоящий сервис в живом прогоне такое
+    /// не воспроизвести, поэтому отказ собирается руками.
+    #[test]
+    fn refusal_maps_service_unavailable_to_russian_message_with_cause() {
+        let answer = Response {
+            status: 503,
+            body: r#"{"error":"room_unavailable","detail":"шлюз молчит"}"#.to_string(),
+        };
+        let error = AdminApi::refusal(&answer, false);
+        assert!(matches!(error, AdminError::ServiceUnreachable(_)), "{error}");
+        assert_eq!(error.to_string(), "Сервис недоступен: код 503: шлюз молчит");
     }
 }
