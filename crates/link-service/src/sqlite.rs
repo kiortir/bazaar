@@ -463,6 +463,20 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    fn update_display_name(&self, account_id: &str, display_name: &str) -> Result<(), StoreError> {
+        let conn = self.lock();
+        let updated = conn
+            .execute(
+                "UPDATE accounts SET display_name = ?2 WHERE id = ?1",
+                params![account_id, display_name],
+            )
+            .map_err(error)?;
+        if updated == 0 {
+            return Err(StoreError::Storage(format!("учётной записи {account_id} нет")));
+        }
+        Ok(())
+    }
+
     #[expect(clippy::cast_possible_wrap, reason = "unix-секунды укладываются в i64 до 2262 года")]
     fn create_session(&self, session: &StoredSession) -> Result<(), StoreError> {
         let conn = self.lock();
@@ -798,6 +812,39 @@ mod tests {
         let found = store.account_by_username("root").unwrap().unwrap();
         assert_eq!(found.password_hash, "$argon2id$new");
         assert!(found.is_admin, "флаг администратора пережил смену пароля");
+    }
+
+    #[test]
+    fn update_display_name_changes_only_the_name() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut admin = user("root");
+        admin.is_admin = true;
+        store.create_account(&admin, 0).unwrap();
+        store
+            .create_server(&server("Ab3xYzQwEr12", "Штаб"), &admin.id, 0)
+            .unwrap();
+        store.update_display_name(&admin.id, "Корень").unwrap();
+        let found = store.account_by_username("root").unwrap().unwrap();
+        assert_eq!(found.display_name, "Корень");
+        assert_eq!(found.password_hash, admin.password_hash, "пароль не тронут");
+        assert!(found.is_admin, "флаг администратора пережил смену имени");
+        // Состав не тронут, а список участников показывает уже новое имя.
+        let members = store.members_of("Ab3xYzQwEr12").unwrap();
+        assert_eq!(members.len(), 1, "состав пережил смену имени");
+        assert_eq!(members[0].display_name, "Корень", "состав показывает новое имя");
+    }
+
+    #[test]
+    fn display_name_of_a_missing_account_is_refused() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let ghost = "019543c0-0000-7000-8000-000000000099";
+        assert!(
+            matches!(
+                store.update_display_name(ghost, "Призрак").unwrap_err(),
+                StoreError::Storage(_)
+            ),
+            "нет учётки — имя менять некому"
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::{
         AccountDto, AccountsResponse, AddMemberRequestDto, ApiError, ChangePasswordRequestDto, CreateAccountRequestDto,
         CreateServerRequestDto, LoginRequestDto, LoginResponse, MemberDto, MyServersResponse, ParticipantDto,
         ParticipantsResponse, RoomDto, ServerDto, ServerOverviewDto, ServerResponse, ServersResponse,
-        SetPasswordRequestDto,
+        SetPasswordRequestDto, UpdateMeRequestDto,
     },
     http::gate::RoomGate,
     ident::{random_account_id, random_id, random_key, random_session_token},
@@ -41,7 +41,7 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/login", post(login))
-        .route("/api/me", get(me))
+        .route("/api/me", get(me).put(update_me))
         .route("/api/logout", post(logout))
         .route("/api/me/password", post(change_password))
         .route("/api/accounts", post(create_account).get(list_accounts))
@@ -451,6 +451,27 @@ fn session_account(state: &AppState, headers: &HeaderMap) -> Result<StoredAccoun
 
 async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<AccountDto>, ApiError> {
     let account = session_account(&state, &headers)?;
+    Ok(Json(AccountDto::from(&account)))
+}
+
+/// Смена отображаемого имени: меняет только `display_name` — пароль отдельным
+/// маршрутом, сессии и составы не трогает (спека У6, Р6). Проверка имени та же,
+/// что при создании учётки.
+async fn update_me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<AccountDto>, ApiError> {
+    let mut account = session_account(&state, &headers)?;
+    let request: UpdateMeRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    if !store::display_name_is_valid(&request.display_name) {
+        return Err(ApiError::BadRequest);
+    }
+    account.display_name = request.display_name.trim().to_string();
+    state
+        .store
+        .update_display_name(&account.id, &account.display_name)
+        .map_err(|error| storage_error(&error))?;
     Ok(Json(AccountDto::from(&account)))
 }
 

@@ -1114,6 +1114,137 @@ async fn me_returns_the_account_of_a_fresh_session() {
 }
 
 #[tokio::test]
+async fn put_me_updates_display_name() {
+    let (app, _, _, _) = seeded_app("anna");
+    let token = login_token(&app, "anna", PASSWORD).await;
+    let (status, json) = call(
+        &app,
+        "PUT",
+        "/api/me",
+        Some(json!({ "display_name": "Анна Петрова" })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(
+        json,
+        json!({ "id": "019543c0-0000-7000-8000-000000000001", "username": "anna", "display_name": "Анна Петрова", "is_admin": false }),
+        "тело — AccountDto с новым именем, без хеша пароля"
+    );
+    let (status, me) = call(&app, "GET", "/api/me", None, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["display_name"], "Анна Петрова", "GET /api/me возвращает новое имя");
+    // Пробелы по краям отбрасываются — как при создании учётки.
+    let (status, json) = call(
+        &app,
+        "PUT",
+        "/api/me",
+        Some(json!({ "display_name": "  Анна Новая  " })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["display_name"], "Анна Новая", "пробелы по краям отброшены");
+}
+
+#[tokio::test]
+async fn put_me_requires_session() {
+    let (app, _, _, _) = seeded_app("anna");
+    // Без заголовка и с мусором вместо Bearer — один и тот же 401.
+    for auth in [None, Some("мусор")] {
+        let (status, json) = call(
+            &app,
+            "PUT",
+            "/api/me",
+            Some(json!({ "display_name": "Анна Петрова" })),
+            auth,
+        )
+        .await;
+        assert_eq!(
+            (status, json["error"].clone()),
+            (StatusCode::UNAUTHORIZED, json!("unauthorized")),
+            "auth {auth:?}"
+        );
+    }
+    // Имени это не меняло: без сессии писать некому.
+    let token = login_token(&app, "anna", PASSWORD).await;
+    let (status, me) = call(&app, "GET", "/api/me", None, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["display_name"], "Анна", "имя без сессии не изменилось");
+}
+
+#[tokio::test]
+async fn put_me_rejects_bad_name() {
+    let (app, _, _, _) = seeded_app("anna");
+    let token = login_token(&app, "anna", PASSWORD).await;
+    for name in ["", "   ", &"я".repeat(65)] {
+        let (status, json) = call(
+            &app,
+            "PUT",
+            "/api/me",
+            Some(json!({ "display_name": name })),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(
+            (status, json["error"].clone()),
+            (StatusCode::BAD_REQUEST, json!("bad_request")),
+            "имя {name:?}"
+        );
+    }
+    let (status, me) = call(&app, "GET", "/api/me", None, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["display_name"], "Анна", "имя после отказа не изменилось");
+}
+
+#[tokio::test]
+async fn put_me_rejects_name_over_64_scalars() {
+    let (app, _, _, _) = seeded_app("anna");
+    let token = login_token(&app, "anna", PASSWORD).await;
+    // Мера — скаляры, а не байты: 64 буквы «я» — это 128 байтов `UTF-8`, и они проходят.
+    let name = "я".repeat(64);
+    assert_eq!(
+        name.len(),
+        128,
+        "64 кириллических скаляра — 128 байтов: по байтам не пройти"
+    );
+    let (status, json) = call(
+        &app,
+        "PUT",
+        "/api/me",
+        Some(json!({ "display_name": name })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["display_name"], "я".repeat(64), "64 скаляра — в пределах");
+    let (status, json) = call(
+        &app,
+        "PUT",
+        "/api/me",
+        Some(json!({ "display_name": "я".repeat(65) })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::BAD_REQUEST, json!("bad_request")),
+        "65 скаляров — за пределом"
+    );
+}
+
+#[tokio::test]
+async fn malformed_body_on_name_change_is_bad_request() {
+    let (app, _, _, _) = seeded_app("anna");
+    let token = login_token(&app, "anna", PASSWORD).await;
+    let (status, json) = call_raw(&app, "PUT", "/api/me", "не json", Some(&token)).await;
+    assert_eq!(
+        (status, json["error"].clone()),
+        (StatusCode::BAD_REQUEST, json!("bad_request"))
+    );
+}
+
+#[tokio::test]
 async fn logout_revokes_the_session_token() {
     let (app, _, _, _) = seeded_app("anna");
     let token = login_token(&app, "anna", PASSWORD).await;

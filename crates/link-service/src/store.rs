@@ -175,6 +175,14 @@ pub trait Store: Send + Sync {
     /// Возвращает `StoreError`, если учётки с таким идентификатором нет или база
     /// недоступна.
     fn set_password(&self, account_id: &str, password_hash: &str) -> Result<(), StoreError>;
+    /// Новое отображаемое имя учётки. Сессии и составы не трогает: имя — данные
+    /// учётки, а не право на связь (спека У6, Р6).
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `StoreError`, если учётки с таким идентификатором нет или база
+    /// недоступна.
+    fn update_display_name(&self, account_id: &str, display_name: &str) -> Result<(), StoreError>;
     /// Создаёт сессию. Учётка должна существовать: внешний ключ.
     ///
     /// # Errors
