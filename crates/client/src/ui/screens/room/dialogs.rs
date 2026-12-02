@@ -52,12 +52,16 @@ pub enum ExitQuestion {
     LeaveRoom,
     /// «К серверам» в меню: комната → «Ваши серверы» (решение 11).
     ToServers,
+    /// «Покинуть сервер» в меню: комната → лобби → удаление из состава (Р16).
+    LeaveServer,
+    /// «Выйти из учётной записи» в поповере: комната → «Вход» (Р16).
+    SignOut,
     /// Закрытие окна (MVP 7.5).
     CloseWindow,
 }
 
 impl ExitQuestion {
-    /// Текст вопроса — один на все три случая (решение 21), поэтому без `self`.
+    /// Текст вопроса — один на все случаи (решение 21), поэтому без `self`.
     #[must_use]
     pub fn ask() -> &'static str {
         "Остановить запись и выйти из комнаты?"
@@ -68,7 +72,7 @@ impl ExitQuestion {
     pub fn confirm(self) -> &'static str {
         match self {
             Self::CloseWindow => "Остановить запись и выйти",
-            Self::LeaveRoom | Self::ToServers => "Выйти",
+            Self::LeaveRoom | Self::ToServers | Self::LeaveServer | Self::SignOut => "Выйти",
         }
     }
 }

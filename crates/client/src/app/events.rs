@@ -12,7 +12,7 @@ use crate::ui::screens::profile::{NAME_NOT_SAVED, PASSWORD_CHANGED, WRONG_OLD_PA
 use crate::ui::screens::room::Room;
 use crate::ui::screens::servers::{Servers, ServersStatus};
 
-use super::{ApiOutcome, App, Screen, ServerState, ServerView};
+use super::{ApiOutcome, App, PendingLeave, Screen, ServerState, ServerView};
 
 impl App {
     pub(crate) fn pump_events(&mut self) {
@@ -34,6 +34,7 @@ impl App {
             ApiOutcome::RoomPoll { server, result } => self.apply_room_poll(&server, result),
             ApiOutcome::Name(result) => self.apply_name(result),
             ApiOutcome::Password { new, result } => self.apply_password(new, result),
+            ApiOutcome::Leave { server, result } => self.apply_leave(&server, result),
         }
     }
 
@@ -192,16 +193,55 @@ impl App {
 
     /// 401 вне входа (Р8): сессии больше нет — токен стирается (и в файле), «Вход»
     /// открывается без сообщений, адрес остаётся предзаполненным. `pub(crate)`: тот же
-    /// выход делает и «Выйти» строки пользователя, и неудавшийся авто-перелогин (Р15).
+    /// выход делает и неудавшийся авто-перелогин (Р15). Уходящие намерения при выходе
+    /// снимаются: пользователь вышел — покидать нечего.
     pub(crate) fn sign_out_silently(&mut self) {
         self.settings.session_token.clear();
         self.account = None;
         self.profile = None;
+        self.pending = None;
+        self.leave_ask = None;
         self.save_settings();
         self.screen = Screen::Login(Login {
             service_url: self.settings.service_url.clone(),
             ..Login::default()
         });
+    }
+
+    /// Сессия учётной записи кончилась на 401 вне входа (Р16): во время встречи встрече
+    /// уходит выход без вопроса о записи, и после `Left` окно откроет «Вход» без
+    /// сообщений; без встречи выход происходит сразу.
+    fn session_expired(&mut self) {
+        if self.in_room() {
+            self.forced_sign_out = true;
+            self.send_command(SessionCommand::Leave);
+            return;
+        }
+        self.commands = None;
+        self.sign_out_silently();
+    }
+
+    /// Ответ на покидание сервера (Р16): успех — сервер забыт в порядке привычки,
+    /// «Ваши серверы» со строкой загрузки — список перечитается, и порядок запишется
+    /// по нему (покинутый сервер из него вычистится). Отказ — причина тостом,
+    /// пользователь остаётся на сервере.
+    fn apply_leave(&mut self, server: &str, result: Result<(), ApiError>) {
+        // Поздний ответ (сервер уже закрыт) не применяется: экран должен быть тем
+        // сервером, чьё покидание отвечало.
+        let same = matches!(&self.screen, Screen::Server(state) if state.id == server);
+        if !same {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                self.settings.forget_server(server);
+                self.save_settings();
+                self.known_servers.retain(|known| known.id != server);
+                self.screen = Screen::Servers(Servers::default());
+                self.request_server_list();
+            }
+            Err(error) => self.toasts.push(error.text()),
+        }
     }
 
     /// Ответ на открытие сервера (Р10): применяется, только пока окно ещё ждёт на
@@ -257,8 +297,12 @@ impl App {
 
     /// Ответ опроса «кто в комнате» (8.5, Р12): тот же лобби читает список; потеря
     /// доступа ведёт на «Ваших серверах» с тостом и перечитыванием списка, прочий
-    /// отказ не мешает опросу продолжаться.
+    /// отказ не мешает опросу продолжаться. 401 — сессия учётной записи кончилась:
+    /// принудительный выход (Р16), даже если ответ опоздал к открытой встрече.
     fn apply_room_poll(&mut self, server: &str, result: Result<Vec<RoomMember>, ApiError>) {
+        if matches!(&result, Err(ApiError::Unauthorized)) {
+            return self.session_expired();
+        }
         // Пока ответ шёл, лобби могло закрыться или смениться: чужой ответ не применяется.
         let same_lobby = matches!(
             &self.screen,
@@ -447,11 +491,13 @@ impl App {
     }
 
     /// Войти не удалось (8.6, Р12): потеря доступа (403/404 на токен связи) уводит с
-    /// сервера — права больше нет; прочий отказ остаётся в лобби под кнопкой,
-    /// остановленный на входе тракт строится заново (платформенное аудио общее,
-    /// пересборка `LobbyAudio` подсистему не трогает), а опрос начинается по расписанию
-    /// с начала — он продолжается, пока открыто лобби (8.5). Отказ прежней попытки входа
-    /// отбрасывается: пока он шёл, пользователь мог открыть новое лобби и войти снова.
+    /// сервера — права больше нет; кончившаяся сессия учётной записи (401, Р16) —
+    /// принудительный выход, а не отказ входа; прочий отказ остаётся в лобби под
+    /// кнопкой, остановленный на входе тракт строится заново (платформенное аудио
+    /// общее, пересборка `LobbyAudio` подсистему не трогает), а опрос начинается по
+    /// расписанию с начала — он продолжается, пока открыто лобби (8.5). Отказ прежней
+    /// попытки входа отбрасывается: пока он шёл, пользователь мог открыть новое лобби
+    /// и войти снова.
     fn join_failed(&mut self, session: u64, error: JoinError) {
         if session != self.session_seq {
             return;
@@ -465,6 +511,12 @@ impl App {
                 _ => String::new(),
             };
             return self.access_lost(&server);
+        }
+        if matches!(error, JoinError::Unauthorized) {
+            // Токен связи не выдан: сессия учётной записи кончилась (Р16) — тот же
+            // принудительный выход, что 401 на любом запросе; встречи ещё нет, выход
+            // происходит сразу.
+            return self.session_expired();
         }
         let on_lobby = matches!(&self.screen, Screen::Server(state) if matches!(state.view, ServerView::Lobby(_)));
         if !on_lobby {
@@ -491,6 +543,8 @@ impl App {
     /// встречи — сообщением в лобби под кнопкой (раздел 8: «Запись не закрылась при выходе»).
     /// Конец прежней встречи отбрасывается: пока сессия дообиралась, окно могло открыть
     /// следующую — поздний `Left` иначе обнуил бы её канал команд и выкинул из комнаты.
+    /// Принудительный выход (Р16) уводит на «Вход» без сообщений; отложенное намерение
+    /// уходящего действия (Р16) исполняется.
     fn meeting_left(&mut self, session: u64, notice: String) {
         if session != self.session_seq {
             return;
@@ -501,6 +555,33 @@ impl App {
         if exit_confirmed {
             // Запись закрыта, комнату отпустило: окно закрывается.
             self.closing = true;
+            return;
+        }
+        if self.forced_sign_out {
+            // 401 во время встречи (Р16): токен стёрт, «Вход» без сообщений; запись к
+            // этому моменту сессия закрыла — тост о папке приходит существующим путём.
+            self.forced_sign_out = false;
+            self.sign_out_silently();
+            return;
+        }
+        // Уходящее действие из комнаты (Р16): встреча закрыта — намерение исполняется.
+        if let Some(intent) = self.pending.take() {
+            match intent {
+                PendingLeave::ToServers => self.to_servers(),
+                PendingLeave::LeaveServer => {
+                    // Состав ещё есть: лобби открывается, пока удаление идёт фоном;
+                    // отказ вернёт тост и оставит в лобби, успех — на «Ваших серверах».
+                    let server = match &self.screen {
+                        Screen::Server(state) => state.id.clone(),
+                        _ => String::new(),
+                    };
+                    self.rebuild_lobby();
+                    if !server.is_empty() {
+                        self.request_leave(server);
+                    }
+                }
+                PendingLeave::SignOut => self.sign_out(),
+            }
             return;
         }
         let in_room = matches!(&mut self.screen, Screen::Server(state) if matches!(state.view, ServerView::Room(_)));
@@ -577,6 +658,22 @@ impl App {
                 .await
                 .unwrap_or(Err(ApiError::Unavailable));
             let _ = tx.send(ApiOutcome::View { server, result });
+        });
+    }
+
+    /// Покидание сервера (Р16): `DELETE /api/my/servers/<id>`, `server` — идентификатор
+    /// из намерения, он же ключ ответа. `pub(crate)`: запрос шлёт и ответ в
+    /// подтверждении «Покинуть сервер?» (`actions`).
+    pub(crate) fn request_leave(&mut self, server: String) {
+        let base = self.settings.service_url.clone();
+        let token = self.settings.session_token.clone();
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            let id = server.clone();
+            let result = tokio::task::spawn_blocking(move || api::leave_server(&base, &token, &id))
+                .await
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::Leave { server, result });
         });
     }
 

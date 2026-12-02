@@ -1,7 +1,8 @@
 //! Сцены сайдбара (спека, раздел 6; Р14): сервер с occupant'ами, открытое меню сервера,
-//! поповер строки пользователя и диалог «Профиль».
+//! поповер строки пользователя, диалог «Профиль» и подтверждение «Покинуть сервер?».
 use crate::scenes::{Scene, Settle};
 use kiotalk_client::api::{Account, RoomInfo};
+use kiotalk_client::ui::screens::leave_ask::{self, LeaveAsk};
 use kiotalk_client::ui::screens::profile::{self, Profile};
 use kiotalk_client::ui::screens::shell::{self, Chrome, Occupant, RoomFlags, Server};
 use kiotalk_client::ui::theme;
@@ -95,8 +96,8 @@ fn shell_sidebar_with_occupants_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> 
     Box::new(move |ui| draw_sidebar(ui, &mut chrome))
 }
 
-/// Меню сервера открыто (5.3): «К серверам» поповером под шапкой.
-/// Пункта «Пригласить по ссылке» больше нет: ссылки с У6 не существуют —
+/// Меню сервера открыто (5.3, Р16): «К серверам» и красный «Покинуть сервер» поповером
+/// под шапкой. Пункта «Пригласить по ссылке» больше нет: ссылки с У6 не существуют —
 /// серверы выдаёт администратор.
 // «почему»: открытие — прямым `chrome.menu_open = true`, без клик-хореографии:
 // клик по шапке служит проверке действий экрана, сцене достаточно состояния —
@@ -139,6 +140,20 @@ fn shell_profile_dialog_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     })
 }
 
+/// Подтверждение «Покинуть сервер?» (У5 5.6, Р16) поверх сайдбара: вопрос, объяснение
+/// с именем сервера и кнопки «Покинуть сервер» / «Отмена». Состояние вынесено из
+/// замыкания, как у «Профиля» — модал живёт между кадрами.
+fn shell_leave_ask_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
+    let mut chrome = Chrome::default();
+    let ask = LeaveAsk {
+        server: "Штаб".into()
+    };
+    Box::new(move |ui| {
+        draw_sidebar(ui, &mut chrome);
+        let _ = leave_ask::show(ui, &ask);
+    })
+}
+
 pub fn inventory() -> Vec<Scene> {
     vec![
         Scene {
@@ -162,6 +177,12 @@ pub fn inventory() -> Vec<Scene> {
         Scene {
             name: "shell_profile_dialog",
             ui: shell_profile_dialog_ui,
+            settle: Settle::Run,
+            allowed_overlaps: &[],
+        },
+        Scene {
+            name: "shell_leave_ask",
+            ui: shell_leave_ask_ui,
             settle: Settle::Run,
             allowed_overlaps: &[],
         },

@@ -10,7 +10,7 @@ use super::*;
 use crate::api::{Account, Member, RoomInfo, RoomMember, ServerBrief, ServerInfo};
 use crate::session::ParticipantRow;
 use crate::ui::screens::login::Login;
-use crate::ui::screens::servers::ServersAction;
+use crate::ui::screens::servers::{Servers, ServersAction};
 
 pub(super) static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -112,6 +112,9 @@ pub(super) fn app() -> App {
         account: None,
         profile: None,
         pending_relogin: false,
+        pending: None,
+        leave_ask: None,
+        forced_sign_out: false,
         known_servers: Vec::new(),
         screen: Screen::Login(Login::default()),
         choice: DeviceChoice::default(),
@@ -170,6 +173,22 @@ pub(super) fn open_server(app: &mut App, server: &ServerBrief) {
 /// Приложение в лобби «Штаба»: сервер открыт через машину, а не собран вручную.
 pub(super) fn app_in_lobby() -> App {
     let mut app = signed_in(&[shtab()]);
+    open_server(&mut app, &shtab());
+    app
+}
+
+/// Приложение в лобби «Штаба» без задач в очереди runtime: вход и список инъекцией,
+/// как в `signed_in`, но `launch` не звался — фоновой проверки `/api/me` нет. Нужен
+/// тестам, которые прогоняют runtime (`block_on`) ради ответа покидания или фонового
+/// logout: иначе устаревшая проверка запуска ушла бы настоящим запросом на сервис.
+pub(super) fn lobby_without_pending_requests() -> App {
+    let mut app = app();
+    app.settings.service_url = SERVICE.into();
+    app.settings.session_token = TOKEN.into();
+    app.screen = Screen::Servers(Servers::default());
+    let _ = app.api_tx.send(ApiOutcome::Me(Ok(account())));
+    let _ = app.api_tx.send(ApiOutcome::Servers(Ok(vec![shtab()])));
+    app.pump_events();
     open_server(&mut app, &shtab());
     app
 }

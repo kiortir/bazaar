@@ -70,6 +70,9 @@ fn join_errors_name_their_texts_and_retryability() {
     assert!(JoinError::Handshake("тик".into()).retryable());
     assert_eq!(JoinError::Status(500).text(), "Сервер вернул ошибку 500");
     assert!(JoinError::Status(400).retryable()); // «как сейчас»: прочие коды тоже дают «Повторить»
+    // Текст 401 у окна не показывается: сессия кончилась — принудительный выход (Р16).
+    assert_eq!(JoinError::Unauthorized.text(), "Сессия закончилась. Войдите ещё раз.");
+    assert!(!JoinError::Unauthorized.retryable(), "сессии нет — повторять нечего");
 }
 
 #[test]
@@ -81,12 +84,9 @@ fn api_errors_map_to_join_errors() {
         JoinError::from_api(ApiError::BadResponse),
         JoinError::Handshake("сервис вернул нечитаемый ответ".into())
     );
-    // 401 у токена связи: сессия кончилась, пока было открыто лобби; отдельный маршрут
-    // «войдите ещё раз» — задача 8 плана У6, пока честный текст отказа под кнопкой.
-    assert_eq!(
-        JoinError::from_api(ApiError::Unauthorized),
-        JoinError::Handshake("Сессия закончилась. Войдите ещё раз.".into())
-    );
+    // 401 у токена связи: сессия учётной записи кончилась — принудительный выход (Р16),
+    // а не отказ входа «не удалось войти» под кнопкой.
+    assert_eq!(JoinError::from_api(ApiError::Unauthorized), JoinError::Unauthorized);
 }
 
 #[test]

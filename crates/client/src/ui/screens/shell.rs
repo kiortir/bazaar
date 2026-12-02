@@ -41,6 +41,7 @@ const CAPTION_LEAD: f32 = 54.0;
 const ROOMS: &str = "Комнаты";
 const ADD_ROOM_HINT: &str = "В первой версии одна комната";
 const TO_SERVERS: &str = "К серверам";
+const LEAVE_SERVER: &str = "Покинуть сервер";
 const PROFILE: &str = "Профиль";
 const SIGN_OUT_ACCOUNT: &str = "Выйти из учётной записи";
 const SIGN_OUT: &str = "Выйти";
@@ -123,6 +124,8 @@ pub struct Chrome {
 pub enum ShellAction {
     /// «К серверам» в меню шапки: закрыть сервер, вернуться к списку.
     ToServers,
+    /// «Покинуть сервер» в меню шапки (Р16): подтвердить и удалиться из состава.
+    LeaveServer,
     /// Клик по строке комнаты.
     RoomRow,
     /// Действие строки пользователя: поповер и «Выйти» (Р14).
@@ -200,10 +203,17 @@ fn show_server_menu(anchor: &egui::Response, chrome: &mut Chrome) -> Vec<ShellAc
         .show(|ui| {
             ui.set_min_width(180.0);
             // Пункта «Пригласить по ссылке» больше нет: ссылки с У6 не существуют —
-            // серверы выдаёт администратор. Вместо «Выйти с сервера» — «К серверам»:
-            // сервер остаётся в списке, состав сохраняется (спека У6, Р8).
+            // серверы выдаёт администратор.
             if ui.selectable_label(false, TO_SERVERS).clicked() {
                 actions.push(ShellAction::ToServers);
+            }
+            // «Покинуть сервер» (Р16) — красный пункт: состав отдаётся только адми-
+            // нистратором, до удаления спросит подтверждение машина состояний.
+            if ui
+                .selectable_label(false, egui::RichText::new(LEAVE_SERVER).color(theme::RED_TEXT))
+                .clicked()
+            {
+                actions.push(ShellAction::LeaveServer);
             }
         });
     // Клик мимо (и Esc) сбрасывает `menu_open` через открытый поповер.
@@ -482,7 +492,13 @@ mod tests {
     }
 
     /// Рисует сайдбар 232×800 и возвращает действия и тексты второго кадра.
-    fn show_offscreen(ctx: &egui::Context, occupants: &[Occupant<'_>], flags: RoomFlags) -> (Vec<ShellAction>, Texts) {
+    /// `chrome` — состояние меню и поповера между кадрами.
+    fn show_offscreen(
+        ctx: &egui::Context,
+        occupants: &[Occupant<'_>],
+        flags: RoomFlags,
+        chrome: Chrome,
+    ) -> (Vec<ShellAction>, Texts) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -495,7 +511,7 @@ mod tests {
             name: "Штаб",
             room: &room,
         };
-        let mut chrome = Chrome::default();
+        let mut chrome = chrome;
         ctx.run_ui(input.clone(), |ui| {
             let _ = show_sidebar(ui, server, occupants, flags, &account(), &mut chrome);
         })
@@ -526,7 +542,7 @@ mod tests {
             active: true,
             ..RoomFlags::default()
         };
-        let (_, texts) = show_offscreen(&ctx, &[], flags);
+        let (_, texts) = show_offscreen(&ctx, &[], flags, Chrome::default());
         let target = texts.iter().find(|(t, _)| t == "Default").map_or_else(
             || panic!("имя комнаты не нарисовано"),
             |(_, pos)| *pos + egui::vec2(14.0, 8.0),
@@ -628,6 +644,21 @@ mod tests {
         assert!(text(SIGN_OUT_ACCOUNT), "пункт «Выйти из учётной записи»");
     }
 
+    /// Меню сервера (Р16): «К серверам» и красный «Покинуть сервер» — удаление из
+    /// состава всегда рядом с выходом к списку.
+    #[test]
+    fn server_menu_offers_to_servers_and_leave_server() {
+        let ctx = egui::Context::default();
+        let chrome = Chrome {
+            menu_open: true,
+            user_open: false,
+        };
+        let (_, texts) = show_offscreen(&ctx, &[], RoomFlags::default(), chrome);
+        let text = |s: &str| texts.iter().any(|(t, _)| t == s);
+        assert!(text(TO_SERVERS), "пункт «К серверам» в меню сервера");
+        assert!(text(LEAVE_SERVER), "пункт «Покинуть сервер» в меню сервера (Р16)");
+    }
+
     #[test]
     fn occupants_come_from_both_participant_kinds() {
         let member = RoomMember {
@@ -673,6 +704,7 @@ mod tests {
                 screen_on: true,
                 recording: true,
             },
+            Chrome::default(),
         );
         let text = |s: &str| texts.iter().any(|(t, _)| t == s);
         assert!(text("Штаб"), "шапка сервера");
@@ -694,7 +726,7 @@ mod tests {
         let ctx = egui::Context::default();
         let rows = rows();
         let occupants: Vec<Occupant<'_>> = rows[1..].iter().map(Occupant::from).collect();
-        let (_, texts) = show_offscreen(&ctx, &occupants, RoomFlags::default());
+        let (_, texts) = show_offscreen(&ctx, &occupants, RoomFlags::default(), Chrome::default());
         let text = |s: &str| texts.iter().any(|(t, _)| t == s);
         assert!(text("Анна") && !text("(вы)"), "в лобби в списке только остальные");
         assert!(text("Дима · @dima"), "строка пользователя на месте и в лобби");

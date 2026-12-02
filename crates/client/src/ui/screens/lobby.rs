@@ -55,6 +55,9 @@ pub enum LobbyAction {
     RoomRow,
     /// «К серверам» в меню шапки: закрыть сервер, вернуться к списку.
     ToServers,
+    /// «Покинуть сервер» в меню шапки (Р16): машина спросит подтверждение и удалит
+    /// из состава.
+    LeaveServer,
     /// Выбор микрофона; `None` — системное устройство по умолчанию.
     SelectMicrophone(Option<String>),
     /// Выбор устройства вывода; `None` — системное устройство по умолчанию.
@@ -177,6 +180,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby, account: 
                 // Действия сайдбара — действия лобби; клик по строке комнаты и здесь входит в комнату.
                 actions.extend(shown.into_iter().map(|action| match action {
                     shell::ShellAction::ToServers => LobbyAction::ToServers,
+                    shell::ShellAction::LeaveServer => LobbyAction::LeaveServer,
                     shell::ShellAction::RoomRow => LobbyAction::RoomRow,
                     shell::ShellAction::User(user) => LobbyAction::User(user),
                 }));

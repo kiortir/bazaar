@@ -9,6 +9,7 @@ use crate::api;
 use crate::audio::devices::LobbyAudio;
 use crate::session::{self, SessionCommand, SessionSink, Sharing, Target};
 use crate::share::capture::CaptureTarget;
+use crate::ui::screens::leave_ask::LeaveAsk;
 use crate::ui::screens::lobby::LobbyAction;
 use crate::ui::screens::login::{LoginAction, LoginStatus, NO_SERVER};
 use crate::ui::screens::profile::{Profile, ProfileAction};
@@ -17,7 +18,7 @@ use crate::ui::screens::room::{RoomAction, RoomMedia};
 use crate::ui::screens::servers::{Servers, ServersAction, ServersStatus};
 use crate::ui::screens::shell::UserLineAction;
 
-use super::{App, EXIT_GRACE, Screen, ServerView};
+use super::{App, EXIT_GRACE, PendingLeave, Screen, ServerView};
 
 impl App {
     /// Вход в комнату из лобби (8.6, Р12): лобби передаёт сессии тёплый тракт и
@@ -99,10 +100,33 @@ impl App {
         self.rebuild_lobby();
     }
 
+    /// Уходящее действие из комнаты (Р16): идёт запись — сначала существующий вопрос
+    /// о записи (6.5), намерение ставится после подтверждения; иначе встреча
+    /// закрывается сразу, а намерение исполняется на `UiEvent::Left`.
+    fn leave_from_room(&mut self, intent: PendingLeave) {
+        if self.recording_active() {
+            self.question = Some(match intent {
+                PendingLeave::ToServers => ExitQuestion::ToServers,
+                PendingLeave::LeaveServer => ExitQuestion::LeaveServer,
+                PendingLeave::SignOut => ExitQuestion::SignOut,
+            });
+            return;
+        }
+        self.close_meeting_with(intent);
+    }
+
+    /// Запись уже согласована (или её нет): встреча закрывается существующей командой,
+    /// намерение ставится до закрытия и исполняется на `UiEvent::Left` (Р16).
+    fn close_meeting_with(&mut self, intent: PendingLeave) {
+        self.pending = Some(intent);
+        self.send_command(SessionCommand::Leave);
+    }
+
     /// «К серверам»: лобби бросается вместе с опросом — останавливать его отдельно
     /// (`poll.stop()`) незачем, бросается весь вид; окно возвращается к «Ваших серверах»
     /// с последним известным списком, без сети (Р8). Сервер остаётся в списке, состав
-    /// сохраняется.
+    /// сохраняется. Из комнаты приходит как `PendingLeave::ToServers` после конца
+    /// встречи (`meeting_left`).
     // «почему»: `to_*` у clippy — преобразование по ссылке; здесь это переход машины
     // состояний: съедает текущий вид сервера и канал команд, поэтому `&mut self`.
     #[expect(
@@ -198,6 +222,17 @@ impl App {
         match action {
             LobbyAction::Join | LobbyAction::RoomRow => self.join_room(),
             LobbyAction::ToServers => self.to_servers(),
+            LobbyAction::LeaveServer => {
+                // Состав отдаётся администратором: прежде удаления — подтверждение
+                // (У5 5.6). Намерение ставится до ответа: «Отмена» его снимет.
+                let Screen::Server(state) = &self.screen else {
+                    return;
+                };
+                self.pending = Some(PendingLeave::LeaveServer);
+                self.leave_ask = Some(LeaveAsk {
+                    server: state.name.clone(),
+                });
+            }
             LobbyAction::User(action) => self.handle_user_line_action(action),
             LobbyAction::SelectMicrophone(id) => {
                 let Screen::Server(state) = &mut self.screen else {
@@ -225,9 +260,9 @@ impl App {
     }
 
     /// Действия строки пользователя и её поповера (Р14): «Профиль» открывает диалог;
-    /// выход — минимально корректный: встрече уходит существующая команда выхода,
-    /// токен стирается локально, «Вход». Полный поток уходящих действий — задача 8
-    /// плана У6.
+    /// «Выйти из учётной записи» — полный выход (Р16): в комнате встреча закрывается
+    /// прежде (при записи — существующий вопрос), намерение исполняется на `Left`;
+    /// вне комнаты — токен стёрт сразу, «Вход», logout фоном.
     pub(crate) fn handle_user_line_action(&mut self, action: UserLineAction) {
         match action {
             // Поповер открыла сама `user_line` — окну делать нечего.
@@ -235,12 +270,26 @@ impl App {
             UserLineAction::Profile => self.open_profile(),
             UserLineAction::SignOut => {
                 if self.in_room() {
-                    // Встреча прощается существующим путём — без новых подтверждений (Р16).
-                    self.send_command(SessionCommand::Leave);
+                    self.leave_from_room(PendingLeave::SignOut);
+                } else {
+                    self.sign_out();
                 }
-                self.sign_out_silently();
             }
         }
+    }
+
+    /// Полный выход из учётной записи (Р16): токен стёрт локально сразу, «Вход» с
+    /// предзаполненным адресом и пустыми полями; `POST /api/logout` уходит фоном без
+    /// ожидания — ответ окно не ждёт, экран меняется ещё до него. `pub(crate)`: тот же
+    /// выход делает конец встречи с отложенным намерением `SignOut` (`meeting_left`).
+    pub(crate) fn sign_out(&mut self) {
+        let base = self.settings.service_url.clone();
+        let token = self.settings.session_token.clone();
+        self.sign_out_silently();
+        // Ответ logout не интересен: пользователь уже вышел, и экран на него не реагирует.
+        self.rt().spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || api::logout(&base, &token)).await;
+        });
     }
 
     /// Открывает диалог профиля с текущим именем учётной записи; без учётной записи
@@ -288,12 +337,16 @@ impl App {
     pub(crate) fn handle_room_action(&mut self, action: RoomAction) {
         let command = match action {
             RoomAction::ToServers => {
-                // «К серверам» при записи — тот же вопрос (решение 11).
-                if self.recording_active() {
-                    self.question = Some(ExitQuestion::ToServers);
-                } else {
-                    self.to_servers();
-                }
+                // «К серверам» из комнаты (Р16): при записи — сначала вопрос (решение 11),
+                // иначе встреча закрывается, переход — на конец встречи.
+                self.leave_from_room(PendingLeave::ToServers);
+                return;
+            }
+            RoomAction::LeaveServer => {
+                // «Покинуть сервер» из комнаты (Р16): встреча закрывается прежде
+                // удаления; подтверждение не спрашивается — спросит запись, а удаление
+                // уйдёт после конца встречи.
+                self.leave_from_room(PendingLeave::LeaveServer);
                 return;
             }
             RoomAction::User(action) => {
@@ -384,12 +437,35 @@ impl App {
         match question {
             // Лобби открывается сразу, не дожидаясь сети (8.8).
             ExitQuestion::LeaveRoom => self.leave_room(),
-            ExitQuestion::ToServers => self.to_servers(),
+            // Уходящие действия (Р16): встреча закрывается, намерение исполняется на `Left`.
+            ExitQuestion::ToServers => self.close_meeting_with(PendingLeave::ToServers),
+            ExitQuestion::LeaveServer => self.close_meeting_with(PendingLeave::LeaveServer),
+            ExitQuestion::SignOut => self.close_meeting_with(PendingLeave::SignOut),
             ExitQuestion::CloseWindow => {
                 self.exit_by = Some(Instant::now() + EXIT_GRACE);
                 // Сессия закроет запись до выхода из комнаты; окно дождётся события `Left`.
                 self.send_command(SessionCommand::Leave);
             }
         }
+    }
+
+    /// Ответ в подтверждении «Покинуть сервер?» (У5 5.6) — по образцу `answer_exit`:
+    /// подтверждение отправляет удаление из состава, «Отмена» (фон, Esc) снимает
+    /// намерение, и ничего не уходит.
+    pub(crate) fn answer_pending(&mut self, confirmed: bool) {
+        self.leave_ask = None;
+        let Some(pending) = self.pending.take() else { return };
+        if !confirmed {
+            return;
+        }
+        // Через подтверждение проходит только покидание: «К серверам» и «Выйти из
+        // учётной записи» из лобби исполняются сразу при выборе.
+        let PendingLeave::LeaveServer = pending else {
+            return;
+        };
+        let Screen::Server(state) = &self.screen else {
+            return;
+        };
+        self.request_leave(state.id.clone());
     }
 }

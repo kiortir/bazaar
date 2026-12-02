@@ -65,6 +65,9 @@ pub enum RoomAction {
     Leave,
     /// «К серверам» в меню сайдбара: закрыть сервер, вернуться к списку.
     ToServers,
+    /// «Покинуть сервер» в меню сайдбара (Р16): закрыть встречу, подтвердить и
+    /// удалиться из состава.
+    LeaveServer,
     /// Действие строки пользователя сайдбара: поповер и «Выйти» (Р14).
     User(UserLineAction),
 }
@@ -634,6 +637,7 @@ fn sidebar(ui: &mut egui::Ui, state: &mut Room, account: &Account) -> Vec<RoomAc
         // Пользователь уже в комнате: клик по её строке ничего не меняет.
         ShellAction::RoomRow => None,
         ShellAction::ToServers => Some(RoomAction::ToServers),
+        ShellAction::LeaveServer => Some(RoomAction::LeaveServer),
         ShellAction::User(user) => Some(RoomAction::User(user)),
     })
     .collect()

@@ -2,6 +2,7 @@
 //! (`lobby`), комната (`room`) и общий каркас окна (`shell`).
 
 // Экраны на фасаде: визуальная приёмка в `tests/` собирает их состояния.
+pub mod leave_ask;
 pub mod lobby;
 pub mod login;
 pub mod profile;

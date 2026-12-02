@@ -8,14 +8,15 @@ use std::{
 use kiotalk_core::settings::Settings;
 
 use super::testkit::{
-    SERVER_ID, SERVICE, TOKEN, account, app, app_at_launch, app_in_lobby, brief, me, open_server, participants,
-    room_member, serve_once, server_info, shtab, signed_in,
+    SERVER_ID, SERVICE, TOKEN, account, app, app_at_launch, app_in_lobby, brief, lobby_without_pending_requests, me,
+    open_server, participants, room_member, serve_once, server_info, shtab, signed_in,
 };
 use super::*;
 use crate::api;
 use crate::api::ApiError;
 use crate::session::{self, JoinError, Sharing};
 use crate::share::capture::{CaptureKind, CaptureTarget};
+use crate::ui::screens::leave_ask::LeaveAsk;
 use crate::ui::screens::lobby::LobbyAction;
 use crate::ui::screens::login::{self, Login, LoginAction, LoginStatus};
 use crate::ui::screens::profile::{self, ProfileAction};
@@ -59,6 +60,15 @@ fn start_recording(app: &mut App) {
 fn feed_outcome(app: &mut App, outcome: ApiOutcome) {
     let _ = app.api_tx.send(outcome);
     app.pump_events();
+}
+
+/// Команды, ушедшие в сессию с последнего осушения подменённого канала.
+fn drain(rx: &mut mpsc::UnboundedReceiver<SessionCommand>) -> Vec<SessionCommand> {
+    let mut sent = Vec::new();
+    while let Ok(command) = rx.try_recv() {
+        sent.push(command);
+    }
+    sent
 }
 
 /// Экран «Вход» с заполненными полями: адрес без схемы, логин и пароль.
@@ -963,6 +973,21 @@ fn leaving_to_servers_with_a_recording_asks_the_same_question() {
     assert!(matches!(app.screen, Screen::Server(_)), "до ответа всё на месте");
     app.answer_exit(true);
     assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Room(_),
+                ..
+            })
+        ),
+        "подтверждение закрывает встречу — переход по-прежнему впереди (Р16)"
+    );
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: 1,
+    });
+    app.pump_events();
+    assert!(
         matches!(app.screen, Screen::Servers(_)),
         "«Выйти» завершает исходное действие — «К серверам» (решение 11)"
     );
@@ -1436,8 +1461,8 @@ fn password_relogin_failure_opens_login() {
     assert!(app.profile.is_none(), "диалог не переживает выход");
 }
 
-/// «Выйти» из строки пользователя — минимальный корректный выход: токен стёрт
-/// локально, «Вход» с предзаполненным адресом; полный поток — задача 8 (Р16).
+/// «Выйти» из строки пользователя в лобби — полный выход (Р16): токен стёрт
+/// локально сразу, «Вход» с предзаполненным адресом, logout уходит фоном.
 #[test]
 fn sign_out_from_the_user_line_clears_the_token_and_opens_login() {
     let mut app = app_in_lobby();
@@ -1740,5 +1765,482 @@ fn late_view_answer_after_opening_another_server_is_dropped() {
     assert!(
         matches!(app.screen, Screen::Server(_)),
         "поздний ответ второго клика не уводит с открытого сервера"
+    );
+}
+
+// Покидание сервера и три выхода (Р16, задача 8 плана У6).
+
+/// «Покинуть сервер» в лобби (Р16): сначала подтверждение «Покинуть сервер?» с именем
+/// сервера, удаление — только после него; «Отмена» снимает намерение, ничего не уходит.
+#[test]
+fn leave_server_from_lobby_asks_before_deleting() {
+    let mut app = app_in_lobby();
+    app.handle_lobby_action(LobbyAction::LeaveServer);
+    assert_eq!(
+        app.leave_ask,
+        Some(LeaveAsk {
+            server: "Штаб".into()
+        }),
+        "сначала подтверждение с именем сервера (У5 5.6)"
+    );
+    assert_eq!(app.pending, Some(PendingLeave::LeaveServer));
+    assert!(
+        matches!(app.screen, Screen::Server(_)),
+        "до ответа пользователь остаётся на сервере"
+    );
+    assert!(
+        app.api_rx.try_recv().is_err(),
+        "пока вопрос не отвечён — никаких запросов"
+    );
+
+    // «Отмена»: диалог закрыт, намерение снято, пользователь на месте.
+    app.answer_pending(false);
+    assert_eq!(app.leave_ask, None, "«Отмена» закрывает диалог");
+    assert_eq!(app.pending, None, "«Отмена» снимает намерение");
+    assert!(matches!(app.screen, Screen::Server(_)));
+}
+
+/// Успешное покидание (Р16): подтверждение отправляет настоящий `DELETE
+/// /api/my/servers/<id>` с Bearer сессии; успех — сервер забыт в порядке привычки,
+/// «Ваши серверы» перечитывают список, покинутый сервер из него вычищается.
+#[test]
+fn leave_server_success_cleans_order_and_reloads() {
+    let (base, request) = serve_once("200 OK", "");
+    let mut app = lobby_without_pending_requests();
+    app.settings.service_url = base;
+
+    app.handle_lobby_action(LobbyAction::LeaveServer);
+    app.answer_pending(true);
+    assert_eq!(app.leave_ask, None, "диалог закрыт — запрос ушёл");
+    // Задача запроса прогоняется на runtime окна до исхода; до неё в очереди задач нет
+    // (`lobby_without_pending_requests`) — сервер-петля примет именно удаление.
+    {
+        let rt = app.rt.as_ref().unwrap();
+        let rx = &mut app.api_rx;
+        let outcome = rt.block_on(async {
+            loop {
+                match rx.recv().await {
+                    Some(leave @ ApiOutcome::Leave { .. }) => break leave,
+                    Some(_) => {}
+                    None => panic!("канал исходов закрылся без ответа на удаление"),
+                }
+            }
+        });
+        let ApiOutcome::Leave {
+            ref server,
+            result: Ok(()),
+        } = outcome
+        else {
+            panic!("успешное покидание — исход Ok: {outcome:?}")
+        };
+        assert_eq!(server, SERVER_ID);
+        let sent = request.recv().unwrap();
+        let (head, body) = sent.split_once("\r\n\r\n").unwrap();
+        let head = head.to_lowercase();
+        assert!(
+            head.starts_with(&format!("delete /api/my/servers/{}", SERVER_ID.to_lowercase())),
+            "{head}"
+        );
+        assert!(head.contains(&format!("authorization: bearer {TOKEN}")), "{head}");
+        assert!(body.is_empty(), "тела у удаления нет");
+        // Исход возвращается в канал, машину прогоняет `pump_events`, как вживую.
+        let _ = app.api_tx.send(outcome);
+    }
+    app.pump_events();
+
+    // Сервер забыт: порядок привычки чист, «Ваши серверы» ждут список.
+    assert!(
+        !app.settings.servers.contains(&SERVER_ID.to_string()),
+        "покинутый сервер вычищен из порядка: {:?}",
+        app.settings.servers
+    );
+    assert!(app.known_servers.iter().all(|known| known.id != SERVER_ID));
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("после покидания — «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Loading, "список перечитывается");
+
+    // Список пришёл: покинутого сервера в нём нет, порядок записан (sync после перечитывания).
+    feed_outcome(&mut app, ApiOutcome::Servers(Ok(vec![brief("other", "Кладовка")])));
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("«Ваши серверы» на месте")
+    };
+    assert_eq!(servers.status, ServersStatus::Ready);
+    assert_eq!(servers.list, [brief("other", "Кладовка")]);
+    assert_eq!(app.settings.servers, ["other"]);
+}
+
+/// Отказ покидания (Р16): причина — тостом, пользователь остаётся на сервере.
+#[test]
+fn leave_server_failure_toasts_and_stays() {
+    let mut app = app_in_lobby();
+    app.handle_lobby_action(LobbyAction::LeaveServer);
+    app.answer_pending(true);
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Leave {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Unavailable),
+        },
+    );
+    assert!(matches!(app.screen, Screen::Server(_)), "отказ — остаёмся на сервере");
+    assert_eq!(app.leave_ask, None, "диалог закрыт");
+    assert_eq!(app.pending, None, "намерение исполнено");
+    assert!(
+        app.toasts.texts(Instant::now()).contains(&"Сервер недоступен"),
+        "причина отказа — тост `text()`"
+    );
+}
+
+/// «Покинуть сервер» из комнаты (Р16): встреча закрывается прежде удаления — команда
+/// выхода уходит сразу, комната открыта до `Left`; после конца встречи намерение
+/// исполняется — лобби того же сервера и удаление из состава.
+#[test]
+fn leaving_from_room_closes_meeting_before_delete() {
+    let (base, request) = serve_once("200 OK", "");
+    let mut app = lobby_without_pending_requests();
+    app.settings.service_url = base;
+    // Встреча собрана настоящей машиной до `Connected`, но задача сессии не спавнится:
+    // тест прогоняет runtime ради запроса покидания, и живая сессия подменила бы его
+    // своим `room_token` на единственном accept сервера-петли.
+    let (commands, mut rx) = mpsc::unbounded_channel();
+    app.commands = Some(commands);
+    app.session_seq = 1;
+    let _ = app.tx.send(UiEvent::Connected {
+        room: "Default".to_string(),
+    });
+    app.pump_events();
+    assert!(app.in_room(), "встреча открыта");
+
+    app.handle_room_action(RoomAction::LeaveServer);
+    assert_eq!(app.pending, Some(PendingLeave::LeaveServer));
+    assert_eq!(
+        drain(&mut rx),
+        vec![SessionCommand::Leave],
+        "встреча закрывается прежде удаления (Р16)"
+    );
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Room(_),
+                ..
+            })
+        ),
+        "до конца встречи комната открыта"
+    );
+    assert!(
+        app.api_rx.try_recv().is_err(),
+        "пока встреча не закрылась — удаление не уходит"
+    );
+
+    // Встреча закрылась: намерение исполняется — лобби и удаление из состава.
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: 1,
+    });
+    app.pump_events();
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Lobby(_),
+                ..
+            })
+        ),
+        "после конца встречи открыто лобби того же сервера"
+    );
+    assert_eq!(app.pending, None, "намерение исполнено");
+    {
+        let rt = app.rt.as_ref().unwrap();
+        let rx = &mut app.api_rx;
+        let outcome = rt.block_on(async {
+            loop {
+                match rx.recv().await {
+                    Some(leave @ ApiOutcome::Leave { .. }) => break leave,
+                    Some(_) => {}
+                    None => panic!("канал исходов закрылся без ответа на удаление"),
+                }
+            }
+        });
+        let ApiOutcome::Leave {
+            ref server,
+            result: Ok(()),
+        } = outcome
+        else {
+            panic!("удаление после конца встречи — исход Ok: {outcome:?}")
+        };
+        assert_eq!(server, SERVER_ID);
+        let sent = request.recv().unwrap();
+        let head = sent.split_once("\r\n\r\n").unwrap().0.to_lowercase();
+        assert!(
+            head.starts_with(&format!("delete /api/my/servers/{}", SERVER_ID.to_lowercase())),
+            "{head}"
+        );
+        let _ = app.api_tx.send(outcome);
+    }
+    app.pump_events();
+    assert!(
+        matches!(app.screen, Screen::Servers(_)),
+        "успешное покидание — «Ваши серверы»"
+    );
+}
+
+/// «К серверам» из комнаты (Р16): встреча закрывается прежде перехода — лобби «Ваших
+/// серверов» открывается не по клику, а на конец встречи.
+#[test]
+fn to_servers_from_room_closes_meeting_first() {
+    let mut app = app_in_room();
+    let (commands, mut rx) = mpsc::unbounded_channel();
+    app.commands = Some(commands);
+
+    app.handle_room_action(RoomAction::ToServers);
+    assert_eq!(app.pending, Some(PendingLeave::ToServers));
+    assert_eq!(drain(&mut rx), vec![SessionCommand::Leave]);
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Room(_),
+                ..
+            })
+        ),
+        "встреча закрывается прежде перехода — комната ещё открыта"
+    );
+
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: 1,
+    });
+    app.pump_events();
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("после конца встречи — «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Ready, "список показан сразу, без сети");
+    assert_eq!(servers.list, [shtab()], "состав сохраняется");
+    assert!(app.commands.is_none(), "канал встречи брошен");
+    assert_eq!(app.pending, None);
+}
+
+/// «Выйти из учётной записи» из комнаты при записи (Р16): сначала существующий вопрос
+/// о записи, после подтверждения встреча закрывается, и на `Left` — полный выход.
+#[test]
+fn sign_out_from_room_asks_about_recording_then_logs_out() {
+    let mut app = app_in_room();
+    let (commands, mut rx) = mpsc::unbounded_channel();
+    app.commands = Some(commands);
+    start_recording(&mut app);
+
+    app.handle_user_line_action(UserLineAction::SignOut);
+    assert_eq!(
+        app.question,
+        Some(ExitQuestion::SignOut),
+        "запись нельзя оборвать молча"
+    );
+    assert_eq!(drain(&mut rx), vec![] as Vec<SessionCommand>);
+    assert_eq!(app.pending, None, "намерение ставится после подтверждения");
+
+    // «Отмена»: всё живо.
+    app.answer_exit(false);
+    assert_eq!(app.question, None);
+    assert!(matches!(
+        app.screen,
+        Screen::Server(ServerState {
+            view: ServerView::Room(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        app.room_view().unwrap().recording,
+        RecordingState::Active { .. }
+    ));
+
+    // Подтверждение: встреча закрывается, намерение ждёт `Left`.
+    app.handle_user_line_action(UserLineAction::SignOut);
+    app.answer_exit(true);
+    assert_eq!(app.pending, Some(PendingLeave::SignOut));
+    assert_eq!(drain(&mut rx), vec![SessionCommand::Leave]);
+    assert!(matches!(
+        app.screen,
+        Screen::Server(ServerState {
+            view: ServerView::Room(_),
+            ..
+        })
+    ));
+
+    // Конец встречи исполняет намерение: токен стёрт, «Вход» с предзаполненным адресом.
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: 1,
+    });
+    app.pump_events();
+    assert!(matches!(app.screen, Screen::Login(_)), "после выхода — «Вход»");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт локально");
+    assert!(app.account.is_none());
+    assert!(
+        matches!(&app.screen, Screen::Login(state) if !state.service_url.is_empty()),
+        "адрес остаётся предзаполненным, поля пусты"
+    );
+}
+
+/// Полный выход в лобби (Р16): токен стёрт локально сразу, «Вход» с предзаполненным
+/// адресом и пустыми полями, `POST /api/logout` уходит фоном без ожидания ответа.
+#[test]
+fn sign_out_wipes_token_immediately_and_logs_out_in_background() {
+    let (base, request) = serve_once("200 OK", "");
+    let mut app = lobby_without_pending_requests();
+    app.settings.service_url = base;
+
+    app.handle_user_line_action(UserLineAction::SignOut);
+    assert!(matches!(app.screen, Screen::Login(_)), "выход — экран «Вход»");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт локально сразу");
+    assert!(app.account.is_none());
+    assert!(
+        matches!(&app.screen, Screen::Login(state) if !state.service_url.is_empty()),
+        "адрес предзаполнен"
+    );
+    // Logout уходит фоном: запрос доезжает до сервиса, ответ окно не ждёт.
+    {
+        let rt = app.rt.as_ref().unwrap();
+        let sent = rt.block_on(async {
+            tokio::task::spawn_blocking(move || request.recv().unwrap())
+                .await
+                .unwrap()
+        });
+        let head = sent.split_once("\r\n\r\n").unwrap().0.to_lowercase();
+        assert!(head.starts_with("post /api/logout"), "{head}");
+        assert!(head.contains(&format!("authorization: bearer {TOKEN}")), "{head}");
+    }
+    assert!(matches!(app.screen, Screen::Login(_)), "ответ logout экран не меняет");
+}
+
+/// 401 у опроса во время встречи (Р16): принудительный выход — встрече уходит выход
+/// без вопроса о записи (решение сессии сервиса), на `Left` — токен стёрт, «Вход»
+/// без сообщений.
+#[test]
+fn unauthorized_poll_during_meeting_closes_to_login_without_question() {
+    let mut app = app_in_room();
+    let (commands, mut rx) = mpsc::unbounded_channel();
+    app.commands = Some(commands);
+    start_recording(&mut app);
+
+    feed_outcome(
+        &mut app,
+        ApiOutcome::RoomPoll {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Unauthorized),
+        },
+    );
+    assert!(app.forced_sign_out, "поставлен принудительный выход");
+    assert_eq!(
+        drain(&mut rx),
+        vec![SessionCommand::Leave],
+        "встреча закрывается без вопроса о записи"
+    );
+    assert_eq!(app.question, None, "никаких вопросов — сессии больше нет");
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Room(_),
+                ..
+            })
+        ),
+        "до конца встречи комната открыта"
+    );
+
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: 1,
+    });
+    app.pump_events();
+    assert!(matches!(app.screen, Screen::Login(_)), "после `Left` — «Вход»");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт");
+    assert!(!app.forced_sign_out, "флаг принудительного выхода снят");
+    assert!(
+        !app.toasts
+            .texts(Instant::now())
+            .contains(&"Сессия закончилась. Войдите ещё раз."),
+        "«Вход» открывается без сообщений"
+    );
+}
+
+/// Запись при принудительном выходе (Р16): вопрос не задаётся; сессия закрывает
+/// запись завершённой — тост о папке приходит существующим путём и остаётся на «Входе».
+#[test]
+fn recording_during_forced_sign_out_closes_finished_with_folder_toast() {
+    let mut app = app_in_room();
+    start_recording(&mut app);
+    feed_outcome(
+        &mut app,
+        ApiOutcome::RoomPoll {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Unauthorized),
+        },
+    );
+    assert_eq!(app.question, None, "принудительный выход без вопроса о записи");
+
+    // Сессия закрыла запись и отчиталась папкой — тост уходит раньше `Left` (существующий путь).
+    let _ = app.tx.send(UiEvent::NoticeFolder {
+        text: "Запись остановлена. Файлы: C:/Записи/встреча".to_string(),
+        folder: PathBuf::from("C:/Записи/встреча"),
+    });
+    app.pump_events();
+
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: 1,
+    });
+    app.pump_events();
+    assert!(matches!(app.screen, Screen::Login(_)));
+    assert!(
+        app.toasts
+            .texts(Instant::now())
+            .contains(&"Запись остановлена. Файлы: C:/Записи/встреча"),
+        "тост о папке записи переживает принудительный выход"
+    );
+    assert!(
+        !app.toasts
+            .texts(Instant::now())
+            .contains(&"Сессия закончилась. Войдите ещё раз."),
+        "без сообщений о сессии"
+    );
+}
+
+/// 401 у опроса в лобби (Р16): встречи нет — тихий выход сразу, без ожидания `Left`.
+#[test]
+fn unauthorized_poll_in_lobby_signs_out_silently() {
+    let mut app = app_in_lobby();
+    feed_outcome(
+        &mut app,
+        ApiOutcome::RoomPoll {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Unauthorized),
+        },
+    );
+    assert!(matches!(app.screen, Screen::Login(_)), "сессия кончилась — «Вход»");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт");
+    assert!(app.toasts.texts(Instant::now()).is_empty(), "тихий выход — без тостов");
+}
+
+/// 401 у токена связи при входе (Р16): сессия учётной записи кончилась — принудительный
+/// выход, а не отказ входа «не удалось войти» под кнопкой.
+#[test]
+fn unauthorized_join_token_signs_out_instead_of_join_error() {
+    let mut app = app_in_lobby();
+    app.join_room();
+    let _ = app.tx.send(UiEvent::JoinFailed {
+        error: JoinError::Unauthorized,
+        session: 1,
+    });
+    app.pump_events();
+    assert!(matches!(app.screen, Screen::Login(_)), "сессия кончилась — «Вход»");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт");
+    assert!(
+        !app.toasts
+            .texts(Instant::now())
+            .iter()
+            .any(|text| text.contains("Не удалось войти")),
+        "это не отказ входа — принудительный выход"
     );
 }

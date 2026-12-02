@@ -407,7 +407,8 @@ fn recording_exit_asks_and_closes_after_left() {
 }
 
 /// «К серверам» из комнаты при записи — тот же вопрос о выходе (решение 11); после
-/// подтверждения встреча закрывается и открывается «Ваши серверы» с последним списком.
+/// подтверждения встреча закрывается (Р16), и на конец встречи открывается «Ваши
+/// серверы» с последним списком.
 #[test]
 fn to_servers_from_room_asks_while_recording() {
     let mut app = app_in_lobby();
@@ -425,14 +426,90 @@ fn to_servers_from_room_asks_while_recording() {
     assert_eq!(app.question, None);
     assert!(app.room_view().is_some());
 
-    // Подтверждение: встреча и сервер закрываются разом.
+    // Подтверждение: встреча закрывается, намерение ждёт конца встречи (Р16).
     app.handle_room_action(RoomAction::ToServers);
     app.answer_exit(true);
+    assert_eq!(app.pending, Some(PendingLeave::ToServers));
+    assert!(app.room_view().is_some(), "встреча закрывается прежде перехода");
+    assert_eq!(drain(&mut rx), vec![SessionCommand::Leave]);
+
+    // Конец встречи исполняет намерение: «Ваши серверы» с последним списком.
+    feed(
+        &mut app,
+        UiEvent::Left {
+            notice: String::new(),
+            session: 1,
+        },
+    );
     let Screen::Servers(servers) = &app.screen else {
         panic!("сервер закрыт — экран «Ваши серверы»")
     };
     assert_eq!(servers.status, ServersStatus::Ready, "список показан сразу, без сети");
     assert_eq!(servers.list, [shtab()], "состав сохраняется");
     assert!(app.commands.is_none(), "канал встречи брошен");
+}
+
+/// «Покинуть сервер» из комнаты при записи (Р16): тот же вопрос о выходе, после
+/// подтверждения встреча закрывается, и на конец встречи лобби открывается вместе
+/// с запросом покидания.
+#[test]
+fn leave_server_from_room_asks_while_recording() {
+    let mut app = app_in_lobby();
+    let mut rx = join(&mut app);
+    start_recording(&mut app, &PathBuf::from("C:/Записи/встреча"));
+    drain(&mut rx); // команда записи учтена; дальше интересен только выход
+
+    // «Покинуть сервер» при записи: тот же вопрос, подтверждения покидания нет.
+    app.handle_room_action(RoomAction::LeaveServer);
+    assert_eq!(app.question, Some(ExitQuestion::LeaveServer));
+    assert_eq!(app.leave_ask, None, "диалог покидания из комнаты не открывается");
+    assert!(app.room_view().is_some());
+
+    // «Отмена»: всё живо, ничего не уходит.
+    app.answer_exit(false);
+    assert_eq!(app.question, None);
+    assert_eq!(app.pending, None);
     assert_eq!(drain(&mut rx), vec![] as Vec<SessionCommand>);
+
+    // Подтверждение: встреча закрывается, намерение ждёт конца встречи (Р16).
+    app.handle_room_action(RoomAction::LeaveServer);
+    app.answer_exit(true);
+    assert_eq!(app.pending, Some(PendingLeave::LeaveServer));
+    assert!(app.room_view().is_some(), "встреча закрывается прежде удаления");
+    assert_eq!(drain(&mut rx), vec![SessionCommand::Leave]);
+
+    // Конец встречи исполняет намерение: лобби того же сервера, удаление в полёте.
+    feed(
+        &mut app,
+        UiEvent::Left {
+            notice: String::new(),
+            session: 1,
+        },
+    );
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Lobby(_),
+                ..
+            })
+        ),
+        "после конца встречи открыто лобби, пока удаление идёт фоном"
+    );
+    assert_eq!(app.pending, None);
+    assert!(app.commands.is_none(), "канал встречи брошен");
+    // Ответ покидания (успех) — «Ваши серверы» с перечитыванием списка.
+    let _ = app.api_tx.send(ApiOutcome::Leave {
+        server: SERVER_ID.to_string(),
+        result: Ok(()),
+    });
+    app.pump_events();
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("после покидания — экран «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Loading, "список перечитывается");
+    assert!(
+        !app.settings.servers.contains(&SERVER_ID.to_string()),
+        "порядок почищен"
+    );
 }

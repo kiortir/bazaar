@@ -7,6 +7,7 @@ use std::time::Instant;
 use kiotalk_core::APP_NAME;
 
 use crate::session::SessionCommand;
+use crate::ui::screens::leave_ask::{self, LeaveAskAction};
 use crate::ui::screens::room::RoomAction;
 use crate::ui::screens::room::dialogs::{self, ExitQuestion};
 use crate::ui::screens::room::pickers;
@@ -158,6 +159,14 @@ impl eframe::App for App {
             && let Some(confirmed) = dialogs::show_exit_question(&ctx, question)
         {
             self.answer_exit(confirmed);
+        }
+        // «Покинуть сервер?» — поверх экрана сервера (У5 5.6), как вопрос о выходе.
+        let mut leave_actions = Vec::new();
+        if let Some(ask) = &self.leave_ask {
+            leave_actions = leave_ask::show(ui, ask);
+        }
+        for action in leave_actions {
+            self.answer_pending(matches!(action, LeaveAskAction::Confirm));
         }
         // Диалог «Профиль» — поверх любого экрана (Р15), как вопрос о выходе.
         if let Some(profile) = self.profile.as_mut() {

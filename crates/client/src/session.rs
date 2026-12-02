@@ -218,6 +218,9 @@ pub enum JoinError {
     Unavailable,
     /// Рукопожатие с сервером `LiveKit` не прошло; в значении — причина.
     Handshake(String),
+    /// Сессия учётной записи кончилась (401 у токена связи): принудительный выход
+    /// (Р16), а не отказ входа.
+    Unauthorized,
     /// Код ответа сервиса, который клиент не разбирает.
     Status(u16),
 }
@@ -229,9 +232,9 @@ impl JoinError {
             api::ApiError::Forbidden => Self::Forbidden,
             api::ApiError::Unavailable => Self::Unavailable,
             api::ApiError::BadResponse => Self::Handshake("сервис вернул нечитаемый ответ".to_string()),
-            // 401 у токена связи: сессия кончилась, пока было открыто лобби. Отдельный
-            // маршрут «войдите ещё раз» — задача 8 плана У6; пока честный текст отказа.
-            api::ApiError::Unauthorized => Self::Handshake(api::ApiError::Unauthorized.text()),
+            // 401 у токена связи: сессия учётной записи кончилась, пока было открыто
+            // лобби, — тот же принудительный выход, что 401 на любом запросе (Р16).
+            api::ApiError::Unauthorized => Self::Unauthorized,
             // До токена связи не доходят: `BadCredentials` — только «Войти», `Rejected` —
             // правки данных профиля.
             api::ApiError::BadCredentials | api::ApiError::Rejected => Self::Handshake(error.text()),
@@ -245,15 +248,17 @@ impl JoinError {
             Self::Unavailable => "Сервер недоступен".to_string(),
             Self::Forbidden => "Доступа к этому серверу нет".to_string(),
             Self::Handshake(cause) => format!("Не удалось войти в комнату: {cause}"),
+            // Не показывается: 401 уводит на «Вход» молча, как любой 401 (Р16).
+            Self::Unauthorized => api::ApiError::Unauthorized.text(),
             Self::Status(code) => format!("Сервер вернул ошибку {code}"),
         }
     }
 
-    /// «Повторить» показывается у всех отказов, кроме потери доступа: по ней повторять
-    /// нечего — право решается составом на сервисе.
+    /// «Повторить» показывается у всех отказов, кроме потери доступа и кончившейся
+    /// сессии: по ним повторять нечего — право решает сервис, сессию — вход.
     #[must_use]
     pub fn retryable(&self) -> bool {
-        !matches!(self, Self::Forbidden)
+        !matches!(self, Self::Forbidden | Self::Unauthorized)
     }
 }
 

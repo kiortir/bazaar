@@ -11,6 +11,7 @@ use kiotalk_core::{APP_NAME, settings::Settings};
 use crate::api::{self, Account, ApiError, Member, RoomMember, ServerBrief, ServerInfo};
 use crate::audio::devices::{DeviceChoice, LobbyAudio};
 use crate::session::{RecordingState, SessionCommand, UiEvent};
+use crate::ui::screens::leave_ask::LeaveAsk;
 use crate::ui::screens::lobby::Lobby;
 use crate::ui::screens::login::Login;
 use crate::ui::screens::profile::Profile;
@@ -77,6 +78,7 @@ enum AudioAction {
 
 /// Ответ сервиса на запрос окна (Р8–Р10): один канал `api_tx`/`api_rx` вместо
 /// отдельных каналов каждого запроса.
+#[derive(Debug)]
 enum ApiOutcome {
     /// Ответ на «Войти» и на авто-перелогин после смены пароля (чей это ответ,
     /// различает `pending_relogin`).
@@ -101,7 +103,24 @@ enum ApiOutcome {
     /// Ответ смены пароля (Р15): `new` — пароль для авто-перелогина, сервис отзывает
     /// все сессии учётки.
     Password { new: String, result: Result<(), ApiError> },
-    // Leave добавит задача 8 плана У6 (покидание сервера).
+    /// Ответ на покидание сервера (Р16): `server` — чей запрос был.
+    Leave {
+        server: String,
+        result: Result<(), ApiError>,
+    },
+}
+
+/// Уходящее действие из комнаты (Р16): намерение, исполнение которого отложено до
+/// конца встречи (`UiEvent::Left`) — встреча закрывается существующей командой
+/// `SessionCommand::Leave`, и только после её конца окно переходит дальше.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingLeave {
+    /// «К серверам»: комната → «Ваши серверы».
+    ToServers,
+    /// «Покинуть сервер»: комната → лобби → удаление из состава.
+    LeaveServer,
+    /// «Выйти из учётной записи»: комната → «Вход», logout фоном.
+    SignOut,
 }
 
 #[expect(
@@ -172,6 +191,15 @@ pub struct App {
     /// Идёт авто-перелогин после смены пароля (Р15): следующий `ApiOutcome::Login` —
     /// его ответ, экрану «Вход» он не принадлежит.
     pending_relogin: bool,
+    /// Уходящее действие из комнаты (Р16): намерение ждёт конца встречи; в лобби —
+    /// намерение под открытым подтверждением «Покинуть сервер?».
+    pending: Option<PendingLeave>,
+    /// Открыт диалог «Покинуть сервер?» (У5 5.6): живёт поверх экрана сервера, как
+    /// вопрос о выходе.
+    leave_ask: Option<LeaveAsk>,
+    /// Сессия учётной записи кончилась во время встречи (401, Р16): после `Left` —
+    /// принудительный выход без сообщений.
+    forced_sign_out: bool,
     /// Последний список серверов с сервиса в порядке привычки (последний открытый
     /// первый): «К серверам» показывает его сразу, без сети (Р10).
     known_servers: Vec<ServerBrief>,
@@ -246,6 +274,9 @@ impl App {
             account: None,
             profile: None,
             pending_relogin: false,
+            pending: None,
+            leave_ask: None,
+            forced_sign_out: false,
             known_servers: Vec::new(),
             screen: Screen::Login(Login::default()),
             choice: DeviceChoice::default(),

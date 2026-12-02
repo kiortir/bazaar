@@ -499,13 +499,6 @@ pub(crate) fn change_password(base: &str, token: &str, old: &str, new: &str) -> 
 ///
 /// Возвращает `ApiError`: сессии нет (401) — `Unauthorized`, сеть или 5xx —
 /// `Unavailable`, нечитаемый ответ — `BadResponse`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "зарезервированное API: потребители — выходы в задаче 8 плана У6"
-    )
-)]
 pub(crate) fn logout(base: &str, token: &str) -> Result<(), ApiError> {
     unit_of(authorized(ureq::post(&format!("{base}/api/logout")), token).call())
 }
@@ -578,13 +571,6 @@ pub(crate) fn room_token(base: &str, token: &str, server_id: &str, room_id: &str
 ///
 /// Возвращает `ApiError`: участия не было (404) — `Forbidden`, сессии нет (401) —
 /// `Unauthorized`, сеть или 5xx — `Unavailable`, нечитаемый ответ — `BadResponse`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "зарезервированное API: потребители — покидание сервера в задаче 8 плана У6"
-    )
-)]
 pub(crate) fn leave_server(base: &str, token: &str, server_id: &str) -> Result<(), ApiError> {
     unit_of(authorized(ureq::delete(&format!("{base}/api/my/servers/{server_id}")), token).call())
 }
