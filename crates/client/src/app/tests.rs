@@ -1700,6 +1700,61 @@ fn name_401_in_room_closes_the_meeting_first() {
     );
 }
 
+/// Неудавшийся перелогин из комнаты (OW-23, ревью У6): смена пароля прошла — сессии
+/// отозваны, авто-перелогин упал (сеть) — конец сессии идёт через `session_expired`:
+/// встреча закрывается первой, и за «Входом» не остаются живые микрофон и запись.
+#[test]
+fn relogin_failure_in_room_closes_the_meeting_first() {
+    let mut app = app_in_room();
+    let (commands, mut rx) = mpsc::unbounded_channel();
+    app.commands = Some(commands);
+    start_recording(&mut app);
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Ok(()),
+        },
+    );
+    feed_outcome(&mut app, login_err(ApiError::Unavailable));
+    assert!(app.forced_sign_out, "принудительный выход, как при 401 встречи");
+    assert_eq!(
+        drain(&mut rx),
+        vec![SessionCommand::Leave],
+        "встреча закрывается первой"
+    );
+    assert_eq!(app.question, None, "без вопроса о записи — сессий больше нет");
+    assert!(app.profile.is_none(), "диалог закрыт — резервного текста в нём нет");
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Room(_),
+                ..
+            })
+        ),
+        "до конца встречи комната открыта"
+    );
+
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: 1,
+    });
+    app.pump_events();
+    assert!(matches!(app.screen, Screen::Login(_)), "после `Left` — «Вход»");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт");
+    assert!(!app.forced_sign_out, "флаг принудительного выхода снят");
+    assert!(!app.pending_relogin, "перелогин не висит: сессия кончилась");
+    assert!(app.account.is_none(), "учётной записи больше нет");
+    assert!(
+        app.toasts.texts(Instant::now()).is_empty(),
+        "«Вход» открывается без сообщений"
+    );
+}
+
 /// Гонка смены пароля с опросом лобби (Р15, ревью У6 I4): сервис отозвал все сессии
 /// учётки, пока идёт запрос профиля или авто-перелогин, — 401 опроса пришёл от
 /// старого токена и игнорируется: сессию он не заканчивает, перелогин не ломает;
@@ -1985,8 +2040,10 @@ fn window_kind_follows_the_screen() {
 /// Серверный экран без учётной записи — ошибка машины, а не «нечего рисовать»
 /// (Р8, ревью У6 M6): без входа сервер не открыть, и `server_account` (его кадр
 /// зовёт только для `Screen::Server`) на `None` в отладке паникует; в release —
-/// запись в журнал и экран не рисуется.
+/// запись в журнал и экран не рисуется. Паника живёт только в debug — тест тоже
+/// (OW-24): в release-прогоне ему нечего ловить.
 #[test]
+#[cfg(debug_assertions)]
 #[should_panic(expected = "учётная запись не установлена для серверного экрана")]
 fn server_screen_without_account_is_a_machine_error() {
     let _ = App::server_account(None);
