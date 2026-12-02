@@ -207,6 +207,11 @@ fn show_server_menu(anchor: &egui::Response, chrome: &mut Chrome) -> Vec<ShellAc
             if ui.selectable_label(false, TO_SERVERS).clicked() {
                 actions.push(ShellAction::ToServers);
             }
+            // Разделитель между выходом к списку и удалением из состава (У5 5.6):
+            // уход и потеря состава — действия разного веса.
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
             // «Покинуть сервер» (Р16) — красный пункт: состав отдаётся только адми-
             // нистратором, до удаления спросит подтверждение машина состояний.
             if ui
@@ -491,14 +496,14 @@ mod tests {
         actions
     }
 
-    /// Рисует сайдбар 232×800 и возвращает действия и тексты второго кадра.
+    /// Рисует сайдбар 232×800 и возвращает действия, тексты и фигуры второго кадра.
     /// `chrome` — состояние меню и поповера между кадрами.
     fn show_offscreen(
         ctx: &egui::Context,
         occupants: &[Occupant<'_>],
         flags: RoomFlags,
         chrome: Chrome,
-    ) -> (Vec<ShellAction>, Texts) {
+    ) -> (Vec<ShellAction>, Texts, Vec<egui::Shape>) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -529,7 +534,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        (actions, texts)
+        let shapes = shapes.into_iter().map(|clipped| clipped.shape).collect();
+        (actions, texts, shapes)
     }
 
     #[test]
@@ -542,7 +548,7 @@ mod tests {
             active: true,
             ..RoomFlags::default()
         };
-        let (_, texts) = show_offscreen(&ctx, &[], flags, Chrome::default());
+        let (_, texts, _) = show_offscreen(&ctx, &[], flags, Chrome::default());
         let target = texts.iter().find(|(t, _)| t == "Default").map_or_else(
             || panic!("имя комнаты не нарисовано"),
             |(_, pos)| *pos + egui::vec2(14.0, 8.0),
@@ -644,19 +650,34 @@ mod tests {
         assert!(text(SIGN_OUT_ACCOUNT), "пункт «Выйти из учётной записи»");
     }
 
-    /// Меню сервера (Р16): «К серверам» и красный «Покинуть сервер» — удаление из
-    /// состава всегда рядом с выходом к списку.
+    /// Меню сервера (У5 5.6, Р16): «К серверам», разделитель и красный «Покинуть
+    /// сервер» — удаление из состава отделено от выхода к списку.
     #[test]
-    fn server_menu_offers_to_servers_and_leave_server() {
+    fn server_menu_offers_to_servers_leave_server_and_separator() {
         let ctx = egui::Context::default();
         let chrome = Chrome {
             menu_open: true,
             user_open: false,
         };
-        let (_, texts) = show_offscreen(&ctx, &[], RoomFlags::default(), chrome);
-        let text = |s: &str| texts.iter().any(|(t, _)| t == s);
-        assert!(text(TO_SERVERS), "пункт «К серверам» в меню сервера");
-        assert!(text(LEAVE_SERVER), "пункт «Покинуть сервер» в меню сервера (Р16)");
+        let (_, texts, shapes) = show_offscreen(&ctx, &[], RoomFlags::default(), chrome);
+        let text_rect = |s: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == s)
+                .map_or_else(|| panic!("пункт «{s}» не нарисован"), |(_, pos)| *pos)
+        };
+        let to_servers_y = text_rect(TO_SERVERS).y;
+        let leave_server_y = text_rect(LEAVE_SERVER).y;
+        assert!(to_servers_y < leave_server_y, "«Покинуть сервер» — под «К серверам»");
+        // Разделитель — горизонтальный отрезок строго между пунктами (У5 5.6).
+        let separator = shapes.iter().any(|shape| match shape {
+            egui::Shape::LineSegment { points, .. } => {
+                let (from, to) = (points[0], points[1]);
+                (from.y - to.y).abs() < 1.0 && from.y > to_servers_y && from.y < leave_server_y
+            }
+            _ => false,
+        });
+        assert!(separator, "между пунктами меню есть горизонтальный разделитель");
     }
 
     #[test]
@@ -696,7 +717,7 @@ mod tests {
         let ctx = egui::Context::default();
         let rows = rows();
         let occupants: Vec<Occupant<'_>> = rows.iter().map(Occupant::from).collect();
-        let (_, texts) = show_offscreen(
+        let (_, texts, _) = show_offscreen(
             &ctx,
             &occupants,
             RoomFlags {
@@ -726,7 +747,7 @@ mod tests {
         let ctx = egui::Context::default();
         let rows = rows();
         let occupants: Vec<Occupant<'_>> = rows[1..].iter().map(Occupant::from).collect();
-        let (_, texts) = show_offscreen(&ctx, &occupants, RoomFlags::default(), Chrome::default());
+        let (_, texts, _) = show_offscreen(&ctx, &occupants, RoomFlags::default(), Chrome::default());
         let text = |s: &str| texts.iter().any(|(t, _)| t == s);
         assert!(text("Анна") && !text("(вы)"), "в лобби в списке только остальные");
         assert!(text("Дима · @dima"), "строка пользователя на месте и в лобби");

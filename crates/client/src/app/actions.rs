@@ -222,17 +222,9 @@ impl App {
         match action {
             LobbyAction::Join | LobbyAction::RoomRow => self.join_room(),
             LobbyAction::ToServers => self.to_servers(),
-            LobbyAction::LeaveServer => {
-                // Состав отдаётся администратором: прежде удаления — подтверждение
-                // (У5 5.6). Намерение ставится до ответа: «Отмена» его снимет.
-                let Screen::Server(state) = &self.screen else {
-                    return;
-                };
-                self.pending = Some(PendingLeave::LeaveServer);
-                self.leave_ask = Some(LeaveAsk {
-                    server: state.name.clone(),
-                });
-            }
+            // Подтверждение — на обеих поверхностях (поправка ревью): из лобби после
+            // него удаление уходит сразу.
+            LobbyAction::LeaveServer => self.ask_to_leave_server(),
             LobbyAction::User(action) => self.handle_user_line_action(action),
             LobbyAction::SelectMicrophone(id) => {
                 let Screen::Server(state) = &mut self.screen else {
@@ -259,8 +251,21 @@ impl App {
         }
     }
 
-    /// Действия строки пользователя и её поповера (Р14): «Профиль» открывает диалог;
-    /// «Выйти из учётной записи» — полный выход (Р16): в комнате встреча закрывается
+    /// «Покинуть сервер» (Р16, поправка ревью): пункт меню на обеих поверхностях сразу
+    /// открывает подтверждение «Покинуть сервер?» (У5 5.6) — модально, до закрытия
+    /// встречи. Намерение ставится до ответа: «Отмена» его снимет, встречу оно не
+    /// трогает.
+    fn ask_to_leave_server(&mut self) {
+        let Screen::Server(state) = &self.screen else {
+            return;
+        };
+        self.pending = Some(PendingLeave::LeaveServer);
+        self.leave_ask = Some(LeaveAsk {
+            server: state.name.clone(),
+        });
+    }
+
+    /// «Выйти из учётной записи» — полный поток (Р16): в комнате встреча закрывается
     /// прежде (при записи — существующий вопрос), намерение исполняется на `Left`;
     /// вне комнаты — токен стёрт сразу, «Вход», logout фоном.
     pub(crate) fn handle_user_line_action(&mut self, action: UserLineAction) {
@@ -343,10 +348,10 @@ impl App {
                 return;
             }
             RoomAction::LeaveServer => {
-                // «Покинуть сервер» из комнаты (Р16): встреча закрывается прежде
-                // удаления; подтверждение не спрашивается — спросит запись, а удаление
-                // уйдёт после конца встречи.
-                self.leave_from_room(PendingLeave::LeaveServer);
+                // «Покинуть сервер» из комнаты (поправка ревью): как и в лобби, пункт
+                // меню сразу открывает подтверждение (У5 5.6) — модально, не трогая
+                // встречу; Confirm продолжит обычным закрытием встречи.
+                self.ask_to_leave_server();
                 return;
             }
             RoomAction::User(action) => {
@@ -449,9 +454,11 @@ impl App {
         }
     }
 
-    /// Ответ в подтверждении «Покинуть сервер?» (У5 5.6) — по образцу `answer_exit`:
-    /// подтверждение отправляет удаление из состава, «Отмена» (фон, Esc) снимает
-    /// намерение, и ничего не уходит.
+    /// Ответ в подтверждении «Покинуть сервер?» (У5 5.6) — по образцу `answer_exit`.
+    /// Подтверждение на обеих поверхностях (поправка ревью): из комнаты — обычное
+    /// закрытие встречи (при записи — существующий вопрос), удаление уйдёт после
+    /// `Left`; из лобби — удаление сразу. «Отмена» (фон, Esc) снимает намерение,
+    /// и ничего не уходит.
     pub(crate) fn answer_pending(&mut self, confirmed: bool) {
         self.leave_ask = None;
         let Some(pending) = self.pending.take() else { return };
@@ -463,6 +470,10 @@ impl App {
         let PendingLeave::LeaveServer = pending else {
             return;
         };
+        if self.in_room() {
+            self.leave_from_room(PendingLeave::LeaveServer);
+            return;
+        }
         let Screen::Server(state) = &self.screen else {
             return;
         };

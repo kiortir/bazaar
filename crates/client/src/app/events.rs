@@ -565,7 +565,11 @@ impl App {
             return;
         }
         // Уходящее действие из комнаты (Р16): встреча закрыта — намерение исполняется.
-        if let Some(intent) = self.pending.take() {
+        // Открытый диалог покидания — намерение ещё не подтверждено: конец встречи
+        // (обрыв, вытеснение) его не исполняет, диалог живёт в лобби и ждёт ответа.
+        if self.leave_ask.is_none()
+            && let Some(intent) = self.pending.take()
+        {
             match intent {
                 PendingLeave::ToServers => self.to_servers(),
                 PendingLeave::LeaveServer => {

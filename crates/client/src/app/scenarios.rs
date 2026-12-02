@@ -12,6 +12,7 @@ use super::*;
 use crate::session::JoinError;
 use crate::session::Sharing;
 use crate::share::capture::{CaptureKind, CaptureTarget};
+use crate::ui::screens::leave_ask::LeaveAsk;
 use crate::ui::screens::lobby::LobbyAction;
 use crate::ui::screens::room::RoomAction;
 use crate::ui::screens::room::dialogs::ExitQuestion;
@@ -449,9 +450,9 @@ fn to_servers_from_room_asks_while_recording() {
     assert!(app.commands.is_none(), "канал встречи брошен");
 }
 
-/// «Покинуть сервер» из комнаты при записи (Р16): тот же вопрос о выходе, после
-/// подтверждения встреча закрывается, и на конец встречи лобби открывается вместе
-/// с запросом покидания.
+/// «Покинуть сервер» из комнаты при записи (Р16, поправка ревью): пункт меню сразу
+/// открывает подтверждение (У5 5.6), после него — существующий вопрос о записи, и на
+/// конец встречи лобби открывается вместе с запросом покидания.
 #[test]
 fn leave_server_from_room_asks_while_recording() {
     let mut app = app_in_lobby();
@@ -459,20 +460,39 @@ fn leave_server_from_room_asks_while_recording() {
     start_recording(&mut app, &PathBuf::from("C:/Записи/встреча"));
     drain(&mut rx); // команда записи учтена; дальше интересен только выход
 
-    // «Покинуть сервер» при записи: тот же вопрос, подтверждения покидания нет.
+    // Пункт меню открывает подтверждение покидания, а не вопрос записи.
     app.handle_room_action(RoomAction::LeaveServer);
-    assert_eq!(app.question, Some(ExitQuestion::LeaveServer));
-    assert_eq!(app.leave_ask, None, "диалог покидания из комнаты не открывается");
-    assert!(app.room_view().is_some());
+    assert_eq!(
+        app.leave_ask,
+        Some(LeaveAsk {
+            server: "Штаб".into()
+        })
+    );
+    assert_eq!(app.question, None);
+    assert_eq!(drain(&mut rx), vec![] as Vec<SessionCommand>);
 
     // «Отмена»: всё живо, ничего не уходит.
+    app.answer_pending(false);
+    assert_eq!(app.leave_ask, None);
+    assert_eq!(app.pending, None);
+    assert_eq!(drain(&mut rx), vec![] as Vec<SessionCommand>);
+
+    // Подтверждение покидания: при записи — сначала существующий вопрос о записи.
+    app.handle_room_action(RoomAction::LeaveServer);
+    app.answer_pending(true);
+    assert_eq!(app.leave_ask, None, "диалог закрыт");
+    assert_eq!(app.question, Some(ExitQuestion::LeaveServer));
+    assert!(app.room_view().is_some(), "вопрос записи открыт — комната ещё жива");
+
+    // «Отмена» вопроса записи: покидание снято целиком.
     app.answer_exit(false);
     assert_eq!(app.question, None);
     assert_eq!(app.pending, None);
     assert_eq!(drain(&mut rx), vec![] as Vec<SessionCommand>);
 
-    // Подтверждение: встреча закрывается, намерение ждёт конца встречи (Р16).
+    // Подтверждение вопроса записи: встреча закрывается, намерение ждёт конца встречи.
     app.handle_room_action(RoomAction::LeaveServer);
+    app.answer_pending(true);
     app.answer_exit(true);
     assert_eq!(app.pending, Some(PendingLeave::LeaveServer));
     assert!(app.room_view().is_some(), "встреча закрывается прежде удаления");

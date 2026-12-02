@@ -1892,8 +1892,9 @@ fn leave_server_failure_toasts_and_stays() {
     );
 }
 
-/// «Покинуть сервер» из комнаты (Р16): встреча закрывается прежде удаления — команда
-/// выхода уходит сразу, комната открыта до `Left`; после конца встречи намерение
+/// «Покинуть сервер» из комнаты (Р16, поправка ревью): пункт меню сразу открывает
+/// подтверждение, не трогая встречу; подтверждение закрывает встречу прежде удаления —
+/// команда выхода уходит, комната открыта до `Left`; после конца встречи намерение
 /// исполняется — лобби того же сервера и удаление из состава.
 #[test]
 fn leaving_from_room_closes_meeting_before_delete() {
@@ -1912,7 +1913,25 @@ fn leaving_from_room_closes_meeting_before_delete() {
     app.pump_events();
     assert!(app.in_room(), "встреча открыта");
 
+    // Пункт меню сразу открывает подтверждение (У5 5.6) — встреча ещё жива.
     app.handle_room_action(RoomAction::LeaveServer);
+    assert_eq!(
+        app.leave_ask,
+        Some(LeaveAsk {
+            server: "Штаб".into()
+        }),
+        "подтверждение — на обеих поверхностях, модально до закрытия встречи"
+    );
+    assert_eq!(app.pending, Some(PendingLeave::LeaveServer));
+    assert_eq!(
+        drain(&mut rx),
+        vec![] as Vec<SessionCommand>,
+        "диалог сам встречу не закрывает"
+    );
+
+    // Подтверждение: встреча закрывается прежде удаления (Р16).
+    app.answer_pending(true);
+    assert_eq!(app.leave_ask, None, "диалог закрыт");
     assert_eq!(app.pending, Some(PendingLeave::LeaveServer));
     assert_eq!(
         drain(&mut rx),
@@ -1983,6 +2002,52 @@ fn leaving_from_room_closes_meeting_before_delete() {
     assert!(
         matches!(app.screen, Screen::Servers(_)),
         "успешное покидание — «Ваши серверы»"
+    );
+}
+
+/// «Отмена» в подтверждении из комнаты (Р16, поправка ревью): встреча, запись и
+/// состав не меняются, ничего не уходит.
+#[test]
+fn leaving_from_room_cancel_keeps_the_meeting() {
+    let mut app = app_in_room();
+    let (commands, mut rx) = mpsc::unbounded_channel();
+    app.commands = Some(commands);
+    start_recording(&mut app);
+
+    app.handle_room_action(RoomAction::LeaveServer);
+    assert_eq!(
+        app.leave_ask,
+        Some(LeaveAsk {
+            server: "Штаб".into()
+        }),
+        "пункт меню сразу открывает подтверждение"
+    );
+    assert_eq!(
+        app.question, None,
+        "вопрос записи не открывается до подтверждения покидания"
+    );
+
+    app.answer_pending(false);
+    assert_eq!(app.leave_ask, None, "«Отмена» закрывает диалог");
+    assert_eq!(app.pending, None, "«Отмена» снимает намерение");
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Room(_),
+                ..
+            })
+        ),
+        "встреча продолжается"
+    );
+    assert!(matches!(
+        app.room_view().unwrap().recording,
+        RecordingState::Active { .. }
+    ));
+    assert_eq!(
+        drain(&mut rx),
+        vec![] as Vec<SessionCommand>,
+        "встреча не тронута — команд нет"
     );
 }
 
