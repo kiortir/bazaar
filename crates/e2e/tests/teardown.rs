@@ -19,17 +19,31 @@ use kiotalk_e2e::{room::Member, stack::Stack, wav};
 const TONE: &str = "synthetic:sine-440";
 
 #[test]
+#[ignore = "нужен Docker с livekit-server: прогон — cargo nt-e2e"]
+fn stack_drop_removes_the_temp_database() {
+    env_logger::try_init().ok();
+    let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");
+    let stack = runtime.block_on(Stack::start()).expect("стек поднялся");
+    let db = stack.db_path().to_path_buf();
+    assert!(db.exists(), "временная база стека создана: {db:?}");
+
+    drop(stack);
+    assert!(!db.exists(), "стек убрал временную базу за собой: {db:?}");
+}
+
+#[test]
 #[ignore = "нужен Docker с livekit-server и живой рабочий стол: прогон — cargo nt-e2e"]
 fn leave_stops_recording_and_share() {
     env_logger::try_init().ok();
     let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");
     let stack = runtime.block_on(Stack::start()).expect("стек поднялся");
 
-    let mut observer = Member::join(&stack.target(), "Наблюдатель", false);
+    // Вход по учёткам: наблюдатель `anna`, выходящий `boris` (У7).
+    let mut observer = Member::join(stack.login("anna"), false);
     observer.connected();
     observer.participants();
 
-    let mut leaver = Member::join(&stack.target(), "Выходящий", false);
+    let mut leaver = Member::join(stack.login("boris"), false);
     leaver.connected();
     leaver.participants();
 

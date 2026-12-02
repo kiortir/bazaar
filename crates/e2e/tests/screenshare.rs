@@ -24,11 +24,12 @@ fn screen_share_visible_to_remote() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");
     let stack = runtime.block_on(Stack::start()).expect("стек поднялся");
 
-    let mut viewer = Member::join(&stack.target(), "Зритель", false);
+    // Вход по учёткам (У7): зритель — `anna`, демонстрирующий — `boris`.
+    let mut viewer = Member::join(stack.login("anna"), false);
     viewer.connected();
     viewer.participants();
 
-    let mut sharer = Member::join(&stack.target(), "Демонстрирующий", false);
+    let mut sharer = Member::join(stack.login("boris"), false);
     sharer.connected();
     sharer.participants();
 
@@ -54,7 +55,7 @@ fn screen_share_visible_to_remote() {
     let rows = viewer.participants();
     let sharer_row = rows
         .iter()
-        .find(|row| row.name == "Демонстрирующий")
+        .find(|row| row.name == "Борис")
         .expect("в списке зрителя есть строка демонстрирующего");
     assert_eq!(
         watched.as_deref(),

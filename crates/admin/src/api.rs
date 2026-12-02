@@ -50,6 +50,14 @@ impl AdminApi {
         }
     }
 
+    /// Токен сессии после входа; `None` — сессии нет (до входа или после logout).
+    /// Публичный: фикстуре приёмки E2E нужен настоящий токен входа участника
+    /// (спека У7, Р7) — свой POST /api/login она не дублирует.
+    #[must_use]
+    pub fn session_token(&self) -> Option<&str> {
+        self.bearer.as_deref()
+    }
+
     /// Создать учётку участника. Тело: `{"username","display_name","password"}`.
     ///
     /// # Errors
@@ -191,6 +199,21 @@ mod tests {
         let error = api.login("root", "не-пароль").unwrap_err();
         assert!(matches!(error, AdminError::BadCredentials), "{error}");
         assert_eq!(error.to_string(), "Неверный логин или пароль");
+    }
+
+    #[test]
+    fn login_puts_a_session_token_the_fixture_can_take() {
+        let (app, _, root) = test_service();
+        let mut api = admin_api(&app);
+        assert!(api.session_token().is_none(), "до входа сессии нет");
+        api.login(root, PASSWORD).unwrap();
+        let token = api.session_token().unwrap().to_string();
+        // Токен настоящий: им сервис признаёт сессию на /api/me.
+        let me = api.call("GET", "/api/me", None).unwrap();
+        assert_eq!(me["username"].as_str(), Some(root));
+        api.logout();
+        assert!(api.session_token().is_none(), "после logout токен забран");
+        assert_ne!(token, "");
     }
 
     #[test]

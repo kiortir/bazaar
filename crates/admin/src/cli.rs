@@ -358,12 +358,19 @@ mod tests {
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-    /// Свой файл базы на тест: тесты идут параллельно.
+    /// Свой файл базы на тест: тесты идут параллельно. К pid и счётчику —
+    /// наносекунды: pid в Windows переиспользуется, а файл от убитого процесса
+    /// (отмена по fail-fast, сбой сборки) может остаться в temp — совпадение
+    /// путей давало гонку «занятый логин» в полных прогонах (шаг У7).
     fn temp_path() -> PathBuf {
         let unique = format!(
-            "kiotalk-admin-{}-{}.db",
+            "kiotalk-admin-{}-{}-{}.db",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
         );
         std::env::temp_dir().join(unique)
     }

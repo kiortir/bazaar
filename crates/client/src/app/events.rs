@@ -77,7 +77,9 @@ impl App {
 
     /// Ответ авто-перелогина (Р15): успех — новый токен в конфиг, учётная запись
     /// свежая, тост и закрытие профиля; неудача — сессий больше нет (токен отозван
-    /// сменой пароля): токен стёрт, «Вход», как Р8.
+    /// сменой пароля): конец сессии через `session_expired` (OW-23) — во время
+    /// встречи встреча закрывается первой, и за «Входом» не остаётся живых
+    /// микрофона и записи; без встречи — обычный тихий выход.
     fn apply_relogin(&mut self, result: Result<api::Login, ApiError>) {
         self.pending_relogin = false;
         if let Ok(login) = result {
@@ -87,8 +89,7 @@ impl App {
             self.profile = None;
             self.toasts.push(PASSWORD_CHANGED.to_string());
         } else {
-            self.profile = None;
-            self.sign_out_silently();
+            self.session_expired();
         }
     }
 
