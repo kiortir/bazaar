@@ -81,13 +81,14 @@ fn microphone_tone_reaches_remote_recording() {
     let stack = runtime.block_on(Stack::start()).expect("стек поднялся");
 
     // Слушающий входит первым и сразу пишет: его папка соберёт чужую дорожку.
-    let mut listener = Member::join(&stack.target(), "Слушающий", false);
+    // Вход по учёткам (У7): слушающий — `anna`, говорящий — `boris`.
+    let mut listener = Member::join(stack.login("anna"), false);
     listener.connected();
     listener.participants();
     start_recording(&mut listener);
 
     // Говорящий включает синтетический микрофон и пишет свою дорожку тапа тракта.
-    let mut speaker = Member::join(&stack.target(), "Говорящий", false);
+    let mut speaker = Member::join(stack.login("boris"), false);
     speaker.connected();
     speaker.cmd(SessionCommand::SelectMicrophone(TONE.to_string()));
     start_recording(&mut speaker);
@@ -97,7 +98,7 @@ fn microphone_tone_reaches_remote_recording() {
     listener.participants_where(
         "микрофон говорящего виден",
         FLAG_TIMEOUT,
-        |rows| rows.iter().any(|row| row.name == "Говорящий" && row.microphone_on),
+        |rows| rows.iter().any(|row| row.name == "Борис" && row.microphone_on),
     );
     // Тон доходит до индикатора говорящего: тракт живой.
     speaker.mic_level_above(INDICATOR_LEVEL);
@@ -119,18 +120,18 @@ fn mute_unmute_microphone() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");
     let stack = runtime.block_on(Stack::start()).expect("стек поднялся");
 
-    let mut listener = Member::join(&stack.target(), "Слушающий", false);
+    // Вход по учёткам (У7): слушающий — `anna`, говорящий — `boris`.
+    let mut listener = Member::join(stack.login("anna"), false);
     listener.connected();
     listener.participants();
 
-    let mut speaker = Member::join(&stack.target(), "Говорящий", false);
+    let mut speaker = Member::join(stack.login("boris"), false);
     speaker.connected();
     speaker.cmd(SessionCommand::SelectMicrophone(TONE.to_string()));
     speaker.cmd(SessionCommand::SetMicrophone(true));
     let microphone_visible = |on: bool| {
         move |rows: &[kiotalk_client::session::ParticipantRow]| {
-            rows.iter()
-                .any(|row| row.name == "Говорящий" && row.microphone_on == on)
+            rows.iter().any(|row| row.name == "Борис" && row.microphone_on == on)
         }
     };
     listener.participants_where("микрофон включён", FLAG_TIMEOUT, microphone_visible(true));

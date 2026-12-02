@@ -25,11 +25,12 @@ fn leave_stops_recording_and_share() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");
     let stack = runtime.block_on(Stack::start()).expect("стек поднялся");
 
-    let mut observer = Member::join(&stack.target(), "Наблюдатель", false);
+    // Вход по учёткам: наблюдатель `anna`, выходящий `boris` (У7).
+    let mut observer = Member::join(stack.login("anna"), false);
     observer.connected();
     observer.participants();
 
-    let mut leaver = Member::join(&stack.target(), "Выходящий", false);
+    let mut leaver = Member::join(stack.login("boris"), false);
     leaver.connected();
     leaver.participants();
 

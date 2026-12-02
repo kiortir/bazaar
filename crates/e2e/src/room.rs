@@ -24,13 +24,14 @@ pub struct Member {
 }
 
 impl Member {
-    /// Входит в комнату: токен сессия берёт сама, у сервиса по секрету ссылки.
+    /// Входит в комнату: личность и имя ставит сервис по сессии учётки —
+    /// окно их не выбирает (спека У7, Р7).
     ///
     /// # Panics
     ///
     /// Паникует, если runtime приёмки не поднялся: без него участника нет.
     #[must_use]
-    pub fn join(target: &Target, name: &str, microphone_on: bool) -> Self {
+    pub fn join(target: Target, microphone_on: bool) -> Self {
         let rt = tokio::runtime::Runtime::new().expect("runtime приёмки");
         let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
         let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
@@ -47,8 +48,7 @@ impl Member {
         // Номер встречи 0: у приёмки одна сессия на клиента, тег ни с чем не путается.
         // Тёплого тракта и платформенного аудио нет (`None, None`): у приёмки нет лобби.
         drop(session::spawn(
-            target.clone(),
-            name.to_string(),
+            target,
             microphone_on,
             false,
             None,

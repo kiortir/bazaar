@@ -18,14 +18,15 @@ fn join_server_join_room_leave_room() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");
     let stack = runtime.block_on(Stack::start()).expect("стек поднялся");
 
-    let mut member = Member::join(&stack.target(), "Приёмка", false);
+    // Вход по учётке: личность и имя ставит сервис по сессии `anna` (У7).
+    let mut member = Member::join(stack.login("anna"), false);
     let room = member.connected();
     assert_eq!(room, stack.room_name, "окно получает имя комнаты из сведений о сервере");
 
     let rows = member.participants();
     assert_eq!(rows.len(), 1, "в комнате один участник");
     assert!(rows[0].is_self, "первая строка — сам участник");
-    assert_eq!(rows[0].name, "Приёмка", "имя уходит сервису и приходит обратно");
+    assert_eq!(rows[0].name, "Анна", "имя участника — отображаемое имя учётки");
     assert!(!rows[0].microphone_on, "вошли с выключенным микрофоном");
 
     member.cmd(SessionCommand::Leave);
