@@ -1979,6 +1979,48 @@ fn late_relogin_success_after_sign_out_does_not_restore_the_token() {
     );
 }
 
+/// Поздний успех смены пароля после выхода из учётной записи (ревью ветки
+/// уборки остатков): пользователь вышел, пока смена была в полёте
+/// (`Changing`, диалог закрыт) — ответ мёртвого окна не заводит
+/// авто-перелогин и не трогает уже заполненный «Вход».
+#[test]
+fn late_password_change_success_after_sign_out_does_not_start_relogin() {
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    assert_eq!(app.password_window, PasswordWindow::Changing, "смена в полёте");
+
+    // Диалог закрыли во время запроса (безопасно после фикса окна в App),
+    // затем пользователь вышел из учётной записи.
+    app.handle_profile_action(ProfileAction::Close);
+    app.handle_user_line_action(UserLineAction::SignOut);
+    assert!(matches!(app.screen, Screen::Login(_)), "выход — экран «Вход»");
+    assert_eq!(app.password_window, PasswordWindow::None, "выход снял окно смены");
+
+    // Пользователь принялся вводить логин заново.
+    app.screen = Screen::Login(login_filled());
+
+    // Поздний успех смены: окно уже мёртво — ответ не применяется.
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Ok(()),
+        },
+    );
+    assert_eq!(app.password_window, PasswordWindow::None, "перелогин не заводится");
+
+    // Чужой ответ перелогина (не должен был отправляться) не выкидывает
+    // пользователя с заполняемого «Входа».
+    feed_outcome(&mut app, relogin_err(ApiError::BadCredentials));
+    assert!(
+        matches!(&app.screen, Screen::Login(state) if state.username == "dima"),
+        "экран «Вход» не пересоздаётся — введённое на месте"
+    );
+    assert!(app.settings.session_token.is_empty(), "токен не появляется");
+}
+
 /// Поздний ответ авто-перелогина при ручном входе (OW-24): пользователь вышел из
 /// окна перелогина и стал входить вручную — попытка (`LoginAttempt`) различает
 /// ответы, чужой ответ перелогина не завершает «Подключаемся…» ручного входа.
