@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use kiotalk_core::{APP_NAME, settings::Settings};
 
-use crate::api::{self, Account, Member, RoomMember, ServerBrief, accounts};
+use crate::api::{self, Account, ApiError, Member, RoomMember, ServerBrief, ServerInfo};
 use crate::audio::devices::{DeviceChoice, LobbyAudio};
 use crate::session::{RecordingState, SessionCommand, UiEvent};
 use crate::ui::screens::lobby::Lobby;
@@ -78,21 +78,21 @@ enum AudioAction {
 /// отдельных каналов каждого запроса.
 enum ApiOutcome {
     /// Ответ на «Войти».
-    Login(Result<api::Login, accounts::ApiError>),
+    Login(Result<api::Login, ApiError>),
     /// Ответ молчаливой проверки `/api/me` при запуске и на «Повторить».
-    Me(Result<Account, accounts::ApiError>),
+    Me(Result<Account, ApiError>),
     /// Ответ списка «Ваших серверов».
-    Servers(Result<Vec<ServerBrief>, accounts::ApiError>),
+    Servers(Result<Vec<ServerBrief>, ApiError>),
     /// Ответ на открытие сервера: `server` — чей запрос был (поздний ответ чужого
     /// клика открытый сервер не трогает, потеря доступа применяется к своему).
     View {
         server: String,
-        result: Result<accounts::ServerInfo, accounts::ApiError>,
+        result: Result<ServerInfo, ApiError>,
     },
     /// Ответ опроса «кто в комнате».
     RoomPoll {
         server: String,
-        result: Result<Vec<RoomMember>, accounts::ApiError>,
+        result: Result<Vec<RoomMember>, ApiError>,
     },
     // Name / Password / Leave добавят задачи 7–8 плана У6.
 }

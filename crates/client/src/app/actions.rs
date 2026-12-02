@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use tokio::sync::mpsc;
 
-use crate::api::accounts;
+use crate::api;
 use crate::audio::devices::LobbyAudio;
 use crate::session::{self, SessionCommand, SessionSink, Sharing, Target};
 use crate::share::capture::CaptureTarget;
@@ -18,8 +18,9 @@ use crate::ui::screens::servers::{Servers, ServersAction, ServersStatus};
 use super::{ApiOutcome, App, EXIT_GRACE, Screen, ServerView};
 
 impl App {
-    /// Вход в комнату из лобби (8.6): лобби передаёт сессии тёплый тракт и останавливает
-    /// опрос, сессия берёт токен и подключается; комната откроется с `UiEvent::Connected`.
+    /// Вход в комнату из лобби (8.6, Р12): лобби передаёт сессии тёплый тракт и
+    /// останавливает опрос, сессия берёт у сервиса токен связи по сессии учётной записи
+    /// и подключается; комната откроется с `UiEvent::Connected`.
     pub(crate) fn join_room(&mut self) {
         let Screen::Server(state) = &mut self.screen else {
             return;
@@ -47,27 +48,16 @@ impl App {
         // 2026-11-27).
         let audio = lobby.audio.as_ref().and_then(LobbyAudio::audio);
         let warm = lobby.audio.as_mut().and_then(LobbyAudio::take_tract);
-        let room_id = lobby.room.id.clone();
-        let room_name = lobby.room.name.clone();
-        // Цель сессии пока собирается по старой форме мира ссылок (совместимость до
-        // задачи 5 плана У6): база — адрес сервиса, секрет пуст — токен связи запросит
-        // сервис по сессии, когда вход в комнату переедет на `api::room_token`.
+        // Цель входа: сессия учётной записи (адрес, токен) и комната открытого сервера.
+        // Личность и имя в `LiveKit` ставит сервис в токене связи.
         let target = Target {
-            link: crate::compat::Link {
-                base: self.settings.service_url.clone(),
-                secret: String::new(),
-            },
+            service_url: self.settings.service_url.clone(),
+            session_token: self.settings.session_token.clone(),
+            server_id: state.id.clone(),
+            room_id: lobby.room.id.clone(),
+            room_name: lobby.room.name.clone(),
             server_name: state.name.clone(),
-            room_id,
-            room_name,
         };
-        // Имя в комнате — отображаемое имя учётной записи; до ответа сервиса его не
-        // бывает только в тестах. Параметр уйдёт у сессии в задаче 5 (имя ставит сервис).
-        let name = self
-            .account
-            .as_ref()
-            .map(|account| account.display_name.clone())
-            .unwrap_or_default();
         let (commands, receiver) = mpsc::unbounded_channel();
         self.commands = Some(commands);
         // Медиа остаются и у приложения: через них окно и сессия делят кадры показа.
@@ -88,7 +78,6 @@ impl App {
         // событием `Left`; прерывать встречу извне окно не делает.
         drop(session::spawn(
             target,
-            name,
             self.settings.microphone_on,
             self.settings.enhanced_noise_suppression_on,
             warm,
@@ -146,7 +135,7 @@ impl App {
         {
             lobby.poll.stop();
         }
-        self.toasts.push(accounts::ApiError::Forbidden.message().to_string());
+        self.toasts.push(api::ApiError::Forbidden.message().to_string());
         self.screen = Screen::Servers(Servers::default());
         self.request_server_list();
     }
@@ -165,7 +154,7 @@ impl App {
         }
         // Разбор адреса — чистая функция без сети: нечитаемый адрес отказывает сразу,
         // без запроса и без запоминания (Р9).
-        let Some(base) = accounts::normalize_service_url(&state.service_url) else {
+        let Some(base) = api::normalize_service_url(&state.service_url) else {
             state.error = Some(NO_SERVER);
             return;
         };
@@ -175,9 +164,9 @@ impl App {
         let password = state.password.trim().to_string();
         let tx = self.api_tx.clone();
         self.rt().spawn(async move {
-            let result = tokio::task::spawn_blocking(move || accounts::login(&base, &username, &password))
+            let result = tokio::task::spawn_blocking(move || api::login(&base, &username, &password))
                 .await
-                .unwrap_or(Err(accounts::ApiError::Unavailable));
+                .unwrap_or(Err(api::ApiError::Unavailable));
             let _ = tx.send(ApiOutcome::Login(result));
         });
     }

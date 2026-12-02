@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use crate::api::{self, Account, RoomMember, ServerBrief, accounts};
+use crate::api::{self, Account, ApiError, RoomMember, ServerBrief, ServerInfo};
 use crate::audio::devices::DeviceChoice;
 use crate::session::{CONNECTION_CONNECTED, JoinError, SessionCommand, Sharing, UiEvent};
 use crate::share::capture::CaptureTarget;
@@ -36,7 +36,7 @@ impl App {
 
     /// Ответ на «Войти» (Р9): успех — токен и учётная запись в окно и конфиг, «Ваши
     /// серверы» с загрузкой списка; отказ — строка состояния, поля остаются.
-    fn apply_login(&mut self, result: Result<api::Login, accounts::ApiError>) {
+    fn apply_login(&mut self, result: Result<api::Login, ApiError>) {
         // Поздний ответ (пользователь уже ушёл с «Входа») не применяется.
         let Screen::Login(state) = &mut self.screen else {
             return;
@@ -53,7 +53,7 @@ impl App {
         };
         // Адрес сохраняется тем же разбором, каким уходил запрос: нормализация — чистая
         // функция, тот же ввод даёт тот же адрес.
-        let Some(base) = accounts::normalize_service_url(&state.service_url) else {
+        let Some(base) = api::normalize_service_url(&state.service_url) else {
             // Не бывает: запрос уходит только с разобранным адресом.
             return;
         };
@@ -68,7 +68,7 @@ impl App {
     /// Ответ молчаливой проверки `/api/me` (Р8): учётная запись известна — за списком;
     /// 401 — сессии больше нет, тихий выход на «Вход»; прочее — «Повторить», токен
     /// не тронут (сетевой сбой не равен 401).
-    fn apply_me(&mut self, result: Result<Account, accounts::ApiError>) {
+    fn apply_me(&mut self, result: Result<Account, ApiError>) {
         match result {
             Ok(account) => {
                 self.account = Some(account);
@@ -77,7 +77,7 @@ impl App {
                     self.request_server_list();
                 }
             }
-            Err(accounts::ApiError::Unauthorized) => self.sign_out_silently(),
+            Err(ApiError::Unauthorized) => self.sign_out_silently(),
             Err(_) => {
                 if let Screen::Servers(servers) = &mut self.screen {
                     servers.status = ServersStatus::Unavailable;
@@ -88,7 +88,7 @@ impl App {
 
     /// Ответ списка «Ваших серверов» (Р10): порядок сервиса записывается в привычку
     /// и сохраняется; 401 — тихий выход; прочий отказ — «Повторить».
-    fn apply_servers(&mut self, result: Result<Vec<ServerBrief>, accounts::ApiError>) {
+    fn apply_servers(&mut self, result: Result<Vec<ServerBrief>, ApiError>) {
         // Поздний ответ (экран уже сменился) не применяется.
         if !matches!(self.screen, Screen::Servers(_)) {
             return;
@@ -104,7 +104,7 @@ impl App {
                     servers.list = list;
                 }
             }
-            Err(accounts::ApiError::Unauthorized) => self.sign_out_silently(),
+            Err(ApiError::Unauthorized) => self.sign_out_silently(),
             Err(_) => {
                 if let Screen::Servers(servers) = &mut self.screen {
                     servers.status = ServersStatus::Unavailable;
@@ -125,24 +125,22 @@ impl App {
         });
     }
 
-    /// Ответ на открытие сервера (Р10): успех всегда открывает свой сервер (поздний
-    /// успех второго клика после первого — тоже), отказ применяется, только пока окно
-    /// ещё ждёт на «Ваших серверах»: ответ уже открытого сервера его не трогает.
-    /// `server` — чей запрос был: потеря доступа — потеря доступа к этому серверу.
-    fn apply_view(&mut self, server: &str, result: Result<accounts::ServerInfo, accounts::ApiError>) {
+    /// Ответ на открытие сервера (Р10): применяется, только пока окно ещё ждёт на
+    /// «Ваших серверах» — успех и отказ одинаково. Поздний ответ (тихий 401-выход,
+    /// другой открытый сервер) отбрасывается: лобби нельзя открыть с уже стёртым
+    /// токеном сессии, а ответ открытого сервера его не трогает. `server` — чей запрос
+    /// был: потеря доступа — потеря доступа к этому серверу.
+    fn apply_view(&mut self, server: &str, result: Result<ServerInfo, ApiError>) {
+        // Ответ применяется, только пока ждём: экран сменился — запрос доезжает впустую.
+        if !matches!(self.screen, Screen::Servers(_)) {
+            return;
+        }
         match result {
             Ok(info) => self.open_server(info),
-            Err(error) => {
-                if !matches!(self.screen, Screen::Servers(_)) {
-                    return;
-                }
-                match error {
-                    accounts::ApiError::Forbidden => self.access_lost(server),
-                    _ => {
-                        if let Screen::Servers(servers) = &mut self.screen {
-                            servers.status = ServersStatus::Unavailable;
-                        }
-                    }
+            Err(ApiError::Forbidden) => self.access_lost(server),
+            Err(_) => {
+                if let Screen::Servers(servers) = &mut self.screen {
+                    servers.status = ServersStatus::Unavailable;
                 }
             }
         }
@@ -150,8 +148,8 @@ impl App {
 
     /// Сервис ответил на открытие (Р10): сервер поднимается в порядке привычки и
     /// сохраняется, окно открывает лобби с составом из ответа.
-    fn open_server(&mut self, info: accounts::ServerInfo) {
-        let accounts::ServerInfo { server, rooms, members } = info;
+    fn open_server(&mut self, info: ServerInfo) {
+        let ServerInfo { server, rooms, members } = info;
         let Some(room) = rooms.first().cloned() else {
             // Сервер без комнат — ответ, который не разобрать: как непрошедший запрос.
             log::warn!("сервис прислал сервер без комнат: {}", server.id);
@@ -187,7 +185,7 @@ impl App {
     /// Ответ опроса «кто в комнате» (8.5, Р12): тот же лобби читает список; потеря
     /// доступа ведёт на «Ваших серверах» с тостом и перечитыванием списка, прочий
     /// отказ не мешает опросу продолжаться.
-    fn apply_room_poll(&mut self, server: &str, result: Result<Vec<RoomMember>, accounts::ApiError>) {
+    fn apply_room_poll(&mut self, server: &str, result: Result<Vec<RoomMember>, ApiError>) {
         // Пока ответ шёл, лобби могло закрыться или смениться: чужой ответ не применяется.
         let same_lobby = matches!(
             &self.screen,
@@ -205,7 +203,7 @@ impl App {
                     lobby.present = rows;
                 }
             }
-            Err(accounts::ApiError::Forbidden) => self.access_lost(server),
+            Err(ApiError::Forbidden) => self.access_lost(server),
             Err(_) => {} // сервис замолчал или ответил нечитаемо: список и ритм не трогаем
         }
     }
@@ -368,21 +366,20 @@ impl App {
         }
     }
 
-    /// Войти не удалось (8.6): неверная ссылка уводит с сервера — она больше не ведёт
-    /// никуда; прочий отказ остаётся в лобби под кнопкой, остановленный на входе тракт
-    /// строится заново (платформенное аудио общее, пересборка `LobbyAudio` подсистему
-    /// не трогает), а опрос начинается по расписанию с начала — он продолжается, пока
-    /// открыто лобби (8.5). Отказ прежней попытки входа отбрасывается: пока он шёл,
-    /// пользователь мог открыть новый лобби и войти снова.
+    /// Войти не удалось (8.6, Р12): потеря доступа (403/404 на токен связи) уводит с
+    /// сервера — права больше нет; прочий отказ остаётся в лобби под кнопкой,
+    /// остановленный на входе тракт строится заново (платформенное аудио общее,
+    /// пересборка `LobbyAudio` подсистему не трогает), а опрос начинается по расписанию
+    /// с начала — он продолжается, пока открыто лобби (8.5). Отказ прежней попытки входа
+    /// отбрасывается: пока он шёл, пользователь мог открыть новое лобби и войти снова.
     fn join_failed(&mut self, session: u64, error: JoinError) {
         if session != self.session_seq {
             return;
         }
-        if matches!(error, JoinError::InvalidLink) {
-            // Право на связь потеряно (в мире ссылок 403; вариант переименует задача 5
-            // плана У6): та же потеря доступа, что 403 на любом запросе сервера (Р10).
-            // Сервер — тот, чьё лобби затеяло вход; без открытого сервера останавливать
-            // опрос нечему, и потеря не к кому применить.
+        if matches!(error, JoinError::Forbidden) {
+            // Право на связь потеряно: та же потеря доступа, что 403 на любом запросе
+            // сервера (Р10). Сервер — тот, чьё лобби затеяло вход; без открытого сервера
+            // останавливать опрос нечему, и потеря не к кому применить.
             let server = match &self.screen {
                 Screen::Server(state) => state.id.clone(),
                 _ => String::new(),
@@ -474,9 +471,9 @@ impl App {
         let token = self.settings.session_token.clone();
         let tx = self.api_tx.clone();
         self.rt().spawn(async move {
-            let result = tokio::task::spawn_blocking(move || accounts::me(&base, &token))
+            let result = tokio::task::spawn_blocking(move || api::me(&base, &token))
                 .await
-                .unwrap_or(Err(accounts::ApiError::Unavailable));
+                .unwrap_or(Err(ApiError::Unavailable));
             let _ = tx.send(ApiOutcome::Me(result));
         });
     }
@@ -487,9 +484,9 @@ impl App {
         let token = self.settings.session_token.clone();
         let tx = self.api_tx.clone();
         self.rt().spawn(async move {
-            let result = tokio::task::spawn_blocking(move || accounts::my_servers(&base, &token))
+            let result = tokio::task::spawn_blocking(move || api::my_servers(&base, &token))
                 .await
-                .unwrap_or(Err(accounts::ApiError::Unavailable));
+                .unwrap_or(Err(ApiError::Unavailable));
             let _ = tx.send(ApiOutcome::Servers(result));
         });
     }
@@ -501,9 +498,9 @@ impl App {
         let tx = self.api_tx.clone();
         self.rt().spawn(async move {
             let id = server.clone();
-            let result = tokio::task::spawn_blocking(move || accounts::server_view(&base, &token, &id))
+            let result = tokio::task::spawn_blocking(move || api::server_view(&base, &token, &id))
                 .await
-                .unwrap_or(Err(accounts::ApiError::Unavailable));
+                .unwrap_or(Err(ApiError::Unavailable));
             let _ = tx.send(ApiOutcome::View { server, result });
         });
     }
@@ -537,7 +534,7 @@ impl App {
             let id = server_id.clone();
             let result = tokio::task::spawn_blocking(move || api::room_participants(&base, &token, &id, &room_id))
                 .await
-                .unwrap_or(Err(accounts::ApiError::Unavailable));
+                .unwrap_or(Err(ApiError::Unavailable));
             let _ = tx.send(ApiOutcome::RoomPoll {
                 server: server_id,
                 result,

@@ -9,11 +9,11 @@ use kiotalk_core::settings::Settings;
 
 use super::testkit::{
     SERVER_ID, SERVICE, TOKEN, account, app, app_at_launch, app_in_lobby, brief, me, open_server, participants,
-    room_member, server_info, shtab, signed_in,
+    room_member, serve_once, server_info, shtab, signed_in,
 };
 use super::*;
 use crate::api;
-use crate::api::accounts::ApiError;
+use crate::api::ApiError;
 use crate::session::{self, JoinError, Sharing};
 use crate::share::capture::{CaptureKind, CaptureTarget};
 use crate::ui::screens::lobby::LobbyAction;
@@ -690,31 +690,79 @@ fn access_lost_returns_to_servers_with_toast_and_reloads() {
     );
 }
 
+/// Право на связь потеряно (Р12, 403/404 на токен связи): отказ входа — та же потеря
+/// доступа, что 403 на любом запросе сервера: тост, «Ваши серверы» со строкой
+/// загрузки, сессия закрыта.
 #[test]
-fn join_failure_routes_by_kind() {
-    let mut app = app_in_lobby();
-    app.join_room(); // starting session: commands is Some
-    let _ = app.tx.send(UiEvent::JoinFailed {
-        error: JoinError::Unavailable,
-        session: 1,
-    });
-    app.pump_events();
-    let Screen::Server(state) = &app.screen else {
-        panic!("остаёмся на сервере")
-    };
-    let ServerView::Lobby(lobby) = &state.view else {
-        panic!("ожидается лобби")
-    };
-    assert_eq!(lobby.join_error, Some(JoinError::Unavailable));
-    assert!(!lobby.joining);
-
-    // Право на связь потеряно — та же потеря доступа, что 403 на любом запросе сервера.
+fn join_failure_routes_forbidden_to_access_lost() {
     let mut app = app_in_lobby();
     app.join_room();
     let _ = app.tx.send(UiEvent::JoinFailed {
-        error: JoinError::InvalidLink,
+        error: JoinError::Forbidden,
         session: 1,
     });
+    app.pump_events();
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("потеря права ведёт на «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Loading, "список перечитывается");
+    assert!(
+        app.toasts
+            .texts(Instant::now())
+            .contains(&"Доступа к этому серверу нет"),
+        "причина — тостом"
+    );
+    assert!(app.commands.is_none(), "сессия закрыта");
+}
+
+/// Цель входа доходит до сессии (Р12): запрос токена связи уходит по маршруту
+/// открытого сервера и комнаты с токеном сессии учётной записи. Локальный сервис
+/// отвечает 403 — вход кончается потерей доступа, `LiveKit` не трогается.
+#[test]
+fn target_carries_session_context() {
+    let (base, request) = serve_once("403 Forbidden", r#"{"error":"forbidden"}"#);
+    let mut app = app_in_lobby();
+    app.settings.service_url = base;
+    app.join_room();
+    // Задача сессии прогоняется на runtime окна до исхода: токен связи спрашивается и
+    // падает с 403 — дальше подключение к `LiveKit` не начинается. Событие вычитывается
+    // из канала и возвращается в него: машину состояния прогоняет `pump_events`, как вживую.
+    let failed = {
+        let rt = app.rt.as_ref().unwrap();
+        let rx = &mut app.rx;
+        rt.block_on(async {
+            loop {
+                match rx.recv().await {
+                    Some(event @ UiEvent::JoinFailed { .. }) => break event,
+                    // Чужие события до исхода входа не приходят; на всякий случай ждём дальше.
+                    Some(_) => {}
+                    None => panic!("канал окна закрылся без исхода входа"),
+                }
+            }
+        })
+    };
+    let UiEvent::JoinFailed { ref error, session } = failed else {
+        panic!("исход входа — отказ")
+    };
+    assert_eq!(session, 1, "исход первой попытки");
+    assert_eq!(error, &JoinError::Forbidden, "403 сервиса — потеря доступа");
+    let _ = app.tx.send(failed);
+    // Контекст цели в ушедшем запросе: маршрут сервера и комнаты, Bearer сессии, тела нет —
+    // личность и имя участника ставит сервис.
+    let request = request.recv().unwrap();
+    let (head, body) = request.split_once("\r\n\r\n").unwrap();
+    let head = head.to_lowercase();
+    assert!(
+        head.starts_with(&format!(
+            "post /api/servers/{}/rooms/default/token http/1.1",
+            SERVER_ID.to_lowercase()
+        )),
+        "{head}"
+    );
+    assert!(head.contains(&format!("authorization: bearer {TOKEN}")), "{head}");
+    assert!(body.is_empty(), "тела нет: имя и identity ставит сервис");
+
+    // Отказ применён машиной: потеря доступа — тост и «Ваши серверы» со строкой загрузки.
     app.pump_events();
     let Screen::Servers(servers) = &app.screen else {
         panic!("потеря права ведёт на «Ваши серверы»")
@@ -1486,6 +1534,30 @@ fn audio_action_stops_spawning_after_three_dead_attempts() {
         matches!(app.audio_action(Instant::now()), AudioAction::RetryLater),
         "после трёх зависших попыток новых не заводится"
     );
+}
+
+/// Поздний успех открытия после тихого 401-выхода отбрасывается: запрос ушёл до ответа
+/// 401 списка, лобби с уже стёртым токеном сессии не открывается (находка ревью T3).
+#[test]
+fn late_view_success_after_silent_sign_out_is_dropped() {
+    let mut app = signed_in(&[shtab()]);
+    // Клик по строке ушёл, ответ ещё в полёте: пришёл поздний 401 проверки сессии.
+    app.handle_servers_action(ServersAction::Enter(shtab()));
+    feed_outcome(&mut app, ApiOutcome::Me(Err(ApiError::Unauthorized)));
+    assert!(matches!(app.screen, Screen::Login(_)), "401 уводит на «Вход»");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт");
+
+    // Поздний успех открытия: лобби без сессии не открывается, ответ отброшен.
+    feed_outcome(
+        &mut app,
+        ApiOutcome::View {
+            server: SERVER_ID.into(),
+            result: Ok(server_info()),
+        },
+    );
+    assert!(matches!(app.screen, Screen::Login(_)), "поздний успех отброшен");
+    assert!(app.toasts.texts(Instant::now()).is_empty(), "без тостов");
+    assert!(app.commands.is_none(), "сессии нет");
 }
 
 /// Двойной клик по двум строкам: первый ответ открывает свой сервер, поздний ответ

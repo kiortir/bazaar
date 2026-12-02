@@ -58,10 +58,11 @@ fn join_errors_name_their_texts_and_retryability() {
     assert_eq!(JoinError::Unavailable.text(), "Сервер недоступен");
     assert!(JoinError::Unavailable.retryable());
     assert_eq!(
-        JoinError::InvalidLink.text(),
-        "Ссылка неверна. Попросите её у участников сервера."
+        JoinError::Forbidden.text(),
+        "Доступа к этому серверу нет",
+        "текст потери доступа — тот же, что у 403 на любом запросе сервера"
     );
-    assert!(!JoinError::InvalidLink.retryable(), "по ссылке повторять нечего");
+    assert!(!JoinError::Forbidden.retryable(), "права нет — повторять нечего");
     assert_eq!(
         JoinError::Handshake("тик".into()).text(),
         "Не удалось войти в комнату: тик"
@@ -73,15 +74,18 @@ fn join_errors_name_their_texts_and_retryability() {
 
 #[test]
 fn api_errors_map_to_join_errors() {
-    assert_eq!(JoinError::from_api(ApiError::InvalidLink), JoinError::InvalidLink);
-    assert_eq!(JoinError::from_api(ApiError::ServerUnavailable), JoinError::Unavailable);
-    assert_eq!(
-        JoinError::from_api(ApiError::UnexpectedStatus(404)),
-        JoinError::Status(404)
-    );
+    // Права на связь нет (состав, 403) или сервера и комнаты нет (404) — потеря доступа.
+    assert_eq!(JoinError::from_api(ApiError::Forbidden), JoinError::Forbidden);
+    assert_eq!(JoinError::from_api(ApiError::Unavailable), JoinError::Unavailable);
     assert_eq!(
         JoinError::from_api(ApiError::BadResponse),
         JoinError::Handshake("сервис вернул нечитаемый ответ".into())
+    );
+    // 401 у токена связи: сессия кончилась, пока было открыто лобби; отдельный маршрут
+    // «войдите ещё раз» — задача 8 плана У6, пока честный текст отказа под кнопкой.
+    assert_eq!(
+        JoinError::from_api(ApiError::Unauthorized),
+        JoinError::Handshake("Сессия закончилась. Войдите ещё раз.".into())
     );
 }
 

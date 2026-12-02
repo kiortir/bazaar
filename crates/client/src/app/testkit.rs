@@ -7,8 +7,7 @@ use std::{
 };
 
 use super::*;
-use crate::api::accounts;
-use crate::api::{Account, Member, RoomInfo, RoomMember, ServerBrief};
+use crate::api::{Account, Member, RoomInfo, RoomMember, ServerBrief, ServerInfo};
 use crate::session::ParticipantRow;
 use crate::ui::screens::login::Login;
 use crate::ui::screens::servers::ServersAction;
@@ -69,8 +68,8 @@ pub(super) fn member(id: &str, name: &str) -> Member {
 }
 
 /// Ответ `GET /api/servers/<id>`: «Штаб» с комнатой и составом.
-pub(super) fn server_info() -> accounts::ServerInfo {
-    accounts::ServerInfo {
+pub(super) fn server_info() -> ServerInfo {
+    ServerInfo {
         server: shtab(),
         rooms: vec![room()],
         members: vec![member("me-id", "Дима"), member("a-id", "Анна")],
@@ -155,7 +154,7 @@ pub(super) fn signed_in(servers: &[ServerBrief]) -> App {
 /// состав — как в `server_info`.
 pub(super) fn open_server(app: &mut App, server: &ServerBrief) {
     app.handle_servers_action(ServersAction::Enter(server.clone()));
-    let info = accounts::ServerInfo {
+    let info = ServerInfo {
         server: server.clone(),
         ..server_info()
     };
@@ -200,4 +199,50 @@ pub(super) fn other(identity: &str, name: &str, screen_on: bool) -> ParticipantR
 /// Участники комнаты: пользователь, Анна и Борис; `anna_shares` — показывает ли Анна экран.
 pub(super) fn participants(anna_shares: bool) -> Vec<ParticipantRow> {
     vec![me(), other("a", "Анна", anna_shares), other("b", "Борис", false)]
+}
+
+/// Сервер на один запрос: отвечает `status` с телом `body` и отдаёт текст запроса.
+/// Петля обратного адреса — как в тестах `api`: настоящего сервиса нет, наружу тест не ходит.
+pub(super) fn serve_once(status: &str, body: &str) -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::{io::Write, net::TcpListener};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (status, body) = (status.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        let head = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+        tx.send(request).unwrap();
+    });
+    (base, rx)
+}
+
+/// Читает запрос до конца тела (заголовок и тело могут прийти разными пакетами).
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let read = stream.read(&mut chunk).unwrap();
+        assert!(read > 0, "клиент закрыл соединение до конца запроса");
+        bytes.extend_from_slice(&chunk[..read]);
+        if let Some(head_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&bytes[..head_end]).to_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |value| value.trim().parse::<usize>().unwrap());
+            if bytes.len() >= head_end + 4 + length {
+                return String::from_utf8_lossy(&bytes).into_owned();
+            }
+        }
+    }
 }
