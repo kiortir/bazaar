@@ -12,7 +12,7 @@ use crate::ui::screens::profile::{NAME_NOT_SAVED, PASSWORD_CHANGED, WRONG_OLD_PA
 use crate::ui::screens::room::Room;
 use crate::ui::screens::servers::{Servers, ServersStatus};
 
-use super::{ApiOutcome, App, PendingLeave, Screen, ServerState, ServerView};
+use super::{ApiOutcome, App, LoginAttempt, PendingLeave, Screen, ServerState, ServerView};
 
 impl App {
     pub(crate) fn pump_events(&mut self) {
@@ -27,7 +27,7 @@ impl App {
     /// Ответ сервиса (Р8–Р10): один разбор по вариантам `ApiOutcome`.
     fn apply_outcome(&mut self, outcome: ApiOutcome) {
         match outcome {
-            ApiOutcome::Login { base, result } => self.apply_login(base, result),
+            ApiOutcome::Login { base, attempt, result } => self.apply_login(base, attempt, result),
             ApiOutcome::Me(result) => self.apply_me(result),
             ApiOutcome::Servers(result) => self.apply_servers(result),
             ApiOutcome::View { server, result } => self.apply_view(&server, result),
@@ -38,12 +38,19 @@ impl App {
         }
     }
 
-    /// Ответ на «Войти» (Р9) и на авто-перелогин после смены пароля (Р15): чей это
-    /// ответ, различает `pending_relogin` — экрану «Вход» чужой ответ не применить.
-    fn apply_login(&mut self, base: String, result: Result<api::Login, ApiError>) {
-        if self.pending_relogin {
-            self.apply_relogin(result);
-            return;
+    /// Ответ на «Войти» (Р9) и на авто-перелогин после смены пароля (Р15): чья это
+    /// попытка, несёт `attempt` — ответ применяется только своей попытке.
+    fn apply_login(&mut self, base: String, attempt: LoginAttempt, result: Result<api::Login, ApiError>) {
+        // Ответ авто-перелогина применяется, только пока окно его ждёт: поздний
+        // или догнавший уже вышедшего пользователя ответ — чужой, молча опускается.
+        match attempt {
+            LoginAttempt::Relogin => {
+                if self.pending_relogin {
+                    self.apply_relogin(result);
+                }
+                return;
+            }
+            LoginAttempt::Manual => {}
         }
         // Поздний ответ (пользователь уже ушёл с «Входа») не применяется; на «Входе»
         // ответ ждут только с «Подключаемся…» — успех перелогина, догнавший уже
@@ -135,7 +142,7 @@ impl App {
                     .as_ref()
                     .map(|account| account.username.clone())
                     .unwrap_or_default();
-                self.request_login(base, username, new);
+                self.request_login(base, username, new, LoginAttempt::Relogin);
             }
             Err(ApiError::Unauthorized) => self.session_expired(),
             Err(error) => {
@@ -719,9 +726,9 @@ impl App {
     }
 
     /// Вход: и «Войти» на экране входа, и авто-перелогин после смены пароля (Р15).
-    /// Чей это ответ, различает `pending_relogin` — оба приходят как `ApiOutcome::Login`.
+    /// Попытка (`attempt`) помечает ответ: применяется только своей попытке.
     /// `pub(crate)`: запрос шлёт и обработка «Войти» в `actions`.
-    pub(crate) fn request_login(&mut self, base: String, username: String, password: String) {
+    pub(crate) fn request_login(&mut self, base: String, username: String, password: String, attempt: LoginAttempt) {
         let tx = self.api_tx.clone();
         self.rt().spawn(async move {
             // Адрес уходит в запрос копией и возвращается с исходом: токен
@@ -730,7 +737,7 @@ impl App {
             let result = tokio::task::spawn_blocking(move || api::login(&request_base, &username, &password))
                 .await
                 .unwrap_or(Err(ApiError::Unavailable));
-            let _ = tx.send(ApiOutcome::Login { base, result });
+            let _ = tx.send(ApiOutcome::Login { base, attempt, result });
         });
     }
 
