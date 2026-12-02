@@ -272,8 +272,10 @@ async fn free_port() -> Result<u16, String> {
         .map_err(|error| format!("адрес свободного порта: {error}"))
 }
 
-/// Имя временной базы стека: одна на стек, заводится CLI до старта сервиса.
-fn temp_db() -> PathBuf {
+/// Имя временной базы стека и теста фикстуры: наносекунды в имени — переиспользованный
+/// pid чужого остатка не должен совпасть с живым путём (класс гонки, починенный в admin).
+#[must_use]
+pub fn temp_db() -> PathBuf {
     std::env::temp_dir().join(format!(
         "kiotalk-e2e-{}.db",
         std::time::SystemTime::now()

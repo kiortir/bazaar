@@ -4,18 +4,19 @@
 // Сценарий приёмки: разворачивать ошибки — норма (conventions.md, раздел 11).
 #![expect(
     clippy::expect_used,
+    clippy::panic,
     clippy::unwrap_used,
     reason = "сценарий приёмки разворачивает ошибки на ожидаемом ходе"
 )]
 
 use kiotalk_admin::api::AdminApi;
 use kiotalk_admin::transport::UreqTransport;
-use kiotalk_e2e::stack::{TEST_PASSWORD, create_admin, login_target, seed};
+use kiotalk_e2e::stack::{TEST_PASSWORD, create_admin, login_target, seed, temp_db};
 use kiotalk_link_service::{sqlite::SqliteStore, store::Store};
 
 #[test]
 fn seeding_the_stack_through_the_cli() {
-    let db = std::env::temp_dir().join(format!("kiotalk-e2e-fixture-{}.db", std::process::id()));
+    let db = temp_db();
     create_admin(&db).expect("администратор у базы до старта сервиса");
     let (listener_port, livekit_port) = (free_port(), 0); // порт 0: токен связи не спрашивается
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
@@ -50,6 +51,24 @@ fn seeding_the_stack_through_the_cli() {
     let me = probe.call("GET", "/api/me", None).unwrap();
     assert_eq!(me["username"].as_str(), Some("anna"), "вход именно под участником");
     assert_eq!(me["is_admin"].as_bool(), Some(false));
+
+    // Уборка: тест обязан удалить временную базу — переиспользованный pid
+    // чужого остатка не должен ломать следующий прогон (OW-класс гонки 64616a2).
+    // Сервис и писатель отпускают соединение не мгновенно — удаляем с повторами.
+    drop(store);
+    drop(service);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match std::fs::remove_file(&db) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => panic!("временная база не удалилась: {error}"),
+        }
+    }
+    assert!(!db.exists(), "временная база убрана за собой");
 }
 
 /// Свободный порт без tokio: слушаем 0 и читаем назначение.
