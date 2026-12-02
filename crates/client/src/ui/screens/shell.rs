@@ -747,11 +747,6 @@ mod tests {
             !disks.contains(&(widgets::avatar_color("Дима"), 16.0)),
             "цвета по имени больше нет: аватар — по `Account.id`"
         );
-        // В сайдбаре 232 px кнопки нет (У5 5.4: «на списке серверов»), подпись точна.
-        let (_, narrow, _) = draw_user_line(&ctx, SIDEBAR_WIDTH, false);
-        let narrow_text = |s: &str| narrow.iter().any(|(t, _)| t == s);
-        assert!(narrow_text("Дима · @dima"), "подпись не срезана");
-        assert!(!narrow_text(SIGN_OUT), "в узкой строке «Выйти» нет — выход в поповере");
     }
 
     /// Длинная строка статуса срезается раньше видимой кнопки «Выйти» (OW-24,
@@ -815,7 +810,9 @@ mod tests {
     #[test]
     fn popover_lists_profile_and_sign_out() {
         let ctx = egui::Context::default();
-        let (_, texts, _) = draw_user_line(&ctx, SIDEBAR_WIDTH, true);
+        // 616 px — живая конфигурация «Ваших серверов»: поповер открывается кликом
+        // по строке пользователя на списке серверов.
+        let (_, texts, _) = draw_user_line(&ctx, 616.0, true);
         let text = |s: &str| texts.iter().any(|(t, _)| t == s);
         assert!(text("Дима · @dima"), "заголовок поповера — «Имя · @логин»");
         assert!(text(PROFILE), "пункт «Профиль» — открывает диалог (У5 5.4)");
@@ -916,6 +913,9 @@ mod tests {
             text("В комнате Default"),
             "под именем — строка статуса «В комнате <комната>» (У5 5.4)"
         );
+        // В узком сайдбаре 232 px кнопки «Выйти» нет — подпись и статус занимают
+        // всю строку, выход из учётной записи живёт в поповере (У5 5.4).
+        assert!(!text(SIGN_OUT), "в узкой строке сайдбара «Выйти» нет");
         assert!(!text("Без шумоподавления"), "строки «Без шумоподавления» больше нет");
     }
 
