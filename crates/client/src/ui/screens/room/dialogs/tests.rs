@@ -8,7 +8,7 @@ fn exit_questions_share_the_ask_and_name_their_confirming_button() {
     // Текст вопроса — один на все три случая (решение 21).
     assert_eq!(ExitQuestion::ask(), "Остановить запись и выйти из комнаты?");
     assert_eq!(ExitQuestion::LeaveRoom.confirm(), "Выйти");
-    assert_eq!(ExitQuestion::LeaveServer.confirm(), "Выйти");
+    assert_eq!(ExitQuestion::ToServers.confirm(), "Выйти");
     assert_eq!(ExitQuestion::CloseWindow.confirm(), "Остановить запись и выйти");
 }
 
@@ -87,7 +87,7 @@ fn exit_question_is_drawn_with_its_buttons() {
     let ctx = egui::Context::default();
     for (question, confirm) in [
         (ExitQuestion::LeaveRoom, "Выйти"),
-        (ExitQuestion::LeaveServer, "Выйти"),
+        (ExitQuestion::ToServers, "Выйти"),
         (ExitQuestion::CloseWindow, "Остановить запись и выйти"),
     ] {
         let drawn = texts_of(&ctx, |ui| {

@@ -63,7 +63,8 @@ pub enum RoomAction {
     /// Смотреть экран участника; `None` — «Перестать смотреть».
     Watch(Option<String>),
     Leave,
-    ExitServer,
+    /// «К серверам» в меню сайдбара: закрыть сервер, вернуться к списку.
+    ToServers,
     /// «Сохранить» в поповере имени; в значении — имя после trim.
     SaveName(String),
     CancelName,
@@ -615,7 +616,7 @@ fn sidebar(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
     .filter_map(|action| match action {
         // Пользователь уже в комнате: клик по её строке ничего не меняет.
         ShellAction::RoomRow => None,
-        ShellAction::ExitServer => Some(RoomAction::ExitServer),
+        ShellAction::ToServers => Some(RoomAction::ToServers),
         ShellAction::SaveName(name) => Some(RoomAction::SaveName(name)),
         ShellAction::CancelName => Some(RoomAction::CancelName),
     })

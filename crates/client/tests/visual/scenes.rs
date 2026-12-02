@@ -1,46 +1,78 @@
 //! Каталог сцен «экран × состояние» и общий прогон (спека, разделы 3 и 6).
-pub mod connect;
 pub mod lobby;
+pub mod login;
 pub mod room;
 pub mod servers;
 pub mod shell;
 
 use crate::accept::{no_overlaps, report, text_boxes, text_fits_container, within_viewport};
-use crate::harness::{NARROW_VIEWPORT, VisualHarness, viewport_rect};
+use crate::harness::{LOGIN_VIEWPORT, NARROW_VIEWPORT, VIEWPORT, VisualHarness, login_viewport_rect, viewport_rect};
 
 /// Замыкание отрисовки одного кадра сцены.
 /// («почему»: без алиаса поле `Scene::ui` ловит pedantic `type_complexity` —
 /// гейт неснимаемый; алиас — решение, предложенное самим линтом.)
 type DrawScene = Box<dyn FnMut(&mut egui::Ui) + 'static>;
 
-/// Сцена: имя, замыкание отрисовки, allowlist наложений (спека, разделы 3 и 7).
+/// Как сцена доходит до устоявшегося кадра (спека, раздел 8).
+pub enum Settle {
+    /// Прогон до остановки анимаций: харнесс шагает, пока кадр просит немедленную
+    /// перерисовку, и останавливается на первом отложенном запросе.
+    Run,
+    /// Фиксированное число кадров. Для сцен с бесконечной анимацией: спиннер строки
+    /// состояния просит перерисовку каждый кадр, и прогон до остановки не кончается
+    /// никогда; фиксированное число шагов даёт детерминированный кадр для снапшота.
+    Steps(usize),
+}
+
+/// Сцена: имя, замыкание отрисовки, доводка кадра, allowlist наложений (спека, разделы 3 и 7).
 pub struct Scene {
     pub name: &'static str,
     /// Собирает состояние и возвращает замыкание отрисовки.
     pub ui: fn() -> DrawScene,
+    /// Доводка до устоявшегося кадра (см. `Settle`).
+    pub settle: Settle,
     /// Пары текстов, которым разрешено пересекаться.
     pub allowed_overlaps: &'static [(&'static str, &'static str)],
+}
+
+/// Вьюпорт и его прямоугольник по имени сцены: окна входа («Вход», «Ваши серверы»)
+/// рисуются в 760×600 (У5 5.1), остальные экраны — в 1280×800 (спека, раздел 6).
+fn viewport_of(name: &str) -> (egui::Vec2, egui::Rect) {
+    if name.starts_with("login_") {
+        (LOGIN_VIEWPORT, login_viewport_rect())
+    } else {
+        (VIEWPORT, viewport_rect())
+    }
 }
 
 /// Полный каталог сцен: тесты и галерея берут отсюда (спека, раздел 6).
 pub fn inventory() -> Vec<Scene> {
     let mut scenes = Vec::new();
     scenes.extend(servers::inventory());
-    scenes.extend(connect::inventory());
+    scenes.extend(login::inventory());
     scenes.extend(lobby::inventory());
     scenes.extend(room::inventory());
     scenes.extend(shell::inventory());
     scenes
 }
 
+/// Доводит сцену до устоявшегося кадра по её `settle`.
+fn settle_scene(harness: &mut VisualHarness, scene: &Scene) {
+    match scene.settle {
+        Settle::Run => harness.run(),
+        Settle::Steps(steps) => harness.inner().run_steps(steps),
+    }
+}
+
 /// Прогон сцены: кадры, правила, снапшот (спека, разделы 4, 7, 8).
 pub fn run_scene(scene: &Scene) {
-    let mut harness = VisualHarness::scene(scene.name, (scene.ui)());
-    harness.run();
+    let (size, rect) = viewport_of(scene.name);
+    let mut harness = VisualHarness::scene_at(scene.name, (scene.ui)(), size);
+    settle_scene(&mut harness, scene);
     let texts = text_boxes(&harness.shapes());
     let mut violations = no_overlaps(&texts, scene.allowed_overlaps);
     violations.extend(text_fits_container(&texts));
-    violations.extend(within_viewport(&texts, viewport_rect()));
+    violations.extend(within_viewport(&texts, rect));
     let report = report(&violations);
     assert!(report.is_empty(), "сцена `{}`: нарушения правил:\n{report}", scene.name);
     harness.snapshot();
@@ -50,7 +82,7 @@ pub fn run_scene(scene: &Scene) {
 /// эталоны не растут, вёрстка на маленьком окне держится правилами.
 pub fn run_scene_narrow(scene: &Scene) {
     let mut harness = VisualHarness::scene_at(scene.name, (scene.ui)(), NARROW_VIEWPORT);
-    harness.run();
+    settle_scene(&mut harness, scene);
     let texts = text_boxes(&harness.shapes());
     let mut violations = no_overlaps(&texts, scene.allowed_overlaps);
     violations.extend(text_fits_container(&texts));
@@ -79,12 +111,24 @@ mod tests {
         sorted.dedup();
         assert_eq!(before, sorted.len(), "дубликаты имён сцен");
         for name in &names {
-            let known = ["servers_", "connect_", "lobby_", "room_", "shell_"];
+            let known = ["login_", "servers_", "lobby_", "room_", "shell_"];
             assert!(
                 known.iter().any(|p| name.starts_with(p)),
                 "сцена `{name}` без префикса экрана"
             );
         }
+    }
+
+    /// Все сцены окон входа: «Вход» и «Ваши серверы» в 760×600.
+    #[test]
+    fn visual_login_scenes() {
+        run_screen("login_");
+    }
+
+    /// Все сцены окон входа на узком вьюпорте (приёмка v2).
+    #[test]
+    fn visual_login_scenes_narrow() {
+        run_screen_narrow("login_");
     }
 
     /// Все сцены экрана servers.
@@ -97,18 +141,6 @@ mod tests {
     #[test]
     fn visual_servers_scenes_narrow() {
         run_screen_narrow("servers_");
-    }
-
-    /// Все сцены экрана connect («Добавить сервер» и проверка ссылки).
-    #[test]
-    fn visual_connect_scenes() {
-        run_screen("connect_");
-    }
-
-    /// Все сцены экрана connect на узком вьюпорте (приёмка v2).
-    #[test]
-    fn visual_connect_scenes_narrow() {
-        run_screen_narrow("connect_");
     }
 
     /// Все сцены экрана лобби.
@@ -174,8 +206,9 @@ mod tests {
              <body style=\"background:#111214;color:#F2F0EB;font-family:sans-serif\">",
         );
         for scene in &scenes {
-            let mut harness = VisualHarness::scene(scene.name, (scene.ui)());
-            harness.run();
+            let (size, _) = viewport_of(scene.name);
+            let mut harness = VisualHarness::scene_at(scene.name, (scene.ui)(), size);
+            settle_scene(&mut harness, scene);
             let pixels = harness.inner().render();
             assert!(pixels.is_ok(), "сцена `{}` не отрендерилась: {pixels:?}", scene.name);
             let mut path = dir.clone();

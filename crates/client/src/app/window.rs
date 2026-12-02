@@ -33,12 +33,12 @@ impl App {
         false
     }
 
-    /// Желаемый вид окна по экрану (P5): вход — 760×600 и меньше не бывает, сервер —
-    /// 1280×800 с минимумом 960×600.
+    /// Желаемый вид окна по экрану (P5): вход и «Ваши серверы» — 760×600 и меньше не
+    /// бывает, сервер — 1280×800 с минимумом 960×600.
     pub(crate) fn desired_window(&self) -> DesiredWindow {
         match &self.screen {
             Screen::Server(state) => DesiredWindow {
-                title: format!("{} — {}", state.info.server.name, APP_NAME),
+                title: format!("{} — {}", state.name, APP_NAME),
                 size: (1280.0, 800.0),
                 min: (960.0, 600.0),
             },
@@ -104,15 +104,13 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // Один клон контекста на кадр: экранам он нужен рядом с `&mut ui`.
         let ctx = ui.ctx().clone();
+        let mut login_actions = Vec::new();
         let mut servers_actions = Vec::new();
-        let mut connect_actions = Vec::new();
         let mut lobby_actions = Vec::new();
         let mut room_actions = Vec::new();
         match &mut self.screen {
-            Screen::Servers(state) => servers_actions = crate::ui::screens::servers::show(ui, state, &self.settings),
-            Screen::Connect(state) => {
-                connect_actions = crate::ui::screens::connect::show(ui, &ctx, state, &self.settings);
-            }
+            Screen::Login(state) => login_actions = crate::ui::screens::login::show(ui, state),
+            Screen::Servers(state) => servers_actions = crate::ui::screens::servers::show(ui, state),
             Screen::Server(state) => match &mut state.view {
                 ServerView::Lobby(lobby) => lobby_actions = crate::ui::screens::lobby::show(ui, &ctx, lobby),
                 ServerView::Room(view) => {
@@ -124,11 +122,11 @@ impl eframe::App for App {
                 }
             },
         }
+        for action in login_actions {
+            self.handle_login_action(action);
+        }
         for action in servers_actions {
             self.handle_servers_action(action);
-        }
-        for action in connect_actions {
-            self.handle_connect_action(action);
         }
         for action in lobby_actions {
             self.handle_lobby_action(action);

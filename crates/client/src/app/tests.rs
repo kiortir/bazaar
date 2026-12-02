@@ -1,23 +1,27 @@
-//! Тесты машины состояний окна: события сессии, действия экранов, закрытие.
+//! Тесты машины состояний окна: события сессии, ответы сервиса, действия экранов, закрытие.
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use super::testkit::{SERVICE, URL, app, app_at_launch, app_in_lobby, me, participants, remembered, room};
+use kiotalk_core::settings::Settings;
+
+use super::testkit::{
+    SERVER_ID, SERVICE, TOKEN, account, app, app_at_launch, app_in_lobby, brief, me, open_server, participants,
+    room_member, server_info, shtab, signed_in,
+};
 use super::*;
-use crate::api::{ApiParticipant, ServerBrief};
+use crate::api;
+use crate::api::accounts::ApiError;
 use crate::session::{self, JoinError, Sharing};
 use crate::share::capture::{CaptureKind, CaptureTarget};
-use crate::ui::screens::connect::check::{LinkCheck, LinkState};
-use crate::ui::screens::connect::{Connect, ConnectAction, CreateServer};
 use crate::ui::screens::lobby::LobbyAction;
+use crate::ui::screens::login::{self, Login, LoginAction, LoginStatus};
 use crate::ui::screens::room::RoomAction;
 use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::pickers::Picker;
-use crate::ui::screens::servers::{self, ServersAction, Status};
-use kiotalk_core::settings::RememberedServer;
-use std::sync::Arc;
+use crate::ui::screens::servers::{ServersAction, ServersStatus};
 
 /// Приложение в комнате: вход из лобби доведён до события `Connected`.
 fn app_in_room() -> App {
@@ -49,55 +53,494 @@ fn start_recording(app: &mut App) {
     }
 }
 
-/// Приложение на экране «Добавить сервер» с открытым диалогом «Создать сервер».
-fn app_in_connect() -> App {
-    let mut app = app();
-    app.screen = Screen::Connect(Connect {
-        link_text: String::new(),
-        check: LinkCheck::default(),
-        name: "Дима".into(),
-        name_error: None,
-        create: Some(CreateServer {
-            name: "Штаб".into(),
-            secret: "organizer".into(),
-            url: format!("{SERVICE}/sub"),
-            ..Default::default()
-        }),
-    });
+/// Ответ сервиса в окно и кадр помпы — как окно делает каждый кадр.
+fn feed_outcome(app: &mut App, outcome: ApiOutcome) {
+    let _ = app.api_tx.send(outcome);
+    app.pump_events();
+}
+
+/// Экран «Вход» с заполненными полями: адрес без схемы, логин и пароль.
+fn login_filled() -> Login {
+    Login {
+        service_url: "talk.example.com".into(),
+        username: "dima".into(),
+        password: "пароль".into(),
+        ..Login::default()
+    }
+}
+
+/// «Вход» с заполненными полями после «Войти»: проверка идёт.
+fn app_signing_in() -> App {
+    let mut app = app_at_launch();
+    app.screen = Screen::Login(login_filled());
+    app.handle_login_action(LoginAction::SignIn);
     app
 }
 
-#[test]
-fn launch_shows_the_disabled_status_for_a_remembered_server() {
-    let app = app_at_launch();
-    let Screen::Servers(state) = &app.screen else {
-        panic!("запуск должен остаться на списке серверов")
+/// Ответ успешного входа: токен-образец и учётная запись Димы.
+fn login_ok() -> ApiOutcome {
+    ApiOutcome::Login(Ok(api::Login {
+        token: TOKEN.into(),
+        account: account(),
+    }))
+}
+
+/// Тексты кадра с положением и размером: по ним тесты целятся мышью.
+type Texts = Vec<(String, egui::Pos2, egui::Vec2)>;
+
+/// Один кадр экрана «Вход» в окне 760×600 с событиями ввода: действия и тексты кадра.
+fn login_frame(ctx: &egui::Context, state: &mut Login, events: Vec<egui::Event>) -> (Vec<LoginAction>, Texts) {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))),
+        events,
+        ..Default::default()
     };
-    assert_eq!(state.status, servers::Status::Disabled);
+    let mut actions = Vec::new();
+    let mut output = ctx.run_ui(input, |ui| actions = login::show(ui, state));
+    let shapes = std::mem::take(&mut output.shapes);
+    output.drop_without_applying_deltas();
+    let texts = shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some((text.galley.text().to_string(), text.pos, text.galley.size())),
+            _ => None,
+        })
+        .collect();
+    (actions, texts)
+}
+
+fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    }
+}
+
+/// Прямоугольник надписи после двух прогревочных кадров (первый раскладывает виджеты).
+fn text_rect(ctx: &egui::Context, state: &mut Login, label: &str) -> egui::Rect {
+    let _ = login_frame(ctx, state, Vec::new());
+    let (_, texts) = login_frame(ctx, state, Vec::new());
+    texts.iter().find(|(text, _, _)| text == label).map_or_else(
+        || panic!("«{label}» не нарисован"),
+        |(_, pos, size)| egui::Rect::from_min_size(*pos, *size),
+    )
+}
+
+/// Клик по точке над последним кадром: кадры нажатия и отпускания, действия последнего.
+fn click_login_at(ctx: &egui::Context, state: &mut Login, pos: egui::Pos2) -> Vec<LoginAction> {
+    let _ = login_frame(ctx, state, vec![press(pos, true)]);
+    let (actions, _) = login_frame(ctx, state, vec![press(pos, false)]);
+    actions
+}
+
+/// Печатает текст в поле под подписью: клик внутрь поля, затем событие ввода.
+fn type_into_field(ctx: &egui::Context, state: &mut Login, label: &str, text: &str) {
+    let rect = text_rect(ctx, state, label);
+    // Поле начинается под подписью (её высота и интервал 8) и тянется на всю ширину
+    // ряда (616 из 760 минус поля экрана и запас `field`). Клик — у правого края поля:
+    // там текст кончается, курсор встаёт в конец, и ввод дописывается, а не вставляется
+    // в середину заполненного адреса.
+    let inside = egui::pos2(rect.left() + 560.0, rect.bottom() + 8.0 + 16.0);
+    let _ = click_login_at(ctx, state, inside);
+    let _ = login_frame(ctx, state, vec![egui::Event::Text(text.to_string())]);
 }
 
 #[test]
-fn entering_a_server_shows_that_link_entry_is_disabled() {
-    let mut app = app_at_launch();
-    app.handle_servers_action(ServersAction::Enter(remembered())); // сервер из testkit::URL
-    let Screen::Servers(state) = &app.screen else {
-        panic!("остаёмся на списке")
+fn launch_without_token_opens_login() {
+    let launched = app_at_launch();
+    let Screen::Login(state) = &launched.screen else {
+        panic!("без токена открывается «Вход»")
     };
-    assert_eq!(state.status, servers::Status::Disabled);
-}
-
-#[test]
-fn forgetting_a_server_removes_it_from_the_settings() {
-    let mut app = app_at_launch();
-    app.handle_servers_action(ServersAction::Forget("Ab3xYzQwEr12".into()));
+    assert_eq!(state.status, LoginStatus::Idle);
+    assert_eq!(state.error, None, "первый запуск — без строки ошибки");
     assert!(
-        app.settings.servers.is_empty(),
-        "сервер удалён из настроек без разбора ссылки (снято в У6)"
+        state.service_url.is_empty() && state.username.is_empty() && state.password.is_empty(),
+        "все поля пусты"
     );
-    let Screen::Servers(state) = &app.screen else {
-        panic!("остаёмся на списке")
+
+    // Адрес вводили раньше — он предзаполнен.
+    let mut app = app();
+    app.settings.service_url = SERVICE.into();
+    app.launch();
+    let Screen::Login(state) = &app.screen else {
+        panic!("без токена открывается «Вход»")
     };
-    assert!(state.forget.is_none(), "вопрос о забывании закрыт");
+    assert_eq!(state.service_url, SERVICE, "адрес предзаполнен из настроек");
+}
+
+#[test]
+fn launch_with_token_opens_servers_and_checks_silently() {
+    let mut app = app();
+    app.settings.session_token = TOKEN.into();
+    app.launch();
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("с токеном открываются «Ваши серверы»")
+    };
+    assert_eq!(
+        servers.status,
+        ServersStatus::Loading,
+        "список грузится, пока идёт проверка"
+    );
+    assert_eq!(servers.list, [] as [ServerBrief; 0]);
+    assert!(
+        app.toasts.texts(Instant::now()).is_empty(),
+        "проверка молчалива: ни тостов, ни сообщений"
+    );
+    assert_eq!(app.settings.session_token, TOKEN, "токен на месте");
+    assert!(app.account.is_none(), "учётная запись станет известна из ответа");
+
+    // Проверка прошла: учётная запись известна, список приходит следом — в порядке сервиса.
+    feed_outcome(&mut app, ApiOutcome::Me(Ok(account())));
+    assert_eq!(app.account, Some(account()));
+    feed_outcome(&mut app, ApiOutcome::Servers(Ok(vec![brief("b", "Кладовка"), shtab()])));
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("после проверки — «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Ready);
+    assert_eq!(servers.list, [brief("b", "Кладовка"), shtab()]);
+    assert_eq!(
+        app.settings.servers,
+        ["b", SERVER_ID],
+        "порядок сервиса записан в привычку"
+    );
+    assert!(app.toasts.texts(Instant::now()).is_empty(), "успех — молча");
+}
+
+#[test]
+fn silent_me_unauthorized_wipes_token_and_opens_login_without_messages() {
+    let mut app = app();
+    app.settings.session_token = TOKEN.into();
+    app.settings.service_url = SERVICE.into();
+    app.launch();
+    feed_outcome(&mut app, ApiOutcome::Me(Err(ApiError::Unauthorized)));
+    let Screen::Login(state) = &app.screen else {
+        panic!("401 открывает «Вход»")
+    };
+    assert_eq!(state.error, None, "без строки ошибки");
+    assert_eq!(state.status, LoginStatus::Idle);
+    assert_eq!(state.service_url, SERVICE, "адрес предзаполнен");
+    assert!(app.toasts.texts(Instant::now()).is_empty(), "без сообщений");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт");
+    assert!(app.account.is_none());
+    // И в файле: следующему запуску нечего проверять.
+    let saved = Settings::load(&app.settings_path).unwrap();
+    assert!(saved.session_token.is_empty(), "токен стёрт и в config.toml");
+    assert_eq!(saved.service_url, SERVICE, "адрес остаётся предзаполненным");
+}
+
+/// Сетевой сбой при валидном токене — не 401 (Review Focus 1): токен не стирается,
+/// «Ваши серверы» остаются со строкой «Сервер недоступен» и «Повторить».
+#[test]
+fn silent_me_unavailable_keeps_token_and_offers_retry() {
+    let mut app = app();
+    app.settings.session_token = TOKEN.into();
+    app.settings.service_url = SERVICE.into();
+    app.save_settings();
+    app.launch();
+    feed_outcome(&mut app, ApiOutcome::Me(Err(ApiError::Unavailable)));
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("сетевой сбой не уводит с «Ваших серверов»")
+    };
+    assert_eq!(
+        servers.status,
+        ServersStatus::Unavailable,
+        "«Сервер недоступен» с «Повторить»"
+    );
+    assert_eq!(app.settings.session_token, TOKEN, "токен валиден — его не стирают");
+    assert_eq!(
+        Settings::load(&app.settings_path).unwrap().session_token,
+        TOKEN,
+        "и в config.toml токен на месте"
+    );
+    assert!(app.account.is_none(), "учётная запись так и не получена");
+
+    // «Повторить» — снова проверка и список: строка загрузки, токен тот же.
+    app.handle_servers_action(ServersAction::Retry);
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("повтор остаётся на «Ваших серверах»")
+    };
+    assert_eq!(servers.status, ServersStatus::Loading);
+    assert_eq!(app.settings.session_token, TOKEN);
+    feed_outcome(&mut app, ApiOutcome::Me(Ok(account())));
+    feed_outcome(&mut app, ApiOutcome::Servers(Ok(vec![shtab()])));
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("после повтора — «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Ready, "повтор удался");
+    assert_eq!(servers.list, [shtab()]);
+    assert_eq!(app.account, Some(account()));
+}
+
+#[test]
+fn servers_retry_repeats_me_and_list() {
+    let mut app = signed_in(&[shtab()]);
+    // Список перечитывался (например, после потери доступа) и сервис не ответил.
+    feed_outcome(&mut app, ApiOutcome::Servers(Err(ApiError::Unavailable)));
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("недоступность списка остаётся на «Ваших серверах»")
+    };
+    assert_eq!(servers.status, ServersStatus::Unavailable);
+
+    // «Повторить» — вся цепочка заново: сначала проверка сессии, затем список.
+    app.handle_servers_action(ServersAction::Retry);
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("повтор остаётся на «Ваших серверах»")
+    };
+    assert_eq!(servers.status, ServersStatus::Loading, "пока проверка идёт — грузится");
+    let anna = Account {
+        display_name: "Анна".into(),
+        ..account()
+    };
+    feed_outcome(&mut app, ApiOutcome::Me(Ok(anna.clone())));
+    assert_eq!(app.account, Some(anna), "учётная запись обновлена проверкой");
+    feed_outcome(&mut app, ApiOutcome::Servers(Ok(vec![brief("c", "Переговорка")])));
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("после повтора — «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Ready);
+    assert_eq!(servers.list, [brief("c", "Переговорка")], "список перечитан");
+    assert_eq!(app.settings.servers, ["c"], "исчезнувший сервер вычищен из порядка");
+
+    // Повтор при недоступном сервисе снова даёт «Сервер недоступен».
+    app.handle_servers_action(ServersAction::Retry);
+    feed_outcome(&mut app, ApiOutcome::Me(Err(ApiError::Unavailable)));
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("недоступность остаётся на «Ваших серверах»")
+    };
+    assert_eq!(servers.status, ServersStatus::Unavailable);
+}
+
+#[test]
+fn login_success_stores_token_account_and_service_url() {
+    let mut app = app_signing_in();
+    let Screen::Login(state) = &app.screen else {
+        panic!("пока идёт проверка — «Вход»")
+    };
+    assert_eq!(state.status, LoginStatus::Checking, "«Подключаемся…»");
+    assert_eq!(state.error, None);
+    assert!(app.settings.session_token.is_empty(), "до ответа токена нет");
+
+    feed_outcome(&mut app, login_ok());
+    assert_eq!(app.settings.session_token, TOKEN, "токен сохранён");
+    assert_eq!(
+        app.settings.service_url, "https://talk.example.com",
+        "адрес сохранён нормализованным — без схемы считается https"
+    );
+    assert_eq!(app.account, Some(account()), "учётная запись — из ответа");
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("после входа — «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Loading, "список грузится");
+    let saved = Settings::load(&app.settings_path).unwrap();
+    assert_eq!(
+        (saved.session_token.as_str(), saved.service_url.as_str()),
+        (TOKEN, "https://talk.example.com"),
+        "токен и адрес ушли в config.toml"
+    );
+    assert!(app.toasts.texts(Instant::now()).is_empty(), "успех — молча");
+}
+
+#[test]
+fn login_bad_credentials_shows_error_and_keeps_fields() {
+    let mut app = app_signing_in();
+    feed_outcome(&mut app, ApiOutcome::Login(Err(ApiError::BadCredentials)));
+    let Screen::Login(state) = &app.screen else {
+        panic!("после отказа — «Вход»")
+    };
+    assert_eq!(state.status, LoginStatus::Idle, "проверка закончилась");
+    assert_eq!(state.error, Some(login::BAD_CREDENTIALS));
+    assert_eq!(
+        (
+            state.service_url.as_str(),
+            state.username.as_str(),
+            state.password.as_str()
+        ),
+        ("talk.example.com", "dima", "пароль"),
+        "поля остаются как ввели"
+    );
+    assert!(app.settings.session_token.is_empty(), "токена нет");
+    assert!(app.account.is_none());
+    assert!(
+        app.toasts.texts(Instant::now()).is_empty(),
+        "отказ — в строке состояния, не тостом"
+    );
+}
+
+#[test]
+fn login_unavailable_shows_retry() {
+    let mut app = app_signing_in();
+    feed_outcome(&mut app, ApiOutcome::Login(Err(ApiError::Unavailable)));
+    let Screen::Login(state) = &app.screen else {
+        panic!("после отказа — «Вход»")
+    };
+    assert_eq!(state.status, LoginStatus::Idle);
+    assert_eq!(state.error, Some(login::NO_SERVER), "«Сервер недоступен»");
+
+    // Экран рисует причину с «Повторить», и клик по нему — снова «Войти».
+    let ctx = egui::Context::default();
+    let mut screen = login_filled();
+    screen.error = Some(login::NO_SERVER);
+    let (_, texts) = login_frame(&ctx, &mut screen, Vec::new());
+    assert!(
+        texts.iter().any(|(text, _, _)| text == "Сервер недоступен"),
+        "причина нарисована"
+    );
+    let retry = text_rect(&ctx, &mut screen, "Повторить").center();
+    let actions = click_login_at(&ctx, &mut screen, retry);
+    assert!(
+        actions.contains(&LoginAction::SignIn),
+        "«Повторить» — тот же вход с теми же полями"
+    );
+
+    // Повтор ушёл в машину: снова проверка, затем успех.
+    app.handle_login_action(LoginAction::SignIn);
+    let Screen::Login(state) = &app.screen else {
+        panic!("повтор — «Вход»")
+    };
+    assert_eq!(state.status, LoginStatus::Checking, "повтор — снова проверка");
+    assert_eq!(state.error, None);
+    feed_outcome(&mut app, login_ok());
+    assert!(
+        matches!(app.screen, Screen::Servers(_)),
+        "повтор удался — «Ваши серверы»"
+    );
+    assert_eq!(app.settings.session_token, TOKEN);
+
+    // Адрес, который не разбирается даже со схемой, — та же строка без запроса.
+    let mut app = app_at_launch();
+    let Screen::Login(state) = &mut app.screen else {
+        panic!("«Вход»")
+    };
+    state.service_url = "://".into();
+    state.username = "dima".into();
+    state.password = "пароль".into();
+    app.handle_login_action(LoginAction::SignIn);
+    let Screen::Login(state) = &app.screen else {
+        panic!("«Вход»")
+    };
+    assert_eq!(state.status, LoginStatus::Idle, "запрос не уходил");
+    assert_eq!(state.error, Some(login::NO_SERVER));
+    assert!(
+        app.settings.service_url.is_empty(),
+        "неразобравшийся адрес не запоминается"
+    );
+}
+
+#[test]
+fn editing_any_login_field_clears_the_error() {
+    let ctx = egui::Context::default();
+    for label in ["Адрес сервиса", "Логин", "Пароль"] {
+        let mut state = login_filled();
+        state.error = Some(login::BAD_CREDENTIALS);
+        type_into_field(&ctx, &mut state, label, "я");
+        assert_eq!(state.error, None, "правка поля «{label}» снимает ошибку");
+        assert!(
+            [&state.service_url, &state.username, &state.password]
+                .iter()
+                .any(|value| value.ends_with('я')),
+            "правка «{label}» дошла до поля"
+        );
+    }
+}
+
+#[test]
+fn sign_in_button_disabled_until_all_fields_filled() {
+    let ctx = egui::Context::default();
+    let filled = |service: &str, username: &str, password: &str| Login {
+        service_url: service.into(),
+        username: username.into(),
+        password: password.into(),
+        ..Login::default()
+    };
+    for (state, enabled) in [
+        (filled("", "", ""), false),
+        (filled("talk.example.com", "", ""), false),
+        (filled("talk.example.com", "dima", ""), false),
+        (filled("", "dima", "пароль"), false),
+        (filled("talk.example.com", "  ", "пароль"), false),
+        (filled("talk.example.com", "dima", "пароль"), true),
+    ] {
+        let mut state = state;
+        let button = text_rect(&ctx, &mut state, "Войти").center();
+        let actions = click_login_at(&ctx, &mut state, button);
+        assert_eq!(
+            actions.contains(&LoginAction::SignIn),
+            enabled,
+            "поля {:?}: «Войти» {}",
+            (&state.service_url, &state.username, &state.password),
+            if enabled {
+                "нажимается"
+            } else {
+                "неактивна"
+            }
+        );
+    }
+    // Пока идёт проверка — тоже неактивна.
+    let mut state = login_filled();
+    state.status = LoginStatus::Checking;
+    let button = text_rect(&ctx, &mut state, "Войти").center();
+    assert!(!click_login_at(&ctx, &mut state, button).contains(&LoginAction::SignIn));
+}
+
+#[test]
+fn opening_server_touches_order_and_saves() {
+    let list = vec![shtab(), brief("b", "Кладовка"), brief("c", "Переговорка")];
+    let mut app = signed_in(&list);
+    assert_eq!(app.settings.servers, [SERVER_ID, "b", "c"], "порядок — как у сервиса");
+
+    open_server(&mut app, &list[2]);
+    let Screen::Server(state) = &app.screen else {
+        panic!("сервер открыт")
+    };
+    assert_eq!(state.name, "Переговорка", "имя — из ответа сервиса");
+    assert!(matches!(state.view, ServerView::Lobby(_)), "открытие — лобби");
+    assert_eq!(app.settings.servers, ["c", SERVER_ID, "b"], "открытый сервер — первый");
+    assert_eq!(
+        Settings::load(&app.settings_path).unwrap().servers,
+        ["c", SERVER_ID, "b"],
+        "порядок сохранён в config.toml"
+    );
+    assert_eq!(
+        app.known_servers,
+        [list[2].clone(), list[0].clone(), list[1].clone()],
+        "список в порядке привычки — последний открытый сверху"
+    );
+}
+
+#[test]
+fn opening_removed_server_toasts_and_reloads_list() {
+    let list = vec![shtab(), brief("b", "Кладовка")];
+    let mut app = signed_in(&list);
+    app.handle_servers_action(ServersAction::Enter(list[0].clone()));
+    feed_outcome(
+        &mut app,
+        ApiOutcome::View {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Forbidden),
+        },
+    );
+    assert!(
+        app.toasts
+            .texts(Instant::now())
+            .contains(&"Доступа к этому серверу нет"),
+        "причина — тостом"
+    );
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("остаёмся на «Ваших серверах»")
+    };
+    assert_eq!(servers.status, ServersStatus::Loading, "список перечитывается");
+    assert_eq!(app.settings.servers, [SERVER_ID, "b"], "порядок не тронут");
+
+    // Сервис больше не знает сервер: перечитанный список без него, порядок вычищен.
+    feed_outcome(&mut app, ApiOutcome::Servers(Ok(vec![list[1].clone()])));
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("«Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Ready);
+    assert_eq!(servers.list, [list[1].clone()]);
+    assert_eq!(app.settings.servers, ["b"], "исчезнувший сервер вычищен из порядка");
 }
 
 #[test]
@@ -112,60 +555,87 @@ fn lobby_poll_stops_when_leaving_the_server() {
     };
     assert!(lobby.poll.due(now), "первый опрос сразу");
     // (запрос уходит из `logic`; здесь — сам факт остановки при выходе)
-    app.exit_server();
+    app.to_servers();
     let Screen::Servers(servers) = &app.screen else {
         panic!("ожидается «Ваши серверы»")
     };
-    assert_eq!(servers.status, Status::None);
+    assert_eq!(servers.status, ServersStatus::Ready, "список показан сразу, без сети");
+    assert_eq!(servers.list, [shtab()], "последний список с сервиса");
     // Сессия не запущена: опрос был единственной активностью.
     assert!(app.commands.is_none());
 }
 
 #[test]
-fn lobby_poll_answer_updates_the_participants_or_leaves_the_server() {
+fn lobby_poll_answer_updates_the_present_or_leaves_the_server() {
     let mut app = app_in_lobby();
-    let rows = vec![ApiParticipant {
-        identity: "a".into(),
-        name: "Анна".into(),
-        microphone_on: true,
-        screen_on: false,
-    }];
-    let _ = app.participants_tx.send(ParticipantsOutcome {
-        room_id: "default".into(),
-        result: Ok(rows),
-    });
-    app.pump_events();
+    let rows = vec![room_member("a", "Анна", true)];
+    feed_outcome(
+        &mut app,
+        ApiOutcome::RoomPoll {
+            server: SERVER_ID.into(),
+            result: Ok(rows.clone()),
+        },
+    );
     let Screen::Server(state) = &app.screen else {
         panic!("ожидается сервер")
     };
     let ServerView::Lobby(lobby) = &state.view else {
         panic!("ожидается лобби")
     };
-    assert_eq!(lobby.participants.len(), 1, "список комнаты обновлён");
-    // Ответ про другую комнату (лобби уже другое) не применяется.
-    let _ = app.participants_tx.send(ParticipantsOutcome {
-        room_id: "другая".into(),
-        result: Ok(Vec::new()),
-    });
-    app.pump_events();
+    assert_eq!(lobby.present, rows, "кто в комнате — из опроса");
+    assert_eq!(lobby.members.len(), 2, "состав — из ответа на открытие");
+
+    // Ответ про другой сервер не применяется.
+    feed_outcome(
+        &mut app,
+        ApiOutcome::RoomPoll {
+            server: "другой".into(),
+            result: Ok(Vec::new()),
+        },
+    );
     let Screen::Server(state) = &app.screen else {
         panic!("ожидается сервер")
     };
     let ServerView::Lobby(lobby) = &state.view else {
         panic!("ожидается лобби")
     };
-    assert_eq!(lobby.participants.len(), 1);
-    // Ссылку сервис больше не знает: лобби уводит на «Ваши серверы» — честный статус
-    // «вход по ссылке выключен» (спека У2, раздел 7).
-    let _ = app.participants_tx.send(ParticipantsOutcome {
-        room_id: "default".into(),
-        result: Err(ApiError::InvalidLink),
-    });
-    app.pump_events();
+    assert_eq!(lobby.present, rows);
+
+    // Права на сервер потеряны: «Ваши серверы» с тостом, список перечитывается.
+    feed_outcome(
+        &mut app,
+        ApiOutcome::RoomPoll {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Forbidden),
+        },
+    );
     let Screen::Servers(servers) = &app.screen else {
         panic!("ожидается «Ваши серверы»")
     };
-    assert_eq!(servers.status, Status::Disabled);
+    assert_eq!(servers.status, ServersStatus::Loading);
+    assert!(
+        app.toasts
+            .texts(Instant::now())
+            .contains(&"Доступа к этому серверу нет"),
+        "причина — тостом"
+    );
+
+    // Прочий отказ опроса не мешает: остаёмся в лобби, ритм не тронут.
+    let mut app = app_in_lobby();
+    feed_outcome(
+        &mut app,
+        ApiOutcome::RoomPoll {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Unavailable),
+        },
+    );
+    let Screen::Server(state) = &app.screen else {
+        panic!("сервис замолчал — лобби остаётся")
+    };
+    let ServerView::Lobby(lobby) = &state.view else {
+        panic!("ожидается лобби")
+    };
+    assert!(!lobby.poll.stopped(), "опрос продолжается");
 }
 
 #[test]
@@ -186,6 +656,7 @@ fn join_failure_routes_by_kind() {
     assert_eq!(lobby.join_error, Some(JoinError::Unavailable));
     assert!(!lobby.joining);
 
+    // Право на связь потеряно — та же потеря доступа, что 403 на любом запросе сервера.
     let mut app = app_in_lobby();
     app.join_room();
     let _ = app.tx.send(UiEvent::JoinFailed {
@@ -194,10 +665,15 @@ fn join_failure_routes_by_kind() {
     });
     app.pump_events();
     let Screen::Servers(servers) = &app.screen else {
-        panic!("403 ведёт на «Ваши серверы»")
+        panic!("потеря права ведёт на «Ваши серверы»")
     };
-    // Неверная ссылка в заглушке У2 — тот же честный статус «вход по ссылке выключен».
-    assert_eq!(servers.status, Status::Disabled);
+    assert_eq!(servers.status, ServersStatus::Loading, "список перечитывается");
+    assert!(
+        app.toasts
+            .texts(Instant::now())
+            .contains(&"Доступа к этому серверу нет"),
+        "причина — тостом"
+    );
     assert!(app.commands.is_none(), "сессия закрыта");
 }
 
@@ -324,10 +800,10 @@ fn late_join_failure_of_a_previous_attempt_is_dropped() {
     });
     app.pump_events();
     let Screen::Server(state) = &app.screen else {
-        panic!("лобби открыто");
+        panic!("лобби открыто")
     };
     let ServerView::Lobby(lobby) = &state.view else {
-        panic!("лобби, не экран входа");
+        panic!("лобби, не экран входа")
     };
     assert!(lobby.join_error.is_none(), "поздний отказ прежней попытки не показан");
     assert!(!lobby.joining, "новая попытка не числится идущей");
@@ -377,27 +853,27 @@ fn leaving_with_a_recording_asks_first() {
 }
 
 #[test]
-fn leaving_the_server_with_a_recording_asks_the_same_question() {
+fn leaving_to_servers_with_a_recording_asks_the_same_question() {
     let mut app = app_in_room();
-    app.settings.servers = vec![RememberedServer {
-        id: "Ab3xYzQwEr12".into(),
-        name: "Штаб".into(),
-        url: URL.into(),
-    }];
     start_recording(&mut app);
-    app.handle_room_action(RoomAction::ExitServer);
-    assert_eq!(app.question, Some(ExitQuestion::LeaveServer));
+    app.handle_room_action(RoomAction::ToServers);
+    assert_eq!(app.question, Some(ExitQuestion::ToServers));
     assert!(matches!(app.screen, Screen::Server(_)), "до ответа всё на месте");
     app.answer_exit(true);
     assert!(
         matches!(app.screen, Screen::Servers(_)),
-        "«Выйти» завершает исходное действие — «Ваши серверы» (решение 11)"
+        "«Выйти» завершает исходное действие — «К серверам» (решение 11)"
     );
     assert_eq!(
-        app.settings.servers.first().map(|s| s.name.as_str()),
-        Some("Штаб"),
-        "сервер остаётся в списке"
+        app.settings.servers,
+        [SERVER_ID],
+        "сервер остаётся в списке — состав сохраняется"
     );
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("«Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Ready, "список показан сразу");
+    assert_eq!(servers.list, [shtab()]);
 }
 
 #[test]
@@ -698,11 +1174,12 @@ fn микрофонное_событие_обновляет_кнопку() {
     assert!(!view.mic_pending, "«в процессе» снят");
 }
 
+/// Имя из поповера меняет строку пользователя до конца сеанса; учётной записи это
+/// не касается — имя в сервисе меняет профиль (задача 7 плана У6).
 #[test]
-fn saved_name_lands_in_the_settings_and_shows_the_toast() {
+fn saved_name_shows_in_the_lobby_line_and_toasts() {
     let mut app = app_in_lobby();
-    app.handle_lobby_action(LobbyAction::SaveName("Дима".into()));
-    assert_eq!(app.settings.name, "Дима");
+    app.handle_lobby_action(LobbyAction::SaveName("Дима Петров".into()));
     let Screen::Server(state) = &app.screen else {
         panic!("ожидается сервер")
     };
@@ -711,7 +1188,7 @@ fn saved_name_lands_in_the_settings_and_shows_the_toast() {
     };
     assert_eq!(lobby.chrome.name_draft, None, "поповер имени закрылся");
     assert_eq!(
-        lobby.user_name, "Дима",
+        lobby.user_name, "Дима Петров",
         "строка пользователя показывает сохранённое имя"
     );
     assert!(
@@ -719,124 +1196,6 @@ fn saved_name_lands_in_the_settings_and_shows_the_toast() {
             .texts(Instant::now())
             .contains(&"Имя изменено. Новое имя появится при следующем входе в комнату")
     );
-}
-
-#[test]
-fn create_answer_without_a_link_lands_in_the_dialog() {
-    // Механика — как у старого create_success: ответ через created_tx, но
-    // Ok(Created { url: "https://…/j#s=…" }) теперь даёт failed = ApiError::BadResponse:
-    // разбор ссылки всегда отказывает (снято в У6), сервер по нему не открывается.
-    let mut app = app_in_connect();
-    let created = Created {
-        server: ServerBrief {
-            id: "Ab3xYzQwEr12".into(),
-            name: "Штаб".into(),
-        },
-        rooms: vec![room()],
-        url: URL.into(),
-    };
-    let _ = app.created_tx.send(Ok(created));
-    app.pump_events();
-    let Screen::Connect(connect) = &app.screen else {
-        panic!("ожидается «Добавить сервер»: сервер по ссылке не открывается")
-    };
-    let create = connect.create.as_ref().expect("диалог открыт");
-    assert_eq!(
-        create.failed,
-        Some(ApiError::BadResponse),
-        "ответ с ссылкой для клиента нечитаем"
-    );
-}
-
-#[test]
-fn create_does_not_save_an_empty_name() {
-    let mut app = app_in_connect();
-    let Screen::Connect(connect) = &mut app.screen else {
-        panic!("ожидается «Добавить сервер»")
-    };
-    connect.name = "   ".into();
-    app.settings.name = "Анна".into();
-    let created = Created {
-        server: ServerBrief {
-            id: "Ab3xYzQwEr12".into(),
-            name: "Штаб".into(),
-        },
-        rooms: vec![room()],
-        url: URL.into(),
-    };
-    let _ = app.created_tx.send(Ok(created));
-    app.pump_events();
-    // Разбор ссылки всегда отказывает (снято в У6): сервер не открывается, имя
-    // с экрана не сохраняется вовсе.
-    assert_eq!(app.settings.name, "Анна", "пустое имя после trim не сохраняется");
-    let Screen::Connect(connect) = &app.screen else {
-        panic!("ожидается «Добавить сервер»")
-    };
-    let create = connect.create.as_ref().expect("диалог открыт");
-    assert_eq!(create.failed, Some(ApiError::BadResponse));
-}
-
-#[test]
-fn create_failure_lands_in_the_dialog() {
-    let mut app = app_in_connect();
-    let _ = app.created_tx.send(Err(ApiError::BadOrganizerSecret));
-    app.pump_events();
-    let Screen::Connect(connect) = &app.screen else {
-        panic!("ожидается «Добавить сервер»")
-    };
-    let create = connect.create.as_ref().expect("диалог открыт");
-    assert_eq!(
-        create.failed,
-        Some(ApiError::BadOrganizerSecret),
-        "401 экран рисует под полем секрета"
-    );
-
-    let mut app = app_in_connect();
-    let _ = app.created_tx.send(Err(ApiError::ServerUnavailable));
-    app.pump_events();
-    let Screen::Connect(connect) = &app.screen else {
-        panic!("ожидается «Добавить сервер»")
-    };
-    let create = connect.create.as_ref().expect("диалог открыт");
-    assert_eq!(
-        create.failed,
-        Some(ApiError::ServerUnavailable),
-        "недоступен — над кнопками с «Повторить»"
-    );
-
-    // Текст 401 рисует сам экран: отказ в `failed` показывается под полем секрета.
-    let ctx = egui::Context::default();
-    let mut connect = Connect {
-        link_text: String::new(),
-        check: LinkCheck::default(),
-        name: String::new(),
-        name_error: None,
-        create: Some(CreateServer {
-            name: "Штаб".into(),
-            secret: "с".into(),
-            url: SERVICE.into(),
-            busy: false,
-            failed: Some(ApiError::BadOrganizerSecret),
-            ..Default::default()
-        }),
-    };
-    let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))),
-        ..Default::default()
-    };
-    ctx.run_ui(input.clone(), |ui| {
-        let _ = crate::ui::screens::connect::show(ui, &ctx, &mut connect, &Settings::default());
-    })
-    .drop_without_applying_deltas();
-    let mut output = ctx.run_ui(input, |ui| {
-        let _ = crate::ui::screens::connect::show(ui, &ctx, &mut connect, &Settings::default());
-    });
-    let shapes = std::mem::take(&mut output.shapes);
-    output.drop_without_applying_deltas();
-    assert!(
-            shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "Неверный секрет организатора")),
-            "«Неверный секрет организатора» не нарисован под полем секрета"
-        );
 }
 
 /// Идёт ли запись: её нельзя оборвать закрытием окна без вопроса.
@@ -859,7 +1218,7 @@ fn only_active_recording_blocks_closing() {
     assert!(!with_recording(RecordingState::Finished(PathBuf::from("C:/Записи"))).recording_active());
     assert!(!with_recording(RecordingState::Idle).recording_active());
     assert!(!app_in_lobby().recording_active(), "в лобби записи нет");
-    assert!(!app_in_connect().recording_active(), "на входе записи нет");
+    assert!(!app_at_launch().recording_active(), "на входе записи нет");
 }
 
 #[test]
@@ -945,27 +1304,6 @@ fn new_frame_reaches_the_texture_until_the_choice_changes() {
 }
 
 #[test]
-fn back_and_back_into_connect_keeps_the_typed_link() {
-    let mut app = app();
-    app.handle_servers_action(ServersAction::OpenConnect);
-    let Screen::Connect(connect) = &mut app.screen else {
-        panic!("ожидается «Добавить сервер»")
-    };
-    connect.link_text = URL.into();
-    connect.name = "Дима".into();
-    connect.check.on_edit(URL);
-    app.handle_connect_action(ConnectAction::Back);
-    app.handle_servers_action(ServersAction::OpenConnect);
-    let Screen::Connect(connect) = &mut app.screen else {
-        panic!("ожидается «Добавить сервер»")
-    };
-    assert_eq!(connect.link_text, URL, "введённая ссылка на месте");
-    assert_eq!(connect.name, "Дима", "имя тоже сохранилось");
-    // Проверки сети больше нет (снято в У6): состояние ввода — честный отказ.
-    assert_eq!(connect.check.state(), LinkState::Disabled);
-}
-
-#[test]
 fn window_kind_follows_the_screen() {
     let entry = DesiredWindow {
         title: "kiotalk".into(),
@@ -977,11 +1315,15 @@ fn window_kind_follows_the_screen() {
         size: (1280.0, 800.0),
         min: (960.0, 600.0),
     };
-    assert_eq!(app().desired_window(), entry, "вход — узкое окно без уменьшения");
     assert_eq!(
-        app_in_connect().desired_window(),
+        app_at_launch().desired_window(),
         entry,
-        "«Добавить сервер» — тоже вход"
+        "«Вход» — узкое окно без уменьшения"
+    );
+    assert_eq!(
+        signed_in(&[]).desired_window(),
+        entry,
+        "«Ваши серверы» — то же окно входа"
     );
     assert_eq!(
         app_in_lobby().desired_window(),
@@ -1091,5 +1433,35 @@ fn audio_action_stops_spawning_after_three_dead_attempts() {
     assert!(
         matches!(app.audio_action(Instant::now()), AudioAction::RetryLater),
         "после трёх зависших попыток новых не заводится"
+    );
+}
+
+/// Двойной клик по двум строкам: первый ответ открывает свой сервер, поздний ответ
+/// второго клика (даже отказ) открытый сервер не трогает.
+#[test]
+fn late_view_answer_after_opening_another_server_is_dropped() {
+    let list = vec![shtab(), brief("b", "Кладовка")];
+    let mut app = signed_in(&list);
+    // Двойной клик по двум строкам: первый ответ открывает свой сервер, второй — поздний.
+    app.handle_servers_action(ServersAction::Enter(list[0].clone()));
+    app.handle_servers_action(ServersAction::Enter(list[1].clone()));
+    feed_outcome(
+        &mut app,
+        ApiOutcome::View {
+            server: SERVER_ID.into(),
+            result: Ok(server_info()),
+        },
+    );
+    assert!(matches!(app.screen, Screen::Server(_)), "первый ответ открыл сервер");
+    feed_outcome(
+        &mut app,
+        ApiOutcome::View {
+            server: "b".into(),
+            result: Err(ApiError::Unavailable),
+        },
+    );
+    assert!(
+        matches!(app.screen, Screen::Server(_)),
+        "поздний ответ второго клика не уводит с открытого сервера"
     );
 }

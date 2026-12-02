@@ -20,16 +20,7 @@ use egui::{Color32, FontId, RichText, Sense, Stroke, StrokeKind, WidgetText};
 /// наведения и активная подложка остаются на всю строку — содержимое не прилипает к краям.
 pub(crate) const ROW_INSET: f32 = 12.0;
 
-/// Кнопка-действие («Войти», «Создать»): слоновая кость, тёмный текст, радиус 10.
-pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(WidgetText::from(text).color(theme::IVORY_TEXT))
-            .fill(theme::IVORY)
-            .corner_radius(10.0),
-    )
-}
-
-/// Главная кнопка с доступностью («Присоединиться», «Создать», «Показывать»).
+/// Главная кнопка с доступностью («Присоединиться», «Войти», «Показывать»).
 pub(crate) fn primary_button_on(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     ui.add_enabled(
         enabled,
@@ -62,18 +53,21 @@ pub(crate) fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.link(WidgetText::from(text).color(theme::TEXT_SECONDARY))
 }
 
-/// Поле ввода с подписью 13 px над ним; фон поля — `FIELD`, радиус 6.
+/// Поле ввода с подписью 13 px над ним; фон поля — `FIELD`, радиус 6. `password` —
+/// текст маскируется (пароль): на экране одни точки, в состоянии — как ввели.
 pub(crate) fn field(
     ui: &mut egui::Ui,
     label: &str,
     hint: Option<&str>,
     id_salt: &str,
     value: &mut String,
+    password: bool,
 ) -> egui::Response {
     let label_response = ui.label(RichText::new(label).small().color(theme::TEXT_TERTIARY));
     let response = ui
         .add(
             egui::TextEdit::singleline(value)
+                .password(password)
                 .hint_text(hint.unwrap_or_default().to_owned())
                 .id_salt(id_salt)
                 .text_color(theme::TEXT)
@@ -88,9 +82,9 @@ pub(crate) fn field(
                 // иначе внешняя рамка вылезает за отведённое место.
                 .desired_width(ui.available_width() - 16.0),
         )
-        // Подпись над полем — его доступное имя: поля без подсказки («Ссылка на
-        // сервер», секрет и адрес в диалоге 5.6) иначе недостижимы для экранного
-        // диктора и не проходят проверку доступности приёмки.
+        // Подпись над полем — его доступное имя: поля без подсказки («Логин», «Пароль»)
+        // иначе недостижимы для экранного диктора и не проходят проверку
+        // доступности приёмки.
         .labelled_by(label_response.id);
     // Своя рамка поля перекрывает штатное кольцо фокуса, поэтому рисуем его сами:
     // 2 px слоновой кости по 7.6, вровень с радиусом поля.

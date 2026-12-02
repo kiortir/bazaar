@@ -2,8 +2,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::scenes::Scene;
-use kiotalk_client::api::{ApiParticipant, RoomInfo};
+use crate::scenes::{Scene, Settle};
+use kiotalk_client::api::{RoomInfo, RoomMember};
 use kiotalk_client::audio::devices::LobbyAudio;
 use kiotalk_client::ui::screens::lobby::{self, Lobby, Poll};
 use kiotalk_client::ui::screens::shell;
@@ -17,11 +17,11 @@ use kiotalk_client::ui::toasts::{MARGIN, Toasts};
 /// за 160 мс анимации, а харнесс гонит кадры до остановки анимаций).
 const TOAST_HEADSTART: Duration = Duration::from_secs(3600);
 
-/// Участник комнаты — копия фикстур `mod tests` экрана («почему»: тестовые
+/// Присутствующий в комнате — копия фикстур `mod tests` экрана («почему»: тестовые
 /// хелперы экрана наружу не видны, дублирование фикстур принято
 /// префлайт-решением).
-fn participant(identity: &str, name: &str, screen_on: bool) -> ApiParticipant {
-    ApiParticipant {
+fn participant(identity: &str, name: &str, screen_on: bool) -> RoomMember {
+    RoomMember {
         identity: identity.into(),
         name: name.into(),
         microphone_on: true,
@@ -38,13 +38,15 @@ fn default_room() -> RoomInfo {
 }
 
 /// Лобби для сцен без тракта — копия хелпера `lobby` из `mod tests` экрана:
-/// устройства пусты, «Микрофон выключен», уровень нулевой.
-fn lobby_state(participants: Vec<ApiParticipant>) -> Lobby {
+/// устройства пусты, «Микрофон выключен», уровень нулевой. Состав (`members`)
+/// приходит с открытием сервера: сцены про состав — задача 4 плана У6.
+fn lobby_state(present: Vec<RoomMember>) -> Lobby {
     Lobby {
         server_name: "Штаб".into(),
         room: default_room(),
         user_name: "Дима".into(),
-        participants,
+        members: Vec::new(),
+        present,
         poll: Poll::start(Instant::now()),
         joining: false,
         join_error: None,
@@ -99,10 +101,11 @@ fn lobby_mic_check_with_level_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     let mut state = Lobby::new(
         "Штаб".into(),
         default_room(),
+        Vec::new(),
         LobbyAudio::start(false, false, None),
         "Дима".into(),
     );
-    state.participants.push(participant("a", "Анна", true));
+    state.present.push(participant("a", "Анна", true));
     Box::new(move |ui| draw_screen(ui, &mut state))
 }
 
@@ -137,16 +140,19 @@ pub fn inventory() -> Vec<Scene> {
         Scene {
             name: "lobby_empty",
             ui: lobby_empty_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
         Scene {
             name: "lobby_with_two_participants",
             ui: lobby_with_two_participants_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
         Scene {
             name: "lobby_mic_check_with_level",
             ui: lobby_mic_check_with_level_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
         // Тосты поверх контента — намеренный слой: рисуются в отдельной области
@@ -159,6 +165,7 @@ pub fn inventory() -> Vec<Scene> {
         Scene {
             name: "lobby_with_toasts",
             ui: lobby_with_toasts_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
     ]

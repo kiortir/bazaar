@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::api::{ApiParticipant, RoomInfo};
+use crate::api::{Member, RoomInfo, RoomMember};
 use crate::audio::devices::LobbyAudio;
 use crate::session::JoinError;
 use crate::ui::screens::shell;
@@ -51,8 +51,8 @@ pub enum LobbyAction {
     Join,
     /// Клик по строке комнаты в сайдбаре — тот же вход.
     RoomRow,
-    /// «Выйти с сервера» в меню шапки.
-    ExitServer,
+    /// «К серверам» в меню шапки: закрыть сервер, вернуться к списку.
+    ToServers,
     /// Выбор микрофона; `None` — системное устройство по умолчанию.
     SelectMicrophone(Option<String>),
     /// Выбор устройства вывода; `None` — системное устройство по умолчанию.
@@ -63,14 +63,19 @@ pub enum LobbyAction {
     CancelName,
 }
 
-/// Состояние лобби. `participants` уже отсортированы `api::fetch_participants`.
+/// Состояние лобби. `present` уже отсортирован `api::room_participants`, `members`
+/// приходят с ответом на открытие сервера.
 pub struct Lobby {
     pub server_name: String,
     pub room: RoomInfo,
     /// Имя пользователя: строка пользователя сайдбара и черновик поповера «Имя»
     /// стартуют с него.
     pub user_name: String,
-    pub participants: Vec<ApiParticipant>,
+    /// Постоянный состав сервера (Р11): полный список приходит с открытием, рисование
+    /// по спецификации — задача 4 плана У6.
+    pub members: Vec<Member>,
+    /// Кто сейчас в комнате — из опроса (8.5): сайдбар и счётчики.
+    pub present: Vec<RoomMember>,
     pub poll: Poll,
     /// Идёт вход в комнату: «Присоединиться» недоступна, рядом спиннер (решение 7).
     pub joining: bool,
@@ -85,15 +90,22 @@ pub struct Lobby {
 }
 
 impl Lobby {
-    /// Живое лобби строит машина состояний (задача 10): `Lobby::new(server_name, room,
+    /// Живое лобби строит машина состояний: `Lobby::new(server_name, room, members,
     /// audio, user_name)`.
     #[must_use]
-    pub fn new(server_name: String, room: RoomInfo, audio: LobbyAudio, user_name: String) -> Self {
+    pub fn new(
+        server_name: String,
+        room: RoomInfo,
+        members: Vec<Member>,
+        audio: LobbyAudio,
+        user_name: String,
+    ) -> Self {
         Self {
             server_name,
             room,
             user_name,
-            participants: Vec::new(),
+            members,
+            present: Vec::new(),
             poll: Poll::start(Instant::now()),
             joining: false,
             join_error: None,
@@ -127,16 +139,16 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
         let Lobby {
             server_name,
             room,
-            participants,
+            present,
             user_name,
             chrome,
             ..
         } = state;
-        let occupants: Vec<shell::Occupant<'_>> = participants.iter().map(shell::Occupant::from).collect();
-        // Индикатор показа на строке комнаты в лобби даёт список участников сервиса (как в шаге 2).
+        let occupants: Vec<shell::Occupant<'_>> = present.iter().map(shell::Occupant::from).collect();
+        // Индикатор показа на строке комнаты в лобби даёт опрос комнаты (как в шаге 2).
         let flags = shell::RoomFlags {
             active: false,
-            screen_on: participants.iter().any(|participant| participant.screen_on),
+            screen_on: present.iter().any(|member| member.screen_on),
             recording: false,
         };
         egui::Panel::left(shell::SIDEBAR_ID)
@@ -162,7 +174,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
                 );
                 // Действия сайдбара — действия лобби; клик по строке комнаты и здесь входит в комнату.
                 actions.extend(shown.into_iter().map(|action| match action {
-                    shell::ShellAction::ExitServer => LobbyAction::ExitServer,
+                    shell::ShellAction::ToServers => LobbyAction::ToServers,
                     shell::ShellAction::RoomRow => LobbyAction::RoomRow,
                     shell::ShellAction::SaveName(name) => LobbyAction::SaveName(name),
                     shell::ShellAction::CancelName => LobbyAction::CancelName,
@@ -176,7 +188,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0)))
         .show(ui, |ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let count = state.participants.len();
+                let count = state.present.len();
                 let caption = format!(
                     "{} · {} {} в комнате",
                     state.room.name,
@@ -235,10 +247,10 @@ fn main_area(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyAction
 
 /// Столбец лобби: аватары, имя комнаты, кто в ней, «Присоединиться» и ряд устройств.
 fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyAction>) {
-    // Аватары участников в ряд.
+    // Аватары присутствующих в ряд.
     ui.horizontal(|ui| {
-        for participant in &state.participants {
-            crate::ui::widgets::avatar(ui, &participant.name, &participant.identity, 48.0);
+        for member in &state.present {
+            crate::ui::widgets::avatar(ui, &member.name, &member.identity, 48.0);
         }
     });
     ui.add_space(12.0);
@@ -283,14 +295,14 @@ fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyA
 
 /// Строка под именем комнаты: сколько людей и кто показывает экран (7.1) — или P1.
 fn people_line(ui: &mut egui::Ui, state: &Lobby) {
-    let count = state.participants.len();
+    let count = state.present.len();
     ui.horizontal(|ui| {
         // Части строки рисуются вплотную: запятая и показ экрана продолжают счёт.
         ui.spacing_mut().item_spacing.x = 0.0;
         let secondary = egui::RichText::new(count_line(count))
             .small()
             .color(crate::ui::theme::TEXT_SECONDARY);
-        match state.participants.iter().find(|participant| participant.screen_on) {
+        match state.present.iter().find(|member| member.screen_on) {
             Some(sharer) => {
                 ui.label(secondary);
                 ui.label(
@@ -447,8 +459,8 @@ mod tests {
     use super::*;
     use crate::session::JoinError;
 
-    fn anna() -> ApiParticipant {
-        ApiParticipant {
+    fn anna() -> RoomMember {
+        RoomMember {
             identity: "a".into(),
             name: "Анна".into(),
             microphone_on: true,
@@ -457,7 +469,7 @@ mod tests {
     }
 
     /// Лобби для тестов: без тракта (`audio: None`) — уровень 0, селекты пусты.
-    fn lobby(participants: Vec<ApiParticipant>, microphone_on: bool) -> Lobby {
+    fn lobby(present: Vec<RoomMember>, microphone_on: bool) -> Lobby {
         let _ = microphone_on; // в тестах тракта нет; живое лобби строит App через LobbyAudio::start
         Lobby {
             server_name: "Штаб".into(),
@@ -466,7 +478,8 @@ mod tests {
                 name: "Default".into(),
             },
             user_name: "Дима".into(),
-            participants,
+            members: Vec::new(),
+            present,
             poll: Poll::start(Instant::now()),
             joining: false,
             join_error: None,
@@ -541,7 +554,7 @@ mod tests {
         let ctx = egui::Context::default();
         for (n, line) in [(2, "В комнате 2 человека"), (5, "В комнате 5 человек")] {
             let people: Vec<_> = (0..n)
-                .map(|i| ApiParticipant {
+                .map(|i| RoomMember {
                     identity: format!("i{i}"),
                     name: format!("У{i}"),
                     microphone_on: true,

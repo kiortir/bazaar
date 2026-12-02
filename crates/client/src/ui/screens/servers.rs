@@ -1,84 +1,68 @@
-//! Экран «Ваши серверы» (5.1): список запомненных серверов, забывание с подтверждением
-//! и строка состояния запуска.
+//! Экран «Ваши серверы» (У5, 5.1): список серверов с сервиса в порядке привычки и
+//! строка состояния.
 //!
-//! Сети экран не касается: статус приходит в `Servers` извне (машина состояний окна,
-//! задача 10), а экран только сообщает о намерениях пользователя — `ServersAction`.
+//! Сети экран не касается: список и статус приходят в `Servers` извне (машина состояний
+//! окна), а экран только сообщает о намерениях пользователя — `ServersAction`. Строка
+//! пользователя появится с задачей 7 плана У6 (Р14): пока учётная запись не получена,
+//! рисовать её нечем (Р8).
 
-use kiotalk_core::settings::{RememberedServer, Settings};
-
+use crate::api::ServerBrief;
+use crate::ui::screens::{self, SIDE, TOP};
 use crate::ui::theme;
-use crate::ui::widgets::{button, link_button, primary_button, server_badge, status_row};
+use crate::ui::widgets::{ROW_INSET, link_button, server_badge, status_row};
 
 /// Действие пользователя на экране «Ваших серверов».
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServersAction {
-    /// Войти на сервер: клик по строке списка.
-    Enter(RememberedServer),
-    /// Открыть «Добавить сервер».
-    OpenConnect,
-    /// Зарезервировано: вопрос о забывании экран ставит сам — через `state.forget` при
-    /// клике «Забыть» в строке (5.6), — поэтому действием `ForgetAsk` не порождается.
-    /// Снимает вопрос машина состояний окна: `Forget` или `CancelForget`.
-    ForgetAsk(String),
-    /// «Забыть» в вопросе: убрать сервер из списка.
-    Forget(String),
-    /// Вопрос о забывании снят: фон диалога, Esc или «Отмена».
-    CancelForget,
+    /// Открыть сервер: клик по строке списка.
+    Enter(ServerBrief),
+    /// «Повторить» у строки «Сервер недоступен»: проверка сессии и список заново (Р8).
+    Retry,
+    // Вариант User(UserLineAction) добавит задача 7 плана У6 вместе со строкой пользователя.
 }
 
-/// Строка состояния под списком (решение 7): просмотр или честный отказ входа по
-/// ссылке — сеть при заглушке У2 не трогается (спека У2, раздел 7).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Status {
-    /// Список без проверок: обычный просмотр.
+/// Состояние списка (5.1): грузится, готов или сервис не ответил.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServersStatus {
+    /// Списка ещё нет — «Получаем список…».
     #[default]
-    None,
-    /// Вход по ссылке выключен: честный отказ вместо проверки (спека У2, раздел 7).
-    Disabled,
+    Loading,
+    /// Список на экране; пустой — заглушка «Пока серверов нет…».
+    Ready,
+    /// Сервис не ответил — «Сервер недоступен» с «Повторить».
+    Unavailable,
 }
 
 /// Состояние экрана «Ваших серверов».
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Servers {
-    pub status: Status,
-    /// Сервер в вопросе «Забыть» (5.6).
-    pub forget: Option<RememberedServer>,
+    pub status: ServersStatus,
+    /// Серверы с сервиса в порядке привычки: последний открытый — первый (Р10).
+    pub list: Vec<ServerBrief>,
 }
 
-/// Тексты экрана (спека интерфейса 5.1, 5.6).
+/// Тексты экрана (У5, раздел 6).
 const HEADING: &str = "Ваши серверы";
-const EMPTY_LIST: &str = "Здесь появятся серверы, на которые вы входили.";
-const ADD_SERVER: &str = "Добавить сервер";
-const ENCRYPTION: &str = "Разговоры и экран шифруются на устройствах участников. Сервер их не видит.";
-const DISABLED: &str = "Вход по ссылке выключен: серверы теперь выдаёт администратор.";
-const FORGET: &str = "Забыть";
-const FORGET_EXPLANATION: &str = "Сервис не вернёт ссылку на него — её придётся попросить у участников сервера.";
-const CANCEL: &str = "Отмена";
+const EMPTY_LIST: &str = "Пока серверов нет — попросите администратора добавить вас.";
+const LOADING: &str = "Получаем список…";
+const NO_SERVER: &str = "Сервер недоступен";
+const RETRY: &str = "Повторить";
 
-/// Поля экранов входа по прототипу: 40 сверху, 72 по бокам.
-const SIDE: i8 = 72;
-const TOP: i8 = 40;
-/// Видимых строк списка — пять, дальше прокрутка (5.1); строка — 40 px.
+/// Видимых строк списка — пять, дальше прокрутка (5.1); строка — 40 px, промежуток 2.
 const ROW_HEIGHT: f32 = 40.0;
 const VISIBLE_ROWS: f32 = 5.0;
+const ROW_GAP: f32 = 2.0;
 /// Заглушка пустого списка: рамка высотой 132 px по прототипу.
 const EMPTY_HEIGHT: f32 = 132.0;
+/// Строка состояния резервирует высоту и пустой (прототип: `min-height: 20px`).
+const STATUS_HEIGHT: f32 = 20.0;
 
 /// Рисует экран и возвращает действия пользователя за этот кадр.
-pub fn show(ui: &mut egui::Ui, state: &mut Servers, settings: &Settings) -> Vec<ServersAction> {
+pub fn show(ui: &mut egui::Ui, state: &mut Servers) -> Vec<ServersAction> {
     let mut actions = Vec::new();
 
     // Внизу окна — строка о шифровании (5.1); над ней — весь экран.
-    egui::Panel::bottom("servers-encryption")
-        .frame(egui::Frame::new().inner_margin(egui::Margin {
-            left: SIDE,
-            right: SIDE,
-            top: 12,
-            bottom: 20,
-        }))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(ENCRYPTION).small().color(theme::TEXT_TERTIARY));
-        });
+    screens::encryption_line(ui);
 
     egui::CentralPanel::default()
         .frame(egui::Frame::new().inner_margin(egui::Margin {
@@ -93,23 +77,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut Servers, settings: &Settings) -> Vec<
             ui.add_space(20.0); // знак отстоит от заголовка на 28 с межвиджетным интервалом
             ui.heading(HEADING);
             ui.add_space(14.0); // список на 22 ниже заголовка
-            if settings.servers.is_empty() {
-                empty_list(ui);
-            } else {
-                server_list(ui, settings, state, &mut actions);
+            match state.status {
+                ServersStatus::Ready if state.list.is_empty() => {
+                    empty_list(ui);
+                }
+                ServersStatus::Ready => server_list(ui, &state.list, &mut actions),
+                // Списка нет — одна строка состояния (прототип: `loading` и `noServer` без списка).
+                ServersStatus::Loading | ServersStatus::Unavailable => {}
             }
-            status_line(ui, state);
-            ui.add_space(8.0); // «Добавить сервер» на 16 ниже строки состояния
-            if primary_button(ui, ADD_SERVER).clicked() {
-                actions.push(ServersAction::OpenConnect);
-            }
+            status_line(ui, state, &mut actions);
         });
-
-    // Вопрос о забывании поверх экрана (5.6); вопрос снимает машина состояний,
-    // получив `Forget` или `CancelForget` — экран держит его, пока `forget` не пуст.
-    if let Some(server) = state.forget.clone() {
-        ask_forget(ui, &server, &mut actions);
-    }
 
     actions
 }
@@ -117,7 +94,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut Servers, settings: &Settings) -> Vec<
 /// Заглушка пустого списка: рамка, подпись по центру (5.1; в прототипе — `place-items:center`).
 fn empty_list(ui: &mut egui::Ui) -> egui::Rect {
     egui::Frame::new()
-        .stroke(egui::Stroke::new(1.0, theme::LINE))
+        .stroke(egui::Stroke::new(1.0, theme::LINE_STRONG))
         .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(16, 16))
         .show(ui, |ui| {
@@ -136,28 +113,30 @@ fn empty_list(ui: &mut egui::Ui) -> egui::Rect {
         .inner
 }
 
-/// Список серверов: видно пять строк, дальше прокрутка (5.1).
-fn server_list(ui: &mut egui::Ui, settings: &Settings, state: &mut Servers, actions: &mut Vec<ServersAction>) {
-    egui::ScrollArea::vertical()
-        .max_height(ROW_HEIGHT * VISIBLE_ROWS)
-        .id_salt("servers-list")
+/// Список серверов (5.1): рамка, внутри видно пять строк, дальше прокрутка; клик по
+/// строке — войти.
+fn server_list(ui: &mut egui::Ui, servers: &[ServerBrief], actions: &mut Vec<ServersAction>) {
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, theme::LINE))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::same(4))
         .show(ui, |ui| {
-            for remembered in &settings.servers {
-                let (row, forget_clicked) = server_row(ui, remembered);
-                if forget_clicked {
-                    // «Забыть» ставит вопрос о забывании (5.6).
-                    state.forget = Some(remembered.clone());
-                } else if row.clicked() {
-                    actions.push(ServersAction::Enter(remembered.clone()));
-                }
-            }
+            egui::ScrollArea::vertical()
+                .max_height(ROW_HEIGHT * VISIBLE_ROWS + ROW_GAP * (VISIBLE_ROWS - 1.0))
+                .id_salt("servers-list")
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = ROW_GAP;
+                    for server in servers {
+                        if server_row(ui, server).clicked() {
+                            actions.push(ServersAction::Enter(server.clone()));
+                        }
+                    }
+                });
         });
 }
 
-/// Строка сервера: знак, имя и «Забыть» (5.1). Клик по строке мимо кнопки — войти.
-fn server_row(ui: &mut egui::Ui, server: &RememberedServer) -> (egui::Response, bool) {
-    // Строка регистрируется до содержимого: хит-тест egui отдаёт клик нарисованному позже,
-    // и клик по «Забыть» ушёл бы строке, а не кнопке.
+/// Строка сервера: знак и имя (5.1). Клик по строке — войти.
+fn server_row(ui: &mut egui::Ui, server: &ServerBrief) -> egui::Response {
     let row_id = egui::Id::unique(("servers-row", server.id.as_str()));
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::hover());
     let row = ui.interact(rect, row_id, egui::Sense::click());
@@ -165,88 +144,56 @@ fn server_row(ui: &mut egui::Ui, server: &RememberedServer) -> (egui::Response, 
     if row.hovered() {
         ui.painter().rect_filled(rect, 8.0, theme::SURFACE);
     }
-    let mut forget_clicked = false;
     let mut row_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(crate::ui::widgets::ROW_INSET, 0.0)))
+            .max_rect(rect.shrink2(egui::vec2(ROW_INSET, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     server_badge(&mut row_ui, &server.name, 26.0);
+    row_ui.add_space(2.0); // знак и имя в 10 друг от друга (прототип: `gap: 10px`)
     row_ui.label(&server.name);
-    row_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if link_button(ui, FORGET).clicked() {
-            forget_clicked = true;
+    row
+}
+
+/// Строка состояния под списком (5.1): «Получаем список…» с спиннером, «Сервер
+/// недоступен» с «Повторить»; в готовом списке — пустая, высота зарезервирована.
+fn status_line(ui: &mut egui::Ui, state: &Servers, actions: &mut Vec<ServersAction>) {
+    ui.vertical(|ui| {
+        ui.set_min_height(STATUS_HEIGHT);
+        match state.status {
+            ServersStatus::Ready => {}
+            ServersStatus::Loading => status_row(ui, true, LOADING),
+            ServersStatus::Unavailable => {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(NO_SERVER).small().color(theme::RED_TEXT));
+                    if link_button(ui, RETRY).clicked() {
+                        actions.push(ServersAction::Retry);
+                    }
+                });
+            }
         }
     });
-    (row, forget_clicked)
-}
-
-/// Строка состояния под списком (5.1, решение 7): спиннер и текст; при заглушке У2 —
-/// честный отказ без «Повторить» (спека У2, раздел 7).
-fn status_line(ui: &mut egui::Ui, state: &Servers) {
-    match &state.status {
-        Status::None => {}
-        Status::Disabled => status_row(ui, false, DISABLED),
-    }
-}
-
-/// Вопрос о забывании (5.6): фон, Esc или «Отмена» — `CancelForget`, «Забыть» — `Forget`.
-fn ask_forget(ui: &mut egui::Ui, server: &RememberedServer, actions: &mut Vec<ServersAction>) {
-    let response = egui::Modal::new(egui::Id::unique("servers-forget-question")).show(ui.ctx(), |ui| {
-        // «Узкий» диалог прототипа: 460 px с полями.
-        ui.set_min_width(460.0);
-        ui.label(
-            egui::RichText::new(format!("Забыть сервер «{}»?", server.name))
-                .font(egui::FontId::new(18.0, theme::heavy_family())),
-        );
-        ui.label(
-            egui::RichText::new(FORGET_EXPLANATION)
-                .size(15.0)
-                .color(theme::TEXT_SECONDARY),
-        );
-        ui.add_space(14.0);
-        let mut forget_pressed = false;
-        let mut cancel_pressed = false;
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if button(ui, FORGET).clicked() {
-                forget_pressed = true;
-            }
-            if button(ui, CANCEL).clicked() {
-                cancel_pressed = true;
-            }
-        });
-        (forget_pressed, cancel_pressed)
-    });
-    let (forget_pressed, cancel_pressed) = response.inner;
-    if forget_pressed {
-        actions.push(ServersAction::Forget(server.id.clone()));
-    }
-    if cancel_pressed || response.should_close() {
-        actions.push(ServersAction::CancelForget);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SECRET: &str = "Ab3xYzQwEr12Cd5LmNo9Pq";
-
     /// Нарисованные тексты кадра с их положением.
     type Texts = Vec<(String, egui::Pos2)>;
 
-    /// Рисует окно 760×600 без экрана и возвращает действия пользователя и тексты кадра.
-    fn show_offscreen(ctx: &egui::Context, state: &mut Servers, settings: &Settings) -> (Vec<ServersAction>, Texts) {
+    /// Рисует окно 760×600 без ввода и возвращает действия пользователя и тексты кадра.
+    fn show_offscreen(ctx: &egui::Context, state: &mut Servers) -> (Vec<ServersAction>, Texts) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))),
             ..Default::default()
         };
         ctx.run_ui(input.clone(), |ui| {
-            let _ = show(ui, state, settings);
+            let _ = show(ui, state);
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
-        let mut output = ctx.run_ui(input, |ui| actions = show(ui, state, settings));
+        let mut output = ctx.run_ui(input, |ui| actions = show(ui, state));
         let shapes = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
         let texts = shapes
@@ -259,37 +206,19 @@ mod tests {
         (actions, texts)
     }
 
-    /// Настройки с серверами из пар (идентификатор, имя).
-    fn settings_with(servers: &[(&str, &str)]) -> Settings {
-        Settings {
-            servers: servers
-                .iter()
-                .map(|(id, name)| RememberedServer {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    url: format!("https://<service-domain>/j#s={SECRET}"),
-                })
-                .collect(),
-            ..Settings::default()
-        }
-    }
-
-    #[test]
-    fn empty_list_shows_the_placeholder_and_the_heading() {
-        let ctx = egui::Context::default();
-        let mut state = Servers::default();
-        let (_, texts) = show_offscreen(&ctx, &mut state, &Settings::default());
-        let text = |s: &str| texts.iter().any(|(t, _)| t == s);
-        assert!(text("Ваши серверы"));
-        assert!(text("Здесь появятся серверы, на которые вы входили."));
-        assert!(text("Добавить сервер"));
-        assert!(text(
-            "Разговоры и экран шифруются на устройствах участников. Сервер их не видит."
-        ));
+    /// Список из пар (идентификатор, имя), как у прототипа: три сервера.
+    fn list(servers: &[(&str, &str)]) -> Vec<ServerBrief> {
+        servers
+            .iter()
+            .map(|(id, name)| ServerBrief {
+                id: (*id).to_string(),
+                name: (*name).to_string(),
+            })
+            .collect()
     }
 
     /// Клик по точке над последним кадром: кадр нажатия и кадр отпускания.
-    fn click_at(ctx: &egui::Context, state: &mut Servers, settings: &Settings, pos: egui::Pos2) -> Vec<ServersAction> {
+    fn click_at(ctx: &egui::Context, state: &mut Servers, pos: egui::Pos2) -> Vec<ServersAction> {
         let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -303,22 +232,44 @@ mod tests {
                 events: vec![event],
                 ..Default::default()
             };
-            let output = ctx.run_ui(input, |ui| actions = show(ui, state, settings));
+            let output = ctx.run_ui(input, |ui| actions = show(ui, state));
             output.drop_without_applying_deltas();
         }
         actions
     }
 
     #[test]
-    fn rows_offer_to_enter_and_to_forget() {
+    fn empty_list_shows_the_placeholder_and_the_heading() {
         let ctx = egui::Context::default();
-        let settings = settings_with(&[("id-штаб", "Штаб"), ("id-кладовка", "Кладовка")]);
-        let mut state = Servers::default();
-        let (actions, texts) = show_offscreen(&ctx, &mut state, &settings);
+        let mut state = Servers {
+            status: ServersStatus::Ready,
+            list: Vec::new(),
+        };
+        let (actions, texts) = show_offscreen(&ctx, &mut state);
+        assert!(actions.is_empty(), "без ввода действий нет");
+        let text = |s: &str| texts.iter().any(|(t, _)| t == s);
+        assert!(text(HEADING));
+        assert!(text(EMPTY_LIST));
+        assert!(text("Соединение защищено шифрованием"));
+        assert!(!text("Добавить сервер") && !text("Забыть"), "кнопок мира ссылок нет");
+        assert!(
+            !text(LOADING) && !text(NO_SERVER),
+            "пустой готовый список — без строки состояния"
+        );
+    }
+
+    #[test]
+    fn rows_offer_to_enter() {
+        let ctx = egui::Context::default();
+        let mut state = Servers {
+            status: ServersStatus::Ready,
+            list: list(&[("id-штаб", "Штаб"), ("id-кладовка", "Кладовка")]),
+        };
+        let (actions, texts) = show_offscreen(&ctx, &mut state);
         for name in ["Штаб", "Кладовка"] {
             assert!(texts.iter().any(|(t, _)| t == name), "{name} не нарисован");
-            assert!(texts.iter().any(|(t, _)| t == "Забыть"));
         }
+        assert!(!texts.iter().any(|(t, _)| t == "Забыть"), "строка — только имя");
         assert!(
             !actions.iter().any(|a| matches!(a, ServersAction::Enter(_))),
             "кликов в пустом кадре нет"
@@ -332,16 +283,20 @@ mod tests {
         // по своему тексту; тема приложения выключает выделение — клик доходит до строки.
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let settings = settings_with(&[("id-штаб", "Штаб")]);
-        let mut state = Servers::default();
-        let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
+        let mut state = Servers {
+            status: ServersStatus::Ready,
+            list: list(&[("id-штаб", "Штаб")]),
+        };
+        let (_, texts) = show_offscreen(&ctx, &mut state);
         let target = texts.iter().find(|(t, _)| t == "Штаб").map_or_else(
             || panic!("«Штаб» не нарисован"),
             |(_, pos)| *pos + egui::vec2(12.0, 8.0),
         );
-        let actions = click_at(&ctx, &mut state, &settings, target);
+        let actions = click_at(&ctx, &mut state, target);
         assert!(
-            actions.iter().any(|a| matches!(a, ServersAction::Enter(_))),
+            actions
+                .iter()
+                .any(|a| matches!(a, ServersAction::Enter(server) if server.name == "Штаб")),
             "клик по тексту строки входит на сервер"
         );
     }
@@ -349,41 +304,56 @@ mod tests {
     #[test]
     fn status_rows_name_their_cases() {
         let ctx = egui::Context::default();
-        let settings = Settings::default();
-        // Честный отказ входа по ссылке (спека У2, раздел 7): строка без «Повторить».
+        let text = |texts: &Texts, s: &str| texts.iter().any(|(t, _)| t == s);
+
         let mut state = Servers {
-            status: Status::Disabled,
-            forget: None,
+            status: ServersStatus::Loading,
+            list: Vec::new(),
         };
-        let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
-        assert!(
-            texts
-                .iter()
-                .any(|(t, _)| t == "Вход по ссылке выключен: серверы теперь выдаёт администратор."),
-            "честный отказ не показан"
+        let (_, texts) = show_offscreen(&ctx, &mut state);
+        assert!(text(&texts, LOADING), "«Получаем список…» нарисовано");
+        assert!(!text(&texts, RETRY), "у загрузки «Повторить» нет");
+
+        let mut state = Servers {
+            status: ServersStatus::Unavailable,
+            list: Vec::new(),
+        };
+        let (_, texts) = show_offscreen(&ctx, &mut state);
+        assert!(text(&texts, NO_SERVER), "«Сервер недоступен» нарисовано");
+        let retry = texts.iter().find(|(t, _)| t == RETRY).map_or_else(
+            || panic!("«Повторить» не нарисован"),
+            |(_, pos)| egui::Rect::from_min_size(*pos, egui::vec2(60.0, 18.0)).center(),
         );
+        let actions = click_at(&ctx, &mut state, retry);
+        assert_eq!(actions, [ServersAction::Retry], "«Повторить» — действие Retry");
+
+        let mut state = Servers {
+            status: ServersStatus::Ready,
+            list: list(&[("id-штаб", "Штаб")]),
+        };
+        let (_, texts) = show_offscreen(&ctx, &mut state);
         assert!(
-            !texts.iter().any(|(t, _)| t == "Повторить"),
-            "у заглушки «Повторить» нет"
+            !text(&texts, LOADING) && !text(&texts, NO_SERVER) && !text(&texts, RETRY),
+            "готовый список — без строки состояния"
         );
     }
 
+    /// Загрузка и недоступность рисуют только строку состояния: списка на экране нет
+    /// (прототип: `S.loading || S.noServer ? '' : …`).
     #[test]
-    fn forgetting_asks_and_then_reports_the_id() {
+    fn loading_and_unavailable_draw_no_list() {
         let ctx = egui::Context::default();
-        let settings = settings_with(&[("id-штаб", "Штаб")]);
-        let mut state = Servers {
-            forget: Some(settings.servers[0].clone()),
-            ..Servers::default()
-        };
-        let (_, texts) = show_offscreen(&ctx, &mut state, &settings);
-        assert!(texts.iter().any(|(t, _)| t == "Забыть сервер «Штаб»?"));
-        assert!(
-            texts
-                .iter()
-                .any(|(t, _)| t == "Сервис не вернёт ссылку на него — её придётся попросить у участников сервера.")
-        );
-        assert!(texts.iter().any(|(t, _)| t == "Отмена") && texts.iter().any(|(t, _)| t == "Забыть"));
+        for status in [ServersStatus::Loading, ServersStatus::Unavailable] {
+            let mut state = Servers {
+                status,
+                list: list(&[("id-штаб", "Штаб")]),
+            };
+            let (_, texts) = show_offscreen(&ctx, &mut state);
+            assert!(
+                !texts.iter().any(|(t, _)| t == "Штаб"),
+                "{status:?}: список не рисуется"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Сцены сайдбара (спека, раздел 6): сервер с occupant'ами, открытое меню сервера
 //! и поповер «Имя» над строкой пользователя.
-use crate::scenes::Scene;
+use crate::scenes::{Scene, Settle};
 use kiotalk_client::api::RoomInfo;
 use kiotalk_client::ui::screens::shell::{self, Chrome, Occupant, RoomFlags, Server, StatusLine};
 use kiotalk_client::ui::theme;
@@ -89,13 +89,13 @@ fn shell_sidebar_with_occupants_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> 
     Box::new(move |ui| draw_sidebar(ui, &mut chrome))
 }
 
-/// Меню сервера открыто (5.3): «Выйти с сервера» поповером под шапкой.
-/// Пункта «Пригласить по ссылке» больше нет: вход по ссылке выключен честной
-/// заглушкой (спека У2, раздел 7, снято в У6).
+/// Меню сервера открыто (5.3): «К серверам» поповером под шапкой.
+/// Пункта «Пригласить по ссылке» больше нет: ссылок с У6 не существует —
+/// серверы выдаёт администратор.
 // «почему»: открытие — прямым `chrome.menu_open = true`, без клик-хореографии:
 // клик по шапке служит проверке действий экрана, сцене достаточно состояния —
 // поповер открывается с первого кадра и устаёт сам (sizing-pass, затем
-// настоящий кадр; `run` харнесса дожидается его, как у `connect_create_screen`).
+// настоящий кадр; `run` харнесса дожидается его).
 fn shell_server_menu_open_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     let mut chrome = Chrome {
         menu_open: true,
@@ -123,16 +123,19 @@ pub fn inventory() -> Vec<Scene> {
         Scene {
             name: "shell_sidebar_with_occupants",
             ui: shell_sidebar_with_occupants_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
         Scene {
             name: "shell_server_menu_open",
             ui: shell_server_menu_open_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
         Scene {
             name: "shell_user_popover",
             ui: shell_user_popover_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
     ]

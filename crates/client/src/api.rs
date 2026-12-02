@@ -29,15 +29,6 @@ pub struct ServerInfo {
     pub rooms: Vec<RoomInfo>,
 }
 
-/// Ответ `POST /api/servers`: новый сервер, его комнаты и ссылка-приглашение.
-/// Ссылка показывается организатору один раз — в базе сервиса остаётся только её хеш.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Created {
-    pub server: ServerBrief,
-    pub rooms: Vec<RoomInfo>,
-    pub url: String,
-}
-
 /// Ответ `POST /api/rooms/<комната>/token`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched {
@@ -68,15 +59,6 @@ struct ParticipantsResponseDto {
     participants: Vec<ApiParticipant>,
 }
 
-/// Сервис отвечает на создание плоским `{id, name, url, rooms}` — перекладываем в `Created`.
-#[derive(Deserialize)]
-struct CreatedResponseDto {
-    id: String,
-    name: String,
-    url: String,
-    rooms: Vec<RoomInfo>,
-}
-
 /// Ошибка сервиса ссылок. Тексты — из раздела 8 спецификации интерфейса.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiError {
@@ -84,7 +66,8 @@ pub enum ApiError {
     ServerUnavailable,
     /// 403: секрета ссылки нет в базе — ссылка неверна. Других отказов по ссылке нет.
     InvalidLink,
-    /// 401 при создании сервера: секрет организатора неверен.
+    /// 401 с секретом организатора: создание серверов ушло с миром ссылок, вариант
+    /// остаётся до удаления старого клиента ссылок (задача 5 плана У6).
     BadOrganizerSecret,
     /// Код, который клиент не разбирает.
     UnexpectedStatus(u16),
@@ -210,28 +193,6 @@ fn unreadable_key(cause: impl std::fmt::Display) -> ApiError {
     ApiError::BadResponse
 }
 
-/// Создаёт сервер от имени организатора. В заголовке уходит секрет организатора, а не секрет
-/// ссылки: по нему сервис создаёт новую запись и один раз отдаёт ссылку-приглашение. Неверный
-/// секрет (401) — отдельная ошибка: организатору надо поправить поле, а не звать участников.
-///
-/// # Errors
-///
-/// Возвращает `ApiError`: сеть или 5xx — `ServerUnavailable`, неверный секрет организатора
-/// (401) — `BadOrganizerSecret`, нечитаемый ответ — `BadResponse`.
-pub fn create_server(base: &str, organizer_secret: &str, name: &str) -> Result<Created, ApiError> {
-    let response = authorized(ureq::post(&format!("{base}/api/servers")), organizer_secret)
-        .send_json(serde_json::json!({ "name": name }));
-    let dto: CreatedResponseDto = read_json(send(response, 401, ApiError::BadOrganizerSecret)?)?;
-    Ok(Created {
-        server: ServerBrief {
-            id: dto.id,
-            name: dto.name,
-        },
-        rooms: dto.rooms,
-        url: dto.url,
-    })
-}
-
 /// Перечисляет участников комнаты. Сервис отдаёт их в произвольном порядке (спека сервера 7),
 /// поэтому сортирует клиент: список в интерфейсе не должен прыгать от опроса к опросу.
 ///
@@ -285,6 +246,13 @@ pub(crate) mod accounts {
         /// Сообщение для окна.
         #[must_use]
         pub(crate) fn text(self) -> String {
+            self.message().to_string()
+        }
+
+        /// Текст отказа как константа: экраны хранят строку состояния `&'static str`
+        /// (`Login::error`), а тексты отказа — литералы.
+        #[must_use]
+        pub(crate) fn message(self) -> &'static str {
             match self {
                 Self::Unavailable => "Сервер недоступен",
                 Self::BadCredentials => "Неверный логин или пароль",
@@ -293,7 +261,6 @@ pub(crate) mod accounts {
                 Self::Rejected => "Сервер отклонил запрос",
                 Self::BadResponse => "Сервер вернул нечитаемый ответ",
             }
-            .to_string()
         }
 
         /// «Повторить» показывается, только когда сервис не ответил.
@@ -313,8 +280,10 @@ pub(crate) mod accounts {
     }
 
     /// Член состава сервера. `id` — постоянный идентификатор учётки, он же identity в `LiveKit`.
+    // `pub` среди `pub(crate)` окружения: состав лобби — публичное поле экрана для
+    // внешней визуальной приёмки; flatten в `api` сделает задача 5 плана У6.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct Member {
+    pub struct Member {
         pub id: String,
         pub username: String,
         pub display_name: String,
@@ -322,8 +291,9 @@ pub(crate) mod accounts {
     }
 
     /// Участник комнаты по опросу: кто сейчас в комнате и что у него включено.
+    // «почему» `pub`: см. `Member`.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct RoomMember {
+    pub struct RoomMember {
         pub identity: String,
         pub name: String,
         pub microphone_on: bool,
@@ -1208,13 +1178,15 @@ pub(crate) mod accounts {
     }
 }
 
+pub use accounts::{Member, RoomMember};
+
 #[expect(
     unused_imports,
     reason = "зарезервированное API: потребители — экраны задач 3–8 плана У6"
 )]
 pub(crate) use accounts::{
-    Account, Login, Member, RoomAccess, RoomMember, change_password, leave_server, login, me, my_servers,
-    normalize_service_url, room_participants, room_token, server_view, update_name,
+    Account, Login, RoomAccess, change_password, leave_server, login, me, my_servers, normalize_service_url,
+    room_participants, room_token, server_view, update_name,
 };
 
 #[cfg(test)]
@@ -1426,34 +1398,6 @@ mod tests {
         );
         assert_eq!(ApiError::ServerUnavailable.text(), "Сервер недоступен");
         assert_eq!(ApiError::UnexpectedStatus(404).text(), "Сервер вернул ошибку 404");
-    }
-
-    #[test]
-    fn create_answer_without_a_link_is_not_readable() {
-        // Сервис ещё отвечает ссылкой, но разбор в клиенте выключен (снято в У6):
-        // ответ без поля `url` — это тот же нечитаемый ответ.
-        let body = r#"{"id":"Ab3xYzQwEr12","name":"Штаб","rooms":[{"id":"default","name":"Default"}]}"#;
-        let (base, request) = serve_once("200 OK", body);
-        assert_eq!(create_server(&base, "organizer", "Штаб"), Err(ApiError::BadResponse));
-        let request = request.recv().unwrap();
-        let (head, body) = split(&request);
-        assert!(head.starts_with("post /api/servers http/1.1"), "{head}");
-        assert!(head.contains("authorization: bearer organizer"), "{head}");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(body).unwrap(),
-            json!({ "name": "Штаб" })
-        );
-    }
-
-    #[test]
-    fn wrong_organizer_secret_is_its_own_error() {
-        let (base, _) = serve_once("401 Unauthorized", r#"{"error":"unauthorized"}"#);
-        assert_eq!(
-            create_server(&base, "плохой", "Штаб"),
-            Err(ApiError::BadOrganizerSecret)
-        );
-        assert_eq!(ApiError::BadOrganizerSecret.text(), "Неверный секрет организатора");
-        assert!(!ApiError::BadOrganizerSecret.retryable());
     }
 
     #[test]

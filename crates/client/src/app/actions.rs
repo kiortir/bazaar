@@ -5,18 +5,17 @@ use std::time::Instant;
 
 use tokio::sync::mpsc;
 
-use crate::api::ApiError;
+use crate::api::accounts;
 use crate::audio::devices::LobbyAudio;
 use crate::session::{self, SessionCommand, SessionSink, Sharing, Target};
 use crate::share::capture::CaptureTarget;
-use crate::ui::screens::connect::check::LinkCheck;
-use crate::ui::screens::connect::{Connect, ConnectAction};
 use crate::ui::screens::lobby::LobbyAction;
+use crate::ui::screens::login::{LoginAction, LoginStatus, NO_SERVER};
 use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::{RoomAction, RoomMedia};
-use crate::ui::screens::servers::{Servers, ServersAction, Status};
+use crate::ui::screens::servers::{Servers, ServersAction, ServersStatus};
 
-use super::{App, EXIT_GRACE, Screen, ServerView};
+use super::{ApiOutcome, App, EXIT_GRACE, Screen, ServerView};
 
 impl App {
     /// Вход в комнату из лобби (8.6): лобби передаёт сессии тёплый тракт и останавливает
@@ -48,12 +47,27 @@ impl App {
         // 2026-11-27).
         let audio = lobby.audio.as_ref().and_then(LobbyAudio::audio);
         let warm = lobby.audio.as_mut().and_then(LobbyAudio::take_tract);
+        let room_id = lobby.room.id.clone();
+        let room_name = lobby.room.name.clone();
+        // Цель сессии пока собирается по старой форме мира ссылок (совместимость до
+        // задачи 5 плана У6): база — адрес сервиса, секрет пуст — токен связи запросит
+        // сервис по сессии, когда вход в комнату переедет на `api::room_token`.
         let target = Target {
-            link: state.link.clone(),
-            server_name: state.info.server.name.clone(),
-            room_id: lobby.room.id.clone(),
-            room_name: lobby.room.name.clone(),
+            link: crate::compat::Link {
+                base: self.settings.service_url.clone(),
+                secret: String::new(),
+            },
+            server_name: state.name.clone(),
+            room_id,
+            room_name,
         };
+        // Имя в комнате — отображаемое имя учётной записи; до ответа сервиса его не
+        // бывает только в тестах. Параметр уйдёт у сессии в задаче 5 (имя ставит сервис).
+        let name = self
+            .account
+            .as_ref()
+            .map(|account| account.display_name.clone())
+            .unwrap_or_default();
         let (commands, receiver) = mpsc::unbounded_channel();
         self.commands = Some(commands);
         // Медиа остаются и у приложения: через них окно и сессия делят кадры показа.
@@ -74,7 +88,7 @@ impl App {
         // событием `Left`; прерывать встречу извне окно не делает.
         drop(session::spawn(
             target,
-            self.settings.name.clone(),
+            name,
             self.settings.microphone_on,
             self.settings.enhanced_noise_suppression_on,
             warm,
@@ -94,86 +108,75 @@ impl App {
         self.rebuild_lobby();
     }
 
-    /// «Выйти с сервера»: лобби бросается вместе с опросом — останавливать его отдельно
+    /// «К серверам»: лобби бросается вместе с опросом — останавливать его отдельно
     /// (`poll.stop()`) незачем, бросается весь вид; окно возвращается к «Ваших серверах»
-    /// без строки состояния, сервер остаётся в списке.
-    pub(crate) fn exit_server(&mut self) {
+    /// с последним известным списком, без сети (Р8). Сервер остаётся в списке, состав
+    /// сохраняется.
+    // «почему»: `to_*` у clippy — преобразование по ссылке; здесь это переход машины
+    // состояний: съедает текущий вид сервера и канал команд, поэтому `&mut self`.
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "переход машины, а не преобразование: см. док-комментарий"
+    )]
+    pub(crate) fn to_servers(&mut self) {
         // Вопрос о выходе закрывается вместе с комнатой.
         self.question = None;
         self.commands = None;
-        self.screen = Screen::Servers(Servers::default());
+        self.screen = Screen::Servers(Servers {
+            status: ServersStatus::Ready,
+            list: self.known_servers.clone(),
+        });
+    }
+
+    /// «Войти» на экране входа: адрес разбирается без сети, запрос уходит фоновой
+    /// задачей, экран переходит в «Подключаемся…» (Р9).
+    pub(crate) fn handle_login_action(&mut self, action: LoginAction) {
+        let LoginAction::SignIn = action;
+        let Screen::Login(state) = &mut self.screen else {
+            return;
+        };
+        // Кнопку и Enter проверил экран (`Login::ready`), машина проверяет ещё раз:
+        // действие может прийти из «Повторить» с теми же полями.
+        if !state.ready() {
+            return;
+        }
+        // Разбор адреса — чистая функция без сети: нечитаемый адрес отказывает сразу,
+        // без запроса и без запоминания (Р9).
+        let Some(base) = accounts::normalize_service_url(&state.service_url) else {
+            state.error = Some(NO_SERVER);
+            return;
+        };
+        state.status = LoginStatus::Checking;
+        state.error = None;
+        let username = state.username.trim().to_string();
+        let password = state.password.trim().to_string();
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            let result = tokio::task::spawn_blocking(move || accounts::login(&base, &username, &password))
+                .await
+                .unwrap_or(Err(accounts::ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::Login(result));
+        });
     }
 
     pub(crate) fn handle_servers_action(&mut self, action: ServersAction) {
         match action {
-            // Вход по ссылке выключен честной заглушкой (спека У2, раздел 7): экран
-            // показывает честный отказ, сеть не трогается вовсе; открытие сервера
-            // вернётся с У6 (учётные записи).
-            ServersAction::Enter(_) => {
-                if let Screen::Servers(servers) = &mut self.screen {
-                    servers.status = Status::Disabled;
-                }
+            ServersAction::Enter(server) => {
+                let Screen::Servers(servers) = &mut self.screen else {
+                    return;
+                };
+                // Пока ответ идёт, экран показывает строку загрузки: список появился,
+                // клик принял — прежний список больше не рисуется (прототип 5.1).
+                servers.status = ServersStatus::Loading;
+                self.request_server_view(server.id);
             }
-            ServersAction::OpenConnect => {
-                // Повторное «Добавить сервер» открывается с уже введённым (зонтик, шаг 2);
-                // впервые — свежий экран с именем из настроек.
-                let connect = self.connect.take().unwrap_or_else(|| Connect {
-                    link_text: String::new(),
-                    check: LinkCheck::default(),
-                    name: self.settings.name.clone(),
-                    name_error: None,
-                    create: None,
-                });
-                self.screen = Screen::Connect(connect);
-            }
-            // Зарезервировано: вопрос о забывании экран ставит сам (`state.forget` при
-            // клике «Забыть» в строке), действием `ForgetAsk` не порождается.
-            ServersAction::ForgetAsk(_) => {}
-            ServersAction::Forget(id) => {
-                // Механика проверки ссылок удалена (снято в У6), но подтверждение
-                // вопроса по-прежнему удаляет сервер: забывание — локальное поведение
-                // списка настроек, спекой У2 не отменялось.
-                self.settings.forget_server(&id);
-                self.save_settings();
-                if let Screen::Servers(servers) = &mut self.screen {
-                    servers.forget = None;
-                }
-            }
-            ServersAction::CancelForget => {
-                if let Screen::Servers(servers) = &mut self.screen {
-                    servers.forget = None;
-                }
-            }
-        }
-    }
-
-    pub(crate) fn handle_connect_action(&mut self, action: ConnectAction) {
-        match action {
-            ConnectAction::Back => {
-                // Введённое переживает «Назад»: экран целиком уходит в хранилище, а не
-                // выбрасывается (зонтик, шаг 2, п. 4).
-                let screen = std::mem::replace(&mut self.screen, Screen::Servers(Servers::default()));
-                if let Screen::Connect(connect) = screen {
-                    self.connect = Some(connect);
-                }
-            }
-            // Диалог предзаполняет сам экран при рисовании (`OpenCreate`); после `CancelCreate`
-            // поздний ответ отбрасывается в `apply_created` — машине состояний делать нечего.
-            ConnectAction::OpenCreate | ConnectAction::CancelCreate => {}
-            ConnectAction::Create { name, base, secret } => {
-                // Форму проверил экран: запрос уходит, «Создать» ждёт ответа недоступной.
-                if let Screen::Connect(connect) = &mut self.screen
-                    && let Some(create) = connect.create.as_mut()
-                {
-                    create.busy = true;
-                }
-                let tx = self.created_tx.clone();
-                self.rt().spawn(async move {
-                    let result = tokio::task::spawn_blocking(move || crate::api::create_server(&base, &secret, &name))
-                        .await
-                        .unwrap_or(Err(ApiError::BadResponse));
-                    let _ = tx.send(result);
-                });
+            ServersAction::Retry => {
+                let Screen::Servers(servers) = &mut self.screen else {
+                    return;
+                };
+                // «Повторить» — вся цепочка заново: проверка сессии, затем список (Р8).
+                servers.status = ServersStatus::Loading;
+                self.request_me();
             }
         }
     }
@@ -181,7 +184,7 @@ impl App {
     pub(crate) fn handle_lobby_action(&mut self, action: LobbyAction) {
         match action {
             LobbyAction::Join | LobbyAction::RoomRow => self.join_room(),
-            LobbyAction::ExitServer => self.exit_server(),
+            LobbyAction::ToServers => self.to_servers(),
             LobbyAction::SelectMicrophone(id) => {
                 let Screen::Server(state) = &mut self.screen else {
                     return;
@@ -210,8 +213,8 @@ impl App {
                 if name.is_empty() {
                     return;
                 }
-                self.settings.name.clone_from(&name);
-                self.save_settings();
+                // Имя живёт до ответа сервиса: профиль меняет `PUT /api/me` (задача 7
+                // плана У6), в конфиге имени больше нет.
                 if let Screen::Server(state) = &mut self.screen {
                     let ServerView::Lobby(lobby) = &mut state.view else {
                         return;
@@ -237,12 +240,12 @@ impl App {
 
     pub(crate) fn handle_room_action(&mut self, action: RoomAction) {
         let command = match action {
-            RoomAction::ExitServer => {
-                // «Выйти с сервера» при записи — тот же вопрос (решение 11).
+            RoomAction::ToServers => {
+                // «К серверам» при записи — тот же вопрос (решение 11).
                 if self.recording_active() {
-                    self.question = Some(ExitQuestion::LeaveServer);
+                    self.question = Some(ExitQuestion::ToServers);
                 } else {
-                    self.exit_server();
+                    self.to_servers();
                 }
                 return;
             }
@@ -252,8 +255,8 @@ impl App {
                 if name.is_empty() {
                     return;
                 }
-                self.settings.name.clone_from(&name);
-                self.save_settings();
+                // Имя живёт до ответа сервиса: профиль меняет `PUT /api/me` (задача 7
+                // плана У6), в конфиге имени больше нет.
                 if let Some(view) = self.room_view() {
                     view.chrome.name_draft = None;
                     // Строка пользователя показывает сохранённое имя; комната увидит его
@@ -353,7 +356,7 @@ impl App {
         match question {
             // Лобби открывается сразу, не дожидаясь сети (8.8).
             ExitQuestion::LeaveRoom => self.leave_room(),
-            ExitQuestion::LeaveServer => self.exit_server(),
+            ExitQuestion::ToServers => self.to_servers(),
             ExitQuestion::CloseWindow => {
                 self.exit_by = Some(Instant::now() + EXIT_GRACE);
                 // Сессия закроет запись до выхода из комнаты; окно дождётся события `Left`.

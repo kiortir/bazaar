@@ -6,7 +6,7 @@
 //! (`lobby_screen::show`); `shell` рисует содержимое и держит размеры раскладки —
 //! сайдбар 232 px, шапка над основной областью 48 px (7.3).
 
-use crate::api::{ApiParticipant, RoomInfo};
+use crate::api::{RoomInfo, RoomMember};
 use crate::session::ParticipantRow;
 use crate::ui::theme;
 use crate::ui::widgets::{self, avatar_ring, mic_off_icon, server_badge, speaking_ring};
@@ -34,7 +34,7 @@ const USER_ROW: f32 = 44.0;
 const ROOMS: &str = "Комнаты";
 const ADD_ROOM_HINT: &str = "В первой версии одна комната";
 const NOT_IN_ROOM: &str = "Вы не в комнате";
-const EXIT_SERVER: &str = "Выйти с сервера";
+const TO_SERVERS: &str = "К серверам";
 const NAME: &str = "Имя";
 const SAVE: &str = "Сохранить";
 const CANCEL: &str = "Отмена";
@@ -57,14 +57,14 @@ pub struct Occupant<'a> {
     pub microphone_on: bool,
 }
 
-impl<'a> From<&'a ApiParticipant> for Occupant<'a> {
-    fn from(participant: &'a ApiParticipant) -> Self {
+impl<'a> From<&'a RoomMember> for Occupant<'a> {
+    fn from(member: &'a RoomMember) -> Self {
         Self {
-            name: &participant.name,
-            identity: &participant.identity,
+            name: &member.name,
+            identity: &member.identity,
             is_self: false,
             speaking: false,
-            microphone_on: participant.microphone_on,
+            microphone_on: member.microphone_on,
         }
     }
 }
@@ -140,8 +140,8 @@ pub struct Chrome {
 /// Действие пользователя в сайдбаре — общее для лобби и комнаты.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellAction {
-    /// «Выйти с сервера» в меню шапки.
-    ExitServer,
+    /// «К серверам» в меню шапки: закрыть сервер, вернуться к списку.
+    ToServers,
     /// Клик по строке комнаты.
     RoomRow,
     /// «Сохранить» в поповере имени; в значении — имя после trim.
@@ -221,10 +221,11 @@ fn show_server_menu(anchor: &egui::Response, chrome: &mut Chrome) -> Vec<ShellAc
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_min_width(180.0);
-            // Пункта «Пригласить по ссылке» больше нет: вход по ссылке выключен
-            // честной заглушкой (спека У2, раздел 7) — снято в У6.
-            if ui.selectable_label(false, EXIT_SERVER).clicked() {
-                actions.push(ShellAction::ExitServer);
+            // Пункта «Пригласить по ссылке» больше нет: ссылки с У6 не существуют —
+            // серверы выдаёт администратор. Вместо «Выйти с сервера» — «К серверам»:
+            // сервер остаётся в списке, состав сохраняется (спека У6, Р8).
+            if ui.selectable_label(false, TO_SERVERS).clicked() {
+                actions.push(ShellAction::ToServers);
             }
         });
     // Клик мимо (и Esc) сбрасывает `menu_open` через открытый поповер.
@@ -574,20 +575,20 @@ mod tests {
 
     #[test]
     fn occupants_come_from_both_participant_kinds() {
-        let api = ApiParticipant {
+        let member = RoomMember {
             identity: "a".into(),
             name: "Анна".into(),
             microphone_on: false,
             screen_on: true,
         };
-        let from_api = Occupant::from(&api);
+        let from_member = Occupant::from(&member);
         assert_eq!(
             (
-                from_api.name,
-                from_api.identity,
-                from_api.microphone_on,
-                from_api.is_self,
-                from_api.speaking
+                from_member.name,
+                from_member.identity,
+                from_member.microphone_on,
+                from_member.is_self,
+                from_member.speaking
             ),
             ("Анна", "a", false, false, false)
         );
