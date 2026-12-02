@@ -221,8 +221,6 @@ pub enum JoinError {
     /// Сессия учётной записи кончилась (401 у токена связи): принудительный выход
     /// (Р16), а не отказ входа.
     Unauthorized,
-    /// Код ответа сервиса, который клиент не разбирает.
-    Status(u16),
 }
 
 impl JoinError {
@@ -250,7 +248,6 @@ impl JoinError {
             Self::Handshake(cause) => format!("Не удалось войти в комнату: {cause}"),
             // Не показывается: 401 уводит на «Вход» молча, как любой 401 (Р16).
             Self::Unauthorized => api::ApiError::Unauthorized.text(),
-            Self::Status(code) => format!("Сервер вернул ошибку {code}"),
         }
     }
 

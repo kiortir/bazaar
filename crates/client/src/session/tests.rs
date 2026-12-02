@@ -68,8 +68,6 @@ fn join_errors_name_their_texts_and_retryability() {
         "Не удалось войти в комнату: тик"
     );
     assert!(JoinError::Handshake("тик".into()).retryable());
-    assert_eq!(JoinError::Status(500).text(), "Сервер вернул ошибку 500");
-    assert!(JoinError::Status(400).retryable()); // «как сейчас»: прочие коды тоже дают «Повторить»
     // Текст 401 у окна не показывается: сессия кончилась — принудительный выход (Р16).
     assert_eq!(JoinError::Unauthorized.text(), "Сессия закончилась. Войдите ещё раз.");
     assert!(!JoinError::Unauthorized.retryable(), "сессии нет — повторять нечего");
