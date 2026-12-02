@@ -526,3 +526,13 @@ fn any_disconnect_not_by_the_user_is_a_lost_connection() {
         End::Lost(CONNECTION_LOST.to_string())
     );
 }
+
+#[test]
+fn displaced_by_duplicate_identity_reports_sign_in_from_another_place() {
+    // Повторный вход того же человека вытесняет прежнее подключение: это не обрыв
+    // связи, и причина должна называть случившееся, а не выглядеть потерей комнаты.
+    assert_eq!(
+        disconnected_end(DisconnectReason::DuplicateIdentity),
+        End::Lost("Вы вошли с другого места".to_string())
+    );
+}
