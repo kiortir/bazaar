@@ -638,6 +638,58 @@ fn lobby_poll_answer_updates_the_present_or_leaves_the_server() {
     assert!(!lobby.poll.stopped(), "опрос продолжается");
 }
 
+/// Потеря доступа по опросу (Р10, общий обработчик): тост, «Ваши серверы» со строкой
+/// загрузки, перечитанный список встаёт на экран; поздний опрос того же сервера после
+/// потери доступа больше ничего не делает — сервер уже закрыт.
+#[test]
+fn access_lost_returns_to_servers_with_toast_and_reloads() {
+    let mut app = app_in_lobby();
+    feed_outcome(
+        &mut app,
+        ApiOutcome::RoomPoll {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Forbidden),
+        },
+    );
+    assert!(
+        app.toasts
+            .texts(Instant::now())
+            .contains(&"Доступа к этому серверу нет"),
+        "причина — тостом"
+    );
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("ожидается «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Loading, "список перечитывается");
+
+    // Перечитанный список встаёт на экран.
+    feed_outcome(&mut app, ApiOutcome::Servers(Ok(vec![shtab()])));
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("ожидается «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Ready);
+    assert_eq!(servers.list, [shtab()]);
+
+    // Поздний опрос закрытого сервера не применяется: ни экрана, ни второго тоста.
+    feed_outcome(
+        &mut app,
+        ApiOutcome::RoomPoll {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Forbidden),
+        },
+    );
+    assert!(matches!(app.screen, Screen::Servers(_)), "сервер закрыт");
+    assert_eq!(
+        app.toasts
+            .texts(Instant::now())
+            .iter()
+            .filter(|text| **text == "Доступа к этому серверу нет")
+            .count(),
+        1,
+        "тост о потере доступа — один"
+    );
+}
+
 #[test]
 fn join_failure_routes_by_kind() {
     let mut app = app_in_lobby();

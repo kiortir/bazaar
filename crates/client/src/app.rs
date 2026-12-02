@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use kiotalk_core::{APP_NAME, settings::Settings};
 
-use crate::api::{self, Account, RoomMember, ServerBrief, accounts};
+use crate::api::{self, Account, Member, RoomMember, ServerBrief, accounts};
 use crate::audio::devices::{DeviceChoice, LobbyAudio};
 use crate::session::{RecordingState, SessionCommand, UiEvent};
 use crate::ui::screens::lobby::Lobby;
@@ -84,11 +84,8 @@ enum ApiOutcome {
     /// Ответ списка «Ваших серверов».
     Servers(Result<Vec<ServerBrief>, accounts::ApiError>),
     /// Ответ на открытие сервера: `server` — чей запрос был (поздний ответ чужого
-    /// клика открытый сервер не трогает).
+    /// клика открытый сервер не трогает, потеря доступа применяется к своему).
     View {
-        // «почему»: ключ ответа для трассировки и задач 5–8; машина различает ожидание
-        // по экрану («Ваши серверы» в загрузке), идентификатор она пока не читает.
-        #[expect(dead_code, reason = "см. док-комментарий поля: читается задачами 5–8 плана У6")]
         server: String,
         result: Result<accounts::ServerInfo, accounts::ApiError>,
     },
@@ -113,10 +110,14 @@ enum Screen {
     Server(ServerState),
 }
 
-/// Состояние открытого сервера: идентификатор, имя и что на экране — лобби или комната.
+/// Состояние открытого сервера: идентификатор, имя, постоянный состав и что на
+/// экране — лобби или комната.
 struct ServerState {
     id: String,
     name: String,
+    /// Состав из ответа на открытие (Р11): лобби строится с ним и после комнаты —
+    /// пока сервер не закрыт, список постоянный.
+    members: Vec<Member>,
     view: ServerView,
 }
 

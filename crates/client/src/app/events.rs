@@ -29,7 +29,7 @@ impl App {
             ApiOutcome::Login(result) => self.apply_login(result),
             ApiOutcome::Me(result) => self.apply_me(result),
             ApiOutcome::Servers(result) => self.apply_servers(result),
-            ApiOutcome::View { server: _, result } => self.apply_view(result),
+            ApiOutcome::View { server, result } => self.apply_view(&server, result),
             ApiOutcome::RoomPoll { server, result } => self.apply_room_poll(&server, result),
         }
     }
@@ -128,7 +128,8 @@ impl App {
     /// Ответ на открытие сервера (Р10): успех всегда открывает свой сервер (поздний
     /// успех второго клика после первого — тоже), отказ применяется, только пока окно
     /// ещё ждёт на «Ваших серверах»: ответ уже открытого сервера его не трогает.
-    fn apply_view(&mut self, result: Result<accounts::ServerInfo, accounts::ApiError>) {
+    /// `server` — чей запрос был: потеря доступа — потеря доступа к этому серверу.
+    fn apply_view(&mut self, server: &str, result: Result<accounts::ServerInfo, accounts::ApiError>) {
         match result {
             Ok(info) => self.open_server(info),
             Err(error) => {
@@ -136,7 +137,7 @@ impl App {
                     return;
                 }
                 match error {
-                    accounts::ApiError::Forbidden => self.access_lost(),
+                    accounts::ApiError::Forbidden => self.access_lost(server),
                     _ => {
                         if let Screen::Servers(servers) = &mut self.screen {
                             servers.status = ServersStatus::Unavailable;
@@ -147,33 +148,23 @@ impl App {
         }
     }
 
-    /// Права на сервер потеряны (403/404 на открытие или опрос, Р10): тост с текстом
-    /// отказа, «Ваши серверы» со строкой загрузки — список перечитывается, и сервер,
-    /// которого больше нет, из него вычистится.
-    fn access_lost(&mut self) {
-        self.question = None;
-        self.commands = None;
-        self.toasts.push(accounts::ApiError::Forbidden.message().to_string());
-        self.screen = Screen::Servers(Servers::default());
-        self.request_server_list();
-    }
-
     /// Сервис ответил на открытие (Р10): сервер поднимается в порядке привычки и
     /// сохраняется, окно открывает лобби с составом из ответа.
     fn open_server(&mut self, info: accounts::ServerInfo) {
-        let Some(room) = info.rooms.first().cloned() else {
+        let accounts::ServerInfo { server, rooms, members } = info;
+        let Some(room) = rooms.first().cloned() else {
             // Сервер без комнат — ответ, который не разобрать: как непрошедший запрос.
-            log::warn!("сервис прислал сервер без комнат: {}", info.server.id);
+            log::warn!("сервис прислал сервер без комнат: {}", server.id);
             if let Screen::Servers(servers) = &mut self.screen {
                 servers.status = ServersStatus::Unavailable;
             }
             return;
         };
         // Открытый сервер — первый в порядке привычки (Р10).
-        self.settings.touch_server(&info.server.id);
+        self.settings.touch_server(&server.id);
         self.save_settings();
-        self.known_servers.retain(|known| known.id != info.server.id);
-        self.known_servers.insert(0, info.server.clone());
+        self.known_servers.retain(|known| known.id != server.id);
+        self.known_servers.insert(0, server.clone());
         // Строка пользователя — отображаемое имя учётной записи (Р8); в тестах его не
         // бывает только у собранного вручную состояния.
         let user_name = self
@@ -182,10 +173,13 @@ impl App {
             .map(|account| account.display_name.clone())
             .unwrap_or_default();
         let audio = self.lobby_audio();
-        let lobby = Lobby::new(info.server.name.clone(), room, info.members, audio, user_name);
+        // Состав нужен и лобби, и состоянию сервера: с ним лобби строится заново
+        // после комнаты (Р11), не дожидаясь нового ответа на открытие.
+        let lobby = Lobby::new(server.name.clone(), room, members.clone(), audio, user_name);
         self.screen = Screen::Server(ServerState {
-            id: info.server.id.clone(),
-            name: info.server.name.clone(),
+            id: server.id.clone(),
+            name: server.name.clone(),
+            members,
             view: ServerView::Lobby(lobby),
         });
     }
@@ -211,7 +205,7 @@ impl App {
                     lobby.present = rows;
                 }
             }
-            Err(accounts::ApiError::Forbidden) => self.access_lost(),
+            Err(accounts::ApiError::Forbidden) => self.access_lost(server),
             Err(_) => {} // сервис замолчал или ответил нечитаемо: список и ритм не трогаем
         }
     }
@@ -387,7 +381,13 @@ impl App {
         if matches!(error, JoinError::InvalidLink) {
             // Право на связь потеряно (в мире ссылок 403; вариант переименует задача 5
             // плана У6): та же потеря доступа, что 403 на любом запросе сервера (Р10).
-            return self.access_lost();
+            // Сервер — тот, чьё лобби затеяло вход; без открытого сервера останавливать
+            // опрос нечему, и потеря не к кому применить.
+            let server = match &self.screen {
+                Screen::Server(state) => state.id.clone(),
+                _ => String::new(),
+            };
+            return self.access_lost(&server);
         }
         let on_lobby = matches!(&self.screen, Screen::Server(state) if matches!(state.view, ServerView::Lobby(_)));
         if !on_lobby {
@@ -443,13 +443,14 @@ impl App {
     }
 
     /// Лобби того же сервера заново: аудио с тем же выбором устройств, имя из учётной
-    /// записи, комната — из комнаты, из которой вышли. Состав набирается опросом (Р12),
-    /// полный список состава вернётся с задачей 4 плана У6.
+    /// записи, комната — из комнаты, из которой вышли, состав — из ответа на открытие
+    /// сервера (Р11): список постоянный, пока сервер открыт. Кто сейчас в комнате,
+    /// набирается первым же опросом (Р12).
     pub(crate) fn rebuild_lobby(&mut self) {
-        let (server_name, room) = match &self.screen {
+        let (server_name, room, members) = match &self.screen {
             Screen::Server(state) => match &state.view {
-                ServerView::Room(view) => (state.name.clone(), view.info.clone()),
-                ServerView::Lobby(lobby) => (state.name.clone(), lobby.room.clone()),
+                ServerView::Room(view) => (state.name.clone(), view.info.clone(), state.members.clone()),
+                ServerView::Lobby(lobby) => (state.name.clone(), lobby.room.clone(), state.members.clone()),
             },
             _ => return,
         };
@@ -459,7 +460,7 @@ impl App {
             .map(|account| account.display_name.clone())
             .unwrap_or_default();
         let audio = self.lobby_audio();
-        let lobby = Lobby::new(server_name, room, Vec::new(), audio, user_name);
+        let lobby = Lobby::new(server_name, room, members, audio, user_name);
         if let Screen::Server(state) = &mut self.screen {
             state.view = ServerView::Lobby(lobby);
         }

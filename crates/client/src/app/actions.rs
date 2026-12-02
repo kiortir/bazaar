@@ -128,6 +128,29 @@ impl App {
         });
     }
 
+    /// Права на сервер потеряны (403/404 на открытие или опрос, Р10): тост с текстом
+    /// отказа, опрос лобби останавливается, «Ваши серверы» со строкой загрузки — список
+    /// перечитывается, и сервер, которого больше нет, из него вычистится. Общий
+    /// обработчик для ответов `View` и `RoomPoll`.
+    ///
+    /// `server` — идентификатор из ответа: свой опрос останавливается, пока лобби ещё
+    /// на экране; чужой или поздний ответ опроса не трогает, сам он отбрасывается по
+    /// месту (у `View` — ожидание на «Ваших серверах», у `RoomPoll` — совпадение
+    /// открытого сервера).
+    pub(crate) fn access_lost(&mut self, server: &str) {
+        self.question = None;
+        self.commands = None;
+        if let Screen::Server(state) = &mut self.screen
+            && state.id == server
+            && let ServerView::Lobby(lobby) = &mut state.view
+        {
+            lobby.poll.stop();
+        }
+        self.toasts.push(accounts::ApiError::Forbidden.message().to_string());
+        self.screen = Screen::Servers(Servers::default());
+        self.request_server_list();
+    }
+
     /// «Войти» на экране входа: адрес разбирается без сети, запрос уходит фоновой
     /// задачей, экран переходит в «Подключаемся…» (Р9).
     pub(crate) fn handle_login_action(&mut self, action: LoginAction) {
