@@ -89,12 +89,24 @@ fn app_signing_in() -> App {
     app
 }
 
-/// Ответ успешного входа: токен-образец и учётная запись Димы.
+/// Ответ успешного входа: адрес запроса — `talk.example.com`, с добавленной схемой;
+/// токен-образец и учётная запись Димы.
 fn login_ok() -> ApiOutcome {
-    ApiOutcome::Login(Ok(api::Login {
-        token: TOKEN.into(),
-        account: account(),
-    }))
+    ApiOutcome::Login {
+        base: "https://talk.example.com".into(),
+        result: Ok(api::Login {
+            token: TOKEN.into(),
+            account: account(),
+        }),
+    }
+}
+
+/// Отказ входа: адрес запроса тот же, что у `login_ok`.
+fn login_err(error: ApiError) -> ApiOutcome {
+    ApiOutcome::Login {
+        base: "https://talk.example.com".into(),
+        result: Err(error),
+    }
 }
 
 /// Тексты кадра с положением и размером: по ним тесты целятся мышью.
@@ -203,7 +215,8 @@ fn launch_with_token_opens_servers_and_checks_silently() {
     assert_eq!(app.settings.session_token, TOKEN, "токен на месте");
     assert!(app.account.is_none(), "учётная запись станет известна из ответа");
 
-    // Проверка прошла: учётная запись известна, список приходит следом — в порядке сервиса.
+    // Проверка прошла: учётная запись известна, список приходит следом — в порядке
+    // сервиса, потому что привычка пуста: первый запуск на этой машине (Р10, ревью У6 I1).
     feed_outcome(&mut app, ApiOutcome::Me(Ok(account())));
     assert_eq!(app.account, Some(account()));
     feed_outcome(&mut app, ApiOutcome::Servers(Ok(vec![brief("b", "Кладовка"), shtab()])));
@@ -218,6 +231,66 @@ fn launch_with_token_opens_servers_and_checks_silently() {
         "порядок сервиса записан в привычку"
     );
     assert!(app.toasts.texts(Instant::now()).is_empty(), "успех — молча");
+}
+
+/// Порядок «Ваших серверов» — привычка, а не сервиса (Р10, ревью У6 I1): знакомые
+/// серверы стоят в порядке привычки независимо от того, как их отдал сервис, новые
+/// уходят в конец в порядке сервиса; привычка дополняется и сохраняется.
+#[test]
+fn habit_order_wins_on_refresh() {
+    let ids = |list: &[ServerBrief]| list.iter().map(|server| server.id.clone()).collect::<Vec<_>>();
+    let mut app = app();
+    app.settings.session_token = TOKEN.into();
+    app.settings.service_url = SERVICE.into();
+    // Привычка с прошлых запусков: кладовка, потом штаб.
+    app.settings.servers = vec!["b".into(), SERVER_ID.into()];
+    app.launch();
+    feed_outcome(&mut app, ApiOutcome::Me(Ok(account())));
+    // Сервис отдал другой порядок и новый сервер.
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Servers(Ok(vec![shtab(), brief("b", "Кладовка"), brief("c", "Переговорка")])),
+    );
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("после проверки — «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Ready);
+    assert_eq!(
+        ids(&servers.list),
+        ["b", SERVER_ID, "c"],
+        "знакомые — в порядке привычки, новый — в конце"
+    );
+    assert_eq!(
+        ids(&app.known_servers),
+        ["b", SERVER_ID, "c"],
+        "последний список — в порядке привычки"
+    );
+    assert_eq!(
+        app.settings.servers,
+        ["b", SERVER_ID, "c"],
+        "привычка дополнена новым сервером"
+    );
+    assert_eq!(
+        Settings::load(&app.settings_path).unwrap().servers,
+        ["b", SERVER_ID, "c"],
+        "и сохранена в config.toml"
+    );
+
+    // Перечитывание («Повторить», потеря доступа) привычку не сбивает.
+    app.handle_servers_action(ServersAction::Retry);
+    feed_outcome(&mut app, ApiOutcome::Me(Ok(account())));
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Servers(Ok(vec![brief("c", "Переговорка"), shtab(), brief("b", "Кладовка")])),
+    );
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("после повтора — «Ваши серверы»")
+    };
+    assert_eq!(
+        ids(&servers.list),
+        ["b", SERVER_ID, "c"],
+        "перечитанный список — снова в порядке привычки"
+    );
 }
 
 #[test]
@@ -354,10 +427,82 @@ fn login_success_stores_token_account_and_service_url() {
     assert!(app.toasts.texts(Instant::now()).is_empty(), "успех — молча");
 }
 
+/// Адрес сохраняется тот, куда ушёл запрос (Р9, ревью У6 M2): поля редактируемы,
+/// пока идёт «Подключаемся…», — токен сервиса A не сохраняется с адресом B.
+#[test]
+fn login_saves_the_address_the_request_went_to() {
+    let mut app = app_signing_in();
+    // Запрос ушёл на talk.example.com; пока идёт проверка, поле адреса поправили.
+    let Screen::Login(state) = &mut app.screen else {
+        panic!("пока идёт проверка — «Вход»")
+    };
+    state.service_url = "other.example.com".into();
+    feed_outcome(&mut app, login_ok());
+    assert_eq!(app.settings.session_token, TOKEN, "токен сохранён");
+    assert_eq!(
+        app.settings.service_url, "https://talk.example.com",
+        "адрес — тот, куда ушёл запрос, а не текущее поле"
+    );
+    assert_eq!(
+        Settings::load(&app.settings_path).unwrap().service_url,
+        "https://talk.example.com",
+        "и в config.toml"
+    );
+    assert!(matches!(app.screen, Screen::Servers(_)), "после входа — «Ваши серверы»");
+}
+
+/// Пароль уходит как введён (ревью У6 I2): пробелы по краям — часть пароля, а не
+/// мусор ввода; обрезаются только логин и адрес. Настоящий запрос — на сервер-петлю.
+#[test]
+fn login_sends_the_password_exactly_as_typed() {
+    let account = r#"{"id":"me-id","username":"dima","display_name":"Дима","is_admin":false}"#;
+    let (base, request) = serve_once("200 OK", &format!(r#"{{"token":"{TOKEN}","account":{account}}}"#));
+    let mut app = app();
+    app.screen = Screen::Login(Login {
+        service_url: base.clone(),
+        username: "  dima  ".into(),
+        password: "  пароль с краями  ".into(),
+        ..Login::default()
+    });
+    app.handle_login_action(LoginAction::SignIn);
+    // Задача запроса прогоняется на runtime окна до исхода — как `target_carries_session_context`.
+    let outcome = {
+        let rt = app.rt.as_ref().unwrap();
+        let rx = &mut app.api_rx;
+        rt.block_on(async {
+            loop {
+                match rx.recv().await {
+                    Some(outcome @ ApiOutcome::Login { .. }) => break outcome,
+                    Some(_) => {}
+                    None => panic!("канал исходов закрылся без ответа на вход"),
+                }
+            }
+        })
+    };
+    let ApiOutcome::Login {
+        base: gone,
+        result: Ok(login),
+    } = outcome
+    else {
+        panic!("вход на сервер-петлю — исход Ok: {outcome:?}")
+    };
+    assert_eq!(gone, base, "исход несёт адрес, куда ушёл запрос (ревью У6 M2)");
+    assert_eq!(login.token, TOKEN);
+    let sent = request.recv().unwrap();
+    let (head, body) = sent.split_once("\r\n\r\n").unwrap();
+    assert!(head.to_lowercase().starts_with("post /api/login http/1.1"), "{head}");
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "username": "dima", "password": "  пароль с краями  " }),
+        "логин — после trim, пароль — как введён"
+    );
+}
+
 #[test]
 fn login_bad_credentials_shows_error_and_keeps_fields() {
     let mut app = app_signing_in();
-    feed_outcome(&mut app, ApiOutcome::Login(Err(ApiError::BadCredentials)));
+    feed_outcome(&mut app, login_err(ApiError::BadCredentials));
     let Screen::Login(state) = &app.screen else {
         panic!("после отказа — «Вход»")
     };
@@ -383,7 +528,7 @@ fn login_bad_credentials_shows_error_and_keeps_fields() {
 #[test]
 fn login_unavailable_shows_retry() {
     let mut app = app_signing_in();
-    feed_outcome(&mut app, ApiOutcome::Login(Err(ApiError::Unavailable)));
+    feed_outcome(&mut app, login_err(ApiError::Unavailable));
     let Screen::Login(state) = &app.screen else {
         panic!("после отказа — «Вход»")
     };
@@ -500,7 +645,11 @@ fn sign_in_button_disabled_until_all_fields_filled() {
 fn opening_server_touches_order_and_saves() {
     let list = vec![shtab(), brief("b", "Кладовка"), brief("c", "Переговорка")];
     let mut app = signed_in(&list);
-    assert_eq!(app.settings.servers, [SERVER_ID, "b", "c"], "порядок — как у сервиса");
+    assert_eq!(
+        app.settings.servers,
+        [SERVER_ID, "b", "c"],
+        "привычка пуста — порядок сервиса записан в привычку"
+    );
 
     open_server(&mut app, &list[2]);
     let Screen::Server(state) = &app.screen else {
@@ -1324,11 +1473,15 @@ fn password_draft(app: &mut App, old: &str, new: &str) {
 }
 
 /// Ответ успешного входа с данным токеном — авто-перелогин после смены пароля.
+/// Адрес запроса — тот, что хранится в настройках окна.
 fn relogin_ok(token: &str) -> ApiOutcome {
-    ApiOutcome::Login(Ok(api::Login {
-        token: token.into(),
-        account: account(),
-    }))
+    ApiOutcome::Login {
+        base: SERVICE.into(),
+        result: Ok(api::Login {
+            token: token.into(),
+            account: account(),
+        }),
+    }
 }
 
 /// Успех смены имени (Р15): учётная запись на окне обновляется сразу — строка
@@ -1451,7 +1604,7 @@ fn password_relogin_failure_opens_login() {
             result: Ok(()),
         },
     );
-    feed_outcome(&mut app, ApiOutcome::Login(Err(ApiError::BadCredentials)));
+    feed_outcome(&mut app, login_err(ApiError::BadCredentials));
     assert!(
         matches!(app.screen, Screen::Login(_)),
         "неудавшийся авто-перелогин — экран «Вход»"
@@ -1459,6 +1612,225 @@ fn password_relogin_failure_opens_login() {
     assert!(app.settings.session_token.is_empty(), "токен стёрт");
     assert!(app.account.is_none(), "учётной записи больше нет");
     assert!(app.profile.is_none(), "диалог не переживает выход");
+}
+
+/// 401 в профиле (Р8, ревью У6 I3): смена имени или пароля на отозванной сессии —
+/// конец сессии, а не отказ в диалоге: диалог закрыт без резервного текста, «Вход»,
+/// токен стёрт, без сообщений; перелогин не заводится.
+#[test]
+fn name_401_and_password_401_expire_session_quietly() {
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    rename_draft(&mut app, "Дима Петров");
+    app.handle_profile_action(ProfileAction::SaveName);
+    feed_outcome(&mut app, ApiOutcome::Name(Err(ApiError::Unauthorized)));
+    assert!(matches!(app.screen, Screen::Login(_)), "401 имени — «Вход»");
+    assert!(app.profile.is_none(), "диалог закрыт — резервного текста в нём нет");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт");
+    assert!(app.account.is_none(), "учётной записи больше нет");
+    assert!(app.toasts.texts(Instant::now()).is_empty(), "тихо: без тостов");
+    assert_eq!(
+        Settings::load(&app.settings_path).unwrap().session_token,
+        "",
+        "токен стёрт и в config.toml"
+    );
+
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Err(ApiError::Unauthorized),
+        },
+    );
+    assert!(matches!(app.screen, Screen::Login(_)), "401 пароля — «Вход»");
+    assert!(app.profile.is_none(), "диалог закрыт — резервного текста в нём нет");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт");
+    assert!(!app.pending_relogin, "перелогин не заводится: сессия кончилась");
+    assert!(app.toasts.texts(Instant::now()).is_empty(), "тихо: без тостов");
+}
+
+/// 401 в профиле во время встречи (Р16, ревью У6 I3): тот же принудительный выход, что
+/// 401 опроса, — встрече уходит выход без вопроса о записи, диалог закрывается сразу,
+/// на `Left` — «Вход» без сообщений.
+#[test]
+fn name_401_in_room_closes_the_meeting_first() {
+    let mut app = app_in_room();
+    let (commands, mut rx) = mpsc::unbounded_channel();
+    app.commands = Some(commands);
+    start_recording(&mut app);
+    open_profile(&mut app);
+    rename_draft(&mut app, "Дима Петров");
+    app.handle_profile_action(ProfileAction::SaveName);
+    feed_outcome(&mut app, ApiOutcome::Name(Err(ApiError::Unauthorized)));
+    assert!(app.forced_sign_out, "принудительный выход");
+    assert_eq!(
+        drain(&mut rx),
+        vec![SessionCommand::Leave],
+        "встреча закрывается без вопроса о записи"
+    );
+    assert_eq!(app.question, None, "никаких вопросов — сессии больше нет");
+    assert!(app.profile.is_none(), "диалог закрыт сразу, без резервного текста");
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Room(_),
+                ..
+            })
+        ),
+        "до конца встречи комната открыта"
+    );
+    assert_eq!(app.settings.session_token, TOKEN, "токен стирается после конца встречи");
+
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: 1,
+    });
+    app.pump_events();
+    assert!(matches!(app.screen, Screen::Login(_)), "после `Left` — «Вход»");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт");
+    assert!(!app.forced_sign_out, "флаг принудительного выхода снят");
+    assert!(
+        app.toasts.texts(Instant::now()).is_empty(),
+        "«Вход» открывается без сообщений"
+    );
+}
+
+/// Гонка смены пароля с опросом лобби (Р15, ревью У6 I4): сервис отозвал все сессии
+/// учётки, пока идёт запрос профиля или авто-перелогин, — 401 опроса пришёл от
+/// старого токена и игнорируется: сессию он не заканчивает, перелогин не ломает;
+/// после перелогина опрос идёт с новым токеном. Вне этого окна 401 — конец сессии.
+#[test]
+fn password_change_poll_401_during_relogin_is_ignored() {
+    let poll_401 = || ApiOutcome::RoomPoll {
+        server: SERVER_ID.into(),
+        result: Err(ApiError::Unauthorized),
+    };
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    // Окно busy: запрос смены ещё в полёте, а опрос уже получил 401.
+    feed_outcome(&mut app, poll_401());
+    assert!(
+        matches!(app.screen, Screen::Server(_)),
+        "401 в окне busy не уводит на «Вход»"
+    );
+    assert_eq!(app.settings.session_token, TOKEN, "токен на месте");
+    assert!(app.profile.is_some(), "диалог живёт: ответ ещё не пришёл");
+
+    // Смена прошла: перелогин идёт; 401 опроса от старого токена — игнор.
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Ok(()),
+        },
+    );
+    assert!(app.pending_relogin, "авто-перелогин пошёл");
+    feed_outcome(&mut app, poll_401());
+    assert!(
+        matches!(app.screen, Screen::Server(_)),
+        "401 в окне перелогина не уводит на «Вход»"
+    );
+    assert!(app.pending_relogin, "перелогин не сломан");
+    assert_eq!(app.settings.session_token, TOKEN, "старый токен до ответа перелогина");
+    assert!(app.toasts.texts(Instant::now()).is_empty(), "тихо: без тостов");
+
+    // Перелогин удался: новый токен — источник следующего опроса, тост, диалог закрыт,
+    // пользователь там же, где был.
+    feed_outcome(&mut app, relogin_ok("новый-токен"));
+    assert_eq!(
+        app.settings.session_token, "новый-токен",
+        "следующий опрос уйдёт с новым токеном"
+    );
+    assert!(app.profile.is_none(), "диалог закрылся");
+    assert!(
+        app.toasts.texts(Instant::now()).contains(&profile::PASSWORD_CHANGED),
+        "тост «Пароль изменён»"
+    );
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Lobby(_),
+                ..
+            })
+        ),
+        "пользователь остаётся в лобби"
+    );
+    // Вне окна смены пароля 401 снова заканчивает сессию.
+    feed_outcome(&mut app, poll_401());
+    assert!(
+        matches!(app.screen, Screen::Login(_)),
+        "вне окна смены пароля 401 — конец сессии"
+    );
+
+    // «Ваши серверы» в окне перелогина: поздний 401 опроса закрытого лобби тоже
+    // игнорируется, новый токен приходит прямо на списке.
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Ok(()),
+        },
+    );
+    app.to_servers();
+    feed_outcome(&mut app, poll_401());
+    assert!(
+        matches!(app.screen, Screen::Servers(_)),
+        "поздний 401 опроса в окне перелогина не уводит на «Вход»"
+    );
+    feed_outcome(&mut app, relogin_ok("новый-токен"));
+    assert_eq!(
+        app.settings.session_token, "новый-токен",
+        "новый токен сохранён — с «Ваших серверов»"
+    );
+    assert!(matches!(app.screen, Screen::Servers(_)), "перелогин экраны не меняет");
+    assert!(
+        app.toasts.texts(Instant::now()).contains(&profile::PASSWORD_CHANGED),
+        "тост «Пароль изменён»"
+    );
+}
+
+/// Выход во время авто-перелогина (Р15/Р16, ревью У6 M4): пользователь вышел, пока
+/// шёл перелогин, — поздний успех не возвращает токен на «Вход».
+#[test]
+fn late_relogin_success_after_sign_out_does_not_restore_the_token() {
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Ok(()),
+        },
+    );
+    assert!(app.pending_relogin, "авто-перелогин пошёл");
+    app.handle_user_line_action(UserLineAction::SignOut);
+    assert!(matches!(app.screen, Screen::Login(_)), "выход — экран «Вход»");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт локально сразу");
+    assert!(!app.pending_relogin, "выход снимает и перелогин");
+
+    // Поздний успех перелогина: окно уже вышло — ответ чужой.
+    feed_outcome(&mut app, relogin_ok("новый-токен"));
+    assert!(matches!(app.screen, Screen::Login(_)), "«Вход» остаётся «Входом»");
+    assert!(app.settings.session_token.is_empty(), "токен не восстановился");
+    assert!(app.account.is_none(), "учётной записи нет");
+    assert!(
+        app.toasts.texts(Instant::now()).is_empty(),
+        "тоста «Пароль изменён» нет — пользователь уже вышел"
+    );
 }
 
 /// «Выйти» из строки пользователя в лобби — полный выход (Р16): токен стёрт
@@ -1608,6 +1980,16 @@ fn window_kind_follows_the_screen() {
         server,
         "сервер — широкое окно с минимумом"
     );
+}
+
+/// Серверный экран без учётной записи — ошибка машины, а не «нечего рисовать»
+/// (Р8, ревью У6 M6): без входа сервер не открыть, и `server_account` (его кадр
+/// зовёт только для `Screen::Server`) на `None` в отладке паникует; в release —
+/// запись в журнал и экран не рисуется.
+#[test]
+#[should_panic(expected = "учётная запись не установлена для серверного экрана")]
+fn server_screen_without_account_is_a_machine_error() {
+    let _ = App::server_account(None);
 }
 
 /// Момент заведомо старше `ATTEMPT_DEAD_AFTER`: попытка, ушедшая в полёт тогда, считается зависшей.
@@ -1768,6 +2150,33 @@ fn late_view_answer_after_opening_another_server_is_dropped() {
     );
 }
 
+/// 401 на открытие сервера — конец сессии (Р8, ревью У6 I3): «Вход» без сообщений и
+/// токен стёрт, а не «Сервер недоступен» с «Повторить» на отозванной сессии.
+#[test]
+fn view_401_routes_to_sign_in() {
+    let mut app = signed_in(&[shtab()]);
+    app.handle_servers_action(ServersAction::Enter(shtab()));
+    feed_outcome(
+        &mut app,
+        ApiOutcome::View {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Unauthorized),
+        },
+    );
+    assert!(matches!(app.screen, Screen::Login(_)), "401 — «Вход»");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт");
+    assert!(app.account.is_none(), "учётной записи больше нет");
+    assert!(
+        app.toasts.texts(Instant::now()).is_empty(),
+        "тихо: ни тостов, ни строки состояния"
+    );
+    assert_eq!(
+        Settings::load(&app.settings_path).unwrap().session_token,
+        "",
+        "токен стёрт и в config.toml"
+    );
+}
+
 // Покидание сервера и три выхода (Р16, задача 8 плана У6).
 
 /// «Покинуть сервер» в лобби (Р16): сначала подтверждение «Покинуть сервер?» с именем
@@ -1889,6 +2298,75 @@ fn leave_server_failure_toasts_and_stays() {
     assert!(
         app.toasts.texts(Instant::now()).contains(&"Сервер недоступен"),
         "причина отказа — тост `text()`"
+    );
+}
+
+/// Потеря доступа закрывает подтверждение покидания (Р10, ревью У6 M5): диалог не
+/// переживает 403/404 — сервера больше нет, покидать нечего.
+#[test]
+fn access_lost_closes_leave_ask() {
+    let mut app = app_in_lobby();
+    app.handle_lobby_action(LobbyAction::LeaveServer);
+    assert!(app.leave_ask.is_some(), "подтверждение открыто");
+    feed_outcome(
+        &mut app,
+        ApiOutcome::RoomPoll {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Forbidden),
+        },
+    );
+    assert!(
+        matches!(app.screen, Screen::Servers(_)),
+        "потеря доступа — «Ваши серверы»"
+    );
+    assert_eq!(app.leave_ask, None, "диалог закрыт");
+    assert_eq!(app.pending, None, "намерение покидания снято");
+}
+
+/// Позднее покидание (Р16, ревью У6 M1): пока шло удаление, пользователь вернулся к
+/// «Вашим серверам» — успех всё равно вычищает сервер из привычки, из последнего и из
+/// показанного списка; экран не меняется, перечитывания нет.
+#[test]
+fn late_leave_cleans_the_server_from_the_open_list() {
+    let list = vec![shtab(), brief("b", "Кладовка")];
+    let mut app = signed_in(&list);
+    open_server(&mut app, &list[0]);
+    app.handle_lobby_action(LobbyAction::LeaveServer);
+    app.answer_pending(true);
+    assert_eq!(app.leave_ask, None, "диалог закрыт — запрос ушёл");
+    // Не дожидаясь ответа — «К серверам»: список показан сразу, сервер ещё в нём.
+    app.to_servers();
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("«Ваши серверы»")
+    };
+    assert_eq!(servers.list, list, "покидаемый сервер ещё в списке — ответ не пришёл");
+
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Leave {
+            server: SERVER_ID.into(),
+            result: Ok(()),
+        },
+    );
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("экран не меняется: сервер уже закрыт")
+    };
+    assert_eq!(
+        servers.status,
+        ServersStatus::Ready,
+        "без перечитывания: экран уже «Ваши серверы»"
+    );
+    assert_eq!(
+        servers.list,
+        [list[1].clone()],
+        "покинутый сервер вычищен из показанного списка"
+    );
+    assert_eq!(app.known_servers, [list[1].clone()], "и из последнего списка");
+    assert_eq!(app.settings.servers, ["b"], "и из привычки");
+    assert_eq!(
+        Settings::load(&app.settings_path).unwrap().servers,
+        ["b"],
+        "и в config.toml"
     );
 }
 

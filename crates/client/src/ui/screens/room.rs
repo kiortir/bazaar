@@ -603,8 +603,12 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Room, account: &
 }
 
 /// Сайдбар в состоянии «в комнате» (5.3): строка комнаты активна, индикаторы комнаты, все,
-/// кто в ней, включая пользователя; низ — строка пользователя по учётной записи (Р14).
+/// кто в ней, включая пользователя; низ — строка пользователя по учётной записи (Р14)
+/// со строкой статуса «В комнате <комната>» или красным «Микрофон выключен» (У5 5.4).
 fn sidebar(ui: &mut egui::Ui, state: &mut Room, account: &Account) -> Vec<RoomAction> {
+    // Состояние микрофона для строки статуса — кнопки, как у панели управления: его
+    // ведёт сессия и оптимистичный клик, список участников его не задаёт.
+    let status = shell::StatusLine::in_room(microphone_on(state));
     let Room {
         server_name,
         info,
@@ -629,6 +633,7 @@ fn sidebar(ui: &mut egui::Ui, state: &mut Room, account: &Account) -> Vec<RoomAc
         },
         &occupants,
         flags,
+        status,
         account,
         chrome,
     )

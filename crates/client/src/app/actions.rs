@@ -147,7 +147,8 @@ impl App {
     /// Права на сервер потеряны (403/404 на открытие или опрос, Р10): тост с текстом
     /// отказа, опрос лобби останавливается, «Ваши серверы» со строкой загрузки — список
     /// перечитывается, и сервер, которого больше нет, из него вычистится. Общий
-    /// обработчик для ответов `View` и `RoomPoll`.
+    /// обработчик для ответов `View` и `RoomPoll`. Подтверждение «Покинуть сервер?» и
+    /// его намерение закрываются вместе с сервером: покидать уже нечего.
     ///
     /// `server` — идентификатор из ответа: свой опрос останавливается, пока лобби ещё
     /// на экране; чужой или поздний ответ опроса не трогает, сам он отбрасывается по
@@ -155,6 +156,8 @@ impl App {
     /// открытого сервера).
     pub(crate) fn access_lost(&mut self, server: &str) {
         self.question = None;
+        self.leave_ask = None;
+        self.pending = None;
         self.commands = None;
         if let Screen::Server(state) = &mut self.screen
             && state.id == server
@@ -188,7 +191,9 @@ impl App {
         state.status = LoginStatus::Checking;
         state.error = None;
         let username = state.username.trim().to_string();
-        let password = state.password.trim().to_string();
+        // Пароль — как введён: пробелы по краям могут быть его частью (смена пароля
+        // передаёт содержимое как есть), обрезаются только логин и адрес.
+        let password = state.password.clone();
         // Запрос — общий с авто-перелогином: оба ответа приходят как `ApiOutcome::Login`
         // (Р15), чей это ответ, различает `pending_relogin`.
         self.request_login(base, username, password);

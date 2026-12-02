@@ -9,6 +9,9 @@
 //!
 //! Строка пользователя одна на сайдбар и низ «Ваших серверов»: аватар по постоянному
 //! идентификатору учётной записи (Р18), «<Имя> · @<логин>», кнопка «Выйти» (Р14).
+//! Под подписью в сайдбаре — строка статуса (У5 5.4, `StatusLine`): «Вы не в комнате»
+//! в лобби, «В комнате <комната>» или красное «Микрофон выключен» в комнате; на
+//! «Ваших серверах» строки статуса нет (У5 5.2).
 
 use crate::api::{Account, RoomInfo, RoomMember};
 use crate::session::ParticipantRow;
@@ -32,10 +35,14 @@ pub const PEOPLE_AUTO_WIDTH: f32 = 1120.0;
 /// Высоты строк сайдбара: шапка сервера, строка комнаты, строка пользователя.
 const HEADER_ROW: f32 = 40.0;
 const ROOM_ROW: f32 = 32.0;
+/// Строка пользователя: аватар 32 px и рядом до двух строк — подпись и статус.
 const USER_ROW: f32 = 44.0;
 
-/// Зазор подписи строки пользователя: аватар 32 и промежутки после него до текста.
+/// Зазор подписи строки пользователя: аватар 32 и промежутки после него.
 const CAPTION_LEAD: f32 = 54.0;
+
+/// Зазор между подписью пользователя и строкой статуса (сетка 4 px, 7.3).
+const STATUS_GAP: f32 = 4.0;
 
 /// Тексты сайдбара и строки пользователя (У5 5.4, раздел 6).
 const ROOMS: &str = "Комнаты";
@@ -45,12 +52,79 @@ const LEAVE_SERVER: &str = "Покинуть сервер";
 const PROFILE: &str = "Профиль";
 const SIGN_OUT_ACCOUNT: &str = "Выйти из учётной записи";
 const SIGN_OUT: &str = "Выйти";
+const NOT_IN_ROOM: &str = "Вы не в комнате";
+const IN_ROOM: &str = "В комнате";
 
 /// Сервер и комната, к которым относится сайдбар.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Server<'a> {
     pub name: &'a str,
     pub room: &'a RoomInfo,
+}
+
+/// Строка статуса под подписью пользователя (У5 5.4: аватар, имя, статус): где
+/// пользователь и что с его микрофоном.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusLine {
+    /// Пользователь в лобби: сервер открыт, в комнату он не входил.
+    NotInRoom,
+    InRoom,
+    /// Выключенный микрофон: важнее всего, пишется красным (решение P2).
+    MicrophoneOff,
+}
+
+impl StatusLine {
+    /// Строка пользователя в комнате по состоянию его микрофона.
+    #[must_use]
+    pub fn in_room(microphone_on: bool) -> Self {
+        if microphone_on {
+            Self::InRoom
+        } else {
+            Self::MicrophoneOff
+        }
+    }
+
+    /// Текст строки; комнате нужно её имя.
+    #[must_use]
+    pub fn text(self, room: &RoomInfo) -> String {
+        match self {
+            Self::NotInRoom => NOT_IN_ROOM.to_string(),
+            Self::InRoom => format!("{IN_ROOM} {}", room.name),
+            Self::MicrophoneOff => super::MICROPHONE_OFF.to_string(),
+        }
+    }
+
+    /// Выключенный микрофон — тревога.
+    #[must_use]
+    pub fn is_alert(self) -> bool {
+        matches!(self, Self::MicrophoneOff)
+    }
+
+    /// Цвет строки: тревога — красным, прочее — третий уровень.
+    #[must_use]
+    pub fn color(self) -> egui::Color32 {
+        if self.is_alert() {
+            theme::RED_TEXT
+        } else {
+            theme::TEXT_TERTIARY
+        }
+    }
+}
+
+/// Строка статуса строки пользователя (У5 5.4): на серверных экранах — где
+/// пользователь и что с микрофоном; на «Ваших серверах» её нет (У5 5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserStatus<'a> {
+    pub state: StatusLine,
+    pub room: &'a RoomInfo,
+}
+
+impl UserStatus<'_> {
+    /// Текст строки для своей комнаты.
+    #[must_use]
+    fn text(self) -> String {
+        self.state.text(self.room)
+    }
 }
 
 /// Кто в комнате — строка под комнатой в сайдбаре: в лобби из участников сервиса,
@@ -132,12 +206,14 @@ pub enum ShellAction {
     User(UserLineAction),
 }
 
-/// Рисует сайдбар и возвращает действия пользователя.
+/// Рисует сайдбар и возвращает действия пользователя. `status` — строка статуса
+/// под подписью пользователя (У5 5.4).
 pub fn show_sidebar(
     ui: &mut egui::Ui,
     server: Server<'_>,
     occupants: &[Occupant<'_>],
     flags: RoomFlags,
+    status: StatusLine,
     account: &Account,
     chrome: &mut Chrome,
 ) -> Vec<ShellAction> {
@@ -157,12 +233,16 @@ pub fn show_sidebar(
             actions.push(ShellAction::RoomRow);
         }
         occupant_rows(ui, occupants);
-        // Строка пользователя прибита к низу сайдбара (5.3): «Имя · @логин» с
-        // поповером профиля (Р14).
+        // Строка пользователя прибита к низу сайдбара (5.3): «Имя · @логин» со строкой
+        // статуса под ней (У5 5.4) и поповером профиля (Р14).
         let user_actions = ui
             .with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 ui.add_space(6.0);
-                let shown = user_line(ui, account, chrome);
+                let user_status = UserStatus {
+                    state: status,
+                    room: server.room,
+                };
+                let shown = user_line(ui, account, Some(user_status), chrome);
                 ui.add_space(6.0);
                 ui.separator();
                 shown
@@ -320,14 +400,21 @@ fn occupant_rows(ui: &mut egui::Ui, occupants: &[Occupant<'_>]) {
 
 /// Строка пользователя (Р14, У5 5.4): аватар по постоянному идентификатору учётной
 /// записи, «<Имя> · @<логин>»; клик по строке открывает поповер «Профиль» / «Выйти из
-/// учётной записи». Одна и для низа «Ваших серверов».
+/// учётной записи». Одна и для низа «Ваших серверов». `status` — строка статуса под
+/// подписью (сайдбар сервера: где пользователь и что с микрофоном); на «Ваших
+/// серверах» её нет (`None`, У5 5.2).
 ///
 /// Кнопка «Выйти» — «на списке серверов» (У5 5.4): в сайдбаре 232 px строка с ней не
 /// помещается — длинная подпись наезжала на кнопку (инцидент приёмки 2026-12-02,
 /// правило наложений), а выход и так есть в поповере. Кнопка видна, когда на подпись
 /// остаётся место с запасом; подпись, совсем не влезающая в строку, срезается
 /// многоточием.
-pub fn user_line(ui: &mut egui::Ui, account: &Account, chrome: &mut Chrome) -> Vec<UserLineAction> {
+pub fn user_line(
+    ui: &mut egui::Ui,
+    account: &Account,
+    status: Option<UserStatus<'_>>,
+    chrome: &mut Chrome,
+) -> Vec<UserLineAction> {
     let mut actions = Vec::new();
     let id = egui::Id::unique("user-line");
     let row_width = ui.available_width();
@@ -354,9 +441,28 @@ pub fn user_line(ui: &mut egui::Ui, account: &Account, chrome: &mut Chrome) -> V
     // Аватар по постоянному идентификатору: цвет стабилен, имя его не меняет (Р18).
     widgets::avatar(&mut row, &account.display_name, &account.id, 32.0);
     row.add_space(6.0);
-    row.add(
-        egui::Label::new(egui::RichText::new(&caption).font(egui::FontId::new(14.0, theme::heavy_family()))).truncate(),
-    );
+    let caption_label = || {
+        egui::Label::new(egui::RichText::new(&caption).font(egui::FontId::new(14.0, theme::heavy_family()))).truncate()
+    };
+    if let Some(status) = status {
+        // Сайдбар сервера (У5 5.4): подпись и строка статуса — столбцом; обе срезаются
+        // многоточием, чтобы длинное имя или комната не вылезли из строки.
+        row.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = STATUS_GAP;
+            ui.add(caption_label());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(status.text())
+                        .size(12.0)
+                        .color(status.state.color()),
+                )
+                .truncate(),
+            );
+        });
+    } else {
+        // «Ваши серверы» (У5 5.2): одна строка — расклад та же, что была до строки статуса.
+        row.add(caption_label());
+    }
     if show_button {
         row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Кнопка не упирается в край строки — как содержимое строк прототипа.
@@ -464,6 +570,7 @@ mod tests {
         ctx: &egui::Context,
         occupants: &[Occupant<'_>],
         flags: RoomFlags,
+        status: StatusLine,
         pos: egui::Pos2,
     ) -> Vec<ShellAction> {
         let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
@@ -489,7 +596,7 @@ mod tests {
             };
             let mut chrome = Chrome::default();
             let output = ctx.run_ui(input, |ui| {
-                actions = show_sidebar(ui, server, occupants, flags, &account(), &mut chrome);
+                actions = show_sidebar(ui, server, occupants, flags, status, &account(), &mut chrome);
             });
             output.drop_without_applying_deltas();
         }
@@ -502,6 +609,7 @@ mod tests {
         ctx: &egui::Context,
         occupants: &[Occupant<'_>],
         flags: RoomFlags,
+        status: StatusLine,
         chrome: Chrome,
     ) -> (Vec<ShellAction>, Texts, Vec<egui::Shape>) {
         let input = egui::RawInput {
@@ -518,12 +626,12 @@ mod tests {
         };
         let mut chrome = chrome;
         ctx.run_ui(input.clone(), |ui| {
-            let _ = show_sidebar(ui, server, occupants, flags, &account(), &mut chrome);
+            let _ = show_sidebar(ui, server, occupants, flags, status, &account(), &mut chrome);
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
         let mut output = ctx.run_ui(input, |ui| {
-            actions = show_sidebar(ui, server, occupants, flags, &account(), &mut chrome);
+            actions = show_sidebar(ui, server, occupants, flags, status, &account(), &mut chrome);
         });
         let shapes = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
@@ -548,20 +656,20 @@ mod tests {
             active: true,
             ..RoomFlags::default()
         };
-        let (_, texts, _) = show_offscreen(&ctx, &[], flags, Chrome::default());
+        let (_, texts, _) = show_offscreen(&ctx, &[], flags, StatusLine::InRoom, Chrome::default());
         let target = texts.iter().find(|(t, _)| t == "Default").map_or_else(
             || panic!("имя комнаты не нарисовано"),
             |(_, pos)| *pos + egui::vec2(14.0, 8.0),
         );
-        let actions = click_at(&ctx, &[], flags, target);
+        let actions = click_at(&ctx, &[], flags, StatusLine::InRoom, target);
         assert!(
             actions.iter().any(|a| matches!(a, ShellAction::RoomRow)),
             "клик по тексту строки комнаты входит в комнату"
         );
     }
 
-    /// Рисует `user_line` заданной ширины двумя кадрами; отдаёт действия, тексты
-    /// и залитые круги (диски аватаров).
+    /// Рисует `user_line` заданной ширины двумя кадрами — в форме «Ваших серверов»
+    /// (без строки статуса, У5 5.2); отдаёт действия, тексты и залитые круги (диски аватаров).
     fn draw_user_line(
         ctx: &egui::Context,
         width: f32,
@@ -581,7 +689,7 @@ mod tests {
         // Первый кадр знакомит поповер со своим размером; смотрим второй.
         for _ in 0..2 {
             let mut output = ctx.run_ui(input.clone(), |ui| {
-                actions = user_line(ui, &account(), &mut chrome);
+                actions = user_line(ui, &account(), None, &mut chrome);
             });
             let shapes = std::mem::take(&mut output.shapes);
             output.drop_without_applying_deltas();
@@ -659,7 +767,7 @@ mod tests {
             menu_open: true,
             user_open: false,
         };
-        let (_, texts, shapes) = show_offscreen(&ctx, &[], RoomFlags::default(), chrome);
+        let (_, texts, shapes) = show_offscreen(&ctx, &[], RoomFlags::default(), StatusLine::NotInRoom, chrome);
         let text_rect = |s: &str| {
             texts
                 .iter()
@@ -725,6 +833,7 @@ mod tests {
                 screen_on: true,
                 recording: true,
             },
+            StatusLine::in_room(true),
             Chrome::default(),
         );
         let text = |s: &str| texts.iter().any(|(t, _)| t == s);
@@ -739,6 +848,10 @@ mod tests {
             text("Дима · @dima"),
             "низ сайдбара — строка пользователя «Имя · @логин» (Р14)"
         );
+        assert!(
+            text("В комнате Default"),
+            "под именем — строка статуса «В комнате <комната>» (У5 5.4)"
+        );
         assert!(!text("Без шумоподавления"), "строки «Без шумоподавления» больше нет");
     }
 
@@ -747,9 +860,60 @@ mod tests {
         let ctx = egui::Context::default();
         let rows = rows();
         let occupants: Vec<Occupant<'_>> = rows[1..].iter().map(Occupant::from).collect();
-        let (_, texts, _) = show_offscreen(&ctx, &occupants, RoomFlags::default(), Chrome::default());
+        let (_, texts, _) = show_offscreen(
+            &ctx,
+            &occupants,
+            RoomFlags::default(),
+            StatusLine::NotInRoom,
+            Chrome::default(),
+        );
         let text = |s: &str| texts.iter().any(|(t, _)| t == s);
         assert!(text("Анна") && !text("(вы)"), "в лобби в списке только остальные");
         assert!(text("Дима · @dima"), "строка пользователя на месте и в лобби");
+        assert!(
+            text("Вы не в комнате"),
+            "в лобби строка статуса — «Вы не в комнате» (У5 5.4)"
+        );
+    }
+
+    /// Строка статуса (У5 5.4, семантика прежнего `StatusLine`): где пользователь и что
+    /// с его микрофоном; выключенный микрофон важнее всего (решение P2) и красный.
+    #[test]
+    fn status_line_names_where_the_user_is() {
+        assert_eq!(StatusLine::NotInRoom.text(&room()), "Вы не в комнате");
+        assert_eq!(StatusLine::in_room(true).text(&room()), "В комнате Default");
+        assert_eq!(StatusLine::in_room(false).text(&room()), "Микрофон выключен");
+        assert!(StatusLine::MicrophoneOff.is_alert());
+        assert!(!StatusLine::InRoom.is_alert());
+        assert!(!StatusLine::NotInRoom.is_alert());
+        assert_eq!(StatusLine::MicrophoneOff.color(), theme::RED_TEXT, "тревога — красным");
+        assert_eq!(StatusLine::InRoom.color(), theme::TEXT_TERTIARY);
+        assert_eq!(StatusLine::NotInRoom.color(), theme::TEXT_TERTIARY);
+    }
+
+    /// Выключенный микрофон в комнате (У5 5.4): строка статуса под именем — красное
+    /// «Микрофон выключен», а не «В комнате <комната>».
+    #[test]
+    fn muted_microphone_replaces_the_room_in_the_status_line() {
+        let ctx = egui::Context::default();
+        let rows = rows();
+        let occupants: Vec<Occupant<'_>> = rows.iter().map(Occupant::from).collect();
+        let (_, texts, _) = show_offscreen(
+            &ctx,
+            &occupants,
+            RoomFlags {
+                active: true,
+                ..RoomFlags::default()
+            },
+            StatusLine::in_room(false),
+            Chrome::default(),
+        );
+        let text = |s: &str| texts.iter().any(|(t, _)| t == s);
+        assert!(text("Дима · @dima"), "строка пользователя на месте");
+        assert!(text("Микрофон выключен"), "строка статуса — «Микрофон выключен»");
+        assert!(
+            !text("В комнате Default"),
+            "выключенный микрофон важнее строки о комнате"
+        );
     }
 }

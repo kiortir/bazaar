@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use kiotalk_core::APP_NAME;
 
+use crate::api::Account;
 use crate::session::SessionCommand;
 use crate::ui::screens::leave_ask::{self, LeaveAskAction};
 use crate::ui::screens::room::RoomAction;
@@ -64,6 +65,19 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(min_width, min_height)));
         self.window = Some(desired);
     }
+
+    /// Учётная запись для серверного экрана (Р8): без входа сервер не открыть, поэтому
+    /// `None` — нарушенный инвариант машины: в отладке паника, в release — запись в
+    /// журнал, и экран просто не рисуется. Ассоциированная функция, а не метод: кадр
+    /// держит `&mut self.screen`, и метод занял бы всё `self`. `pub(super)`: проверяет
+    /// её тест окна.
+    pub(super) fn server_account(account: Option<&Account>) -> Option<&Account> {
+        debug_assert!(account.is_some(), "учётная запись не установлена для серверного экрана");
+        if account.is_none() {
+            log::warn!("учётная запись не установлена для серверного экрана");
+        }
+        account
+    }
 }
 
 /// Системный выбор папки для записи: записи кладутся в её подпапку. По умолчанию — `Документы\Kiotalk`.
@@ -119,8 +133,9 @@ impl eframe::App for App {
             }
             Screen::Server(state) => {
                 // Учётная запись есть всегда, пока открыт сервер: без входа сервер не
-                // открыть (Р8); собранные вручную состояния тестов окно не рисуют.
-                if let Some(account) = self.account.as_ref() {
+                // открыть (Р8); состояние без неё — ошибка машины, а не «нечего
+                // рисовать» (`server_account`).
+                if let Some(account) = Self::server_account(self.account.as_ref()) {
                     match &mut state.view {
                         ServerView::Lobby(lobby) => {
                             lobby_actions = crate::ui::screens::lobby::show(ui, &ctx, lobby, account);

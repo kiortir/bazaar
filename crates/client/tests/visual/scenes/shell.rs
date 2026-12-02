@@ -4,7 +4,7 @@ use crate::scenes::{Scene, Settle};
 use kiotalk_client::api::{Account, RoomInfo};
 use kiotalk_client::ui::screens::leave_ask::{self, LeaveAsk};
 use kiotalk_client::ui::screens::profile::{self, Profile};
-use kiotalk_client::ui::screens::shell::{self, Chrome, Occupant, RoomFlags, Server};
+use kiotalk_client::ui::screens::shell::{self, Chrome, Occupant, RoomFlags, Server, StatusLine};
 use kiotalk_client::ui::theme;
 
 /// Комната по умолчанию — копия хелпера `room()` из `mod tests` экрана
@@ -58,9 +58,10 @@ const ROOM_FLAGS: RoomFlags = RoomFlags {
     recording: true,
 };
 
-/// Один кадр сайдбара: панель-хост — как у лобби (`lobby_screen::show`): 232 px,
+/// Один кадр сайдбара в состоянии «в комнате» (строка комнаты активна, микрофон
+/// пользователя включён): панель-хост — как у лобби (`lobby_screen::show`): 232 px,
 /// фон `SIDEBAR`, поля 8 px; внутри — один вызов `show_sidebar`. Строка пользователя
-/// рисуется по учётной записи (Р14).
+/// рисуется по учётной записи (Р14) со строкой статуса «В комнате Default» (У5 5.4).
 ///
 /// «почему»: `Server`, `occupants` и флаги пересобираются каждый кадр — данные
 /// сцены без внутреннего состояния (как у `servers_*`); `chrome` вынесен из
@@ -83,14 +84,22 @@ fn draw_sidebar(ui: &mut egui::Ui, chrome: &mut Chrome) {
                 name: "Штаб",
                 room: &room,
             };
-            let _ = shell::show_sidebar(ui, server, &occupants, ROOM_FLAGS, &user, chrome);
+            let _ = shell::show_sidebar(
+                ui,
+                server,
+                &occupants,
+                ROOM_FLAGS,
+                StatusLine::in_room(true),
+                &user,
+                chrome,
+            );
         });
 }
 
 /// Сайдбар с occupant'ами: шапка сервера, активная строка комнаты с индикаторами,
 /// участники — кольцо говорящего и значок выключенного микрофона, строка
-/// пользователя «Дима · @dima» с кнопкой «Выйти» (Р14) — как в тесте
-/// `in_room_sidebar_lists_everyone_including_the_user`.
+/// пользователя «Дима · @dima» со строкой статуса «В комнате Default» под ней (У5 5.4)
+/// — как в тесте `in_room_sidebar_lists_everyone_including_the_user`.
 fn shell_sidebar_with_occupants_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     let mut chrome = Chrome::default();
     Box::new(move |ui| draw_sidebar(ui, &mut chrome))
@@ -112,7 +121,7 @@ fn shell_server_menu_open_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
 }
 
 /// Поповер строки пользователя (У5 5.4): заголовок «Дима · @dima», пункты
-/// «Профиль» и «Выйти из учётной записи», над строкой «Дима · @dima» с «Выйти».
+/// «Профиль» и «Выйти из учётной записи», над строкой пользователя «Дима · @dima».
 // «почему»: открытие — прямым `chrome.user_open = true`, без клика по строке
 // пользователя: состояние то же, что после клика; поповер живёт между кадрами,
 // поэтому флаг вынесен из замыкания — как `menu_open` у `shell_server_menu_open`.

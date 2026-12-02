@@ -81,8 +81,13 @@ enum AudioAction {
 #[derive(Debug)]
 enum ApiOutcome {
     /// Ответ на «Войти» и на авто-перелогин после смены пароля (чей это ответ,
-    /// различает `pending_relogin`).
-    Login(Result<api::Login, ApiError>),
+    /// различает `pending_relogin`). `base` — адрес, куда ушёл запрос: токен
+    /// сохраняется с ним, а не с полем экрана, которое редактируется, пока идёт
+    /// «Подключаемся…» (Р9).
+    Login {
+        base: String,
+        result: Result<api::Login, ApiError>,
+    },
     /// Ответ молчаливой проверки `/api/me` при запуске и на «Повторить».
     Me(Result<Account, ApiError>),
     /// Ответ списка «Ваших серверов».

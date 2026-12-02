@@ -93,9 +93,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut Servers, account: Option<&Account>) -
             }
             status_line(ui, state, &mut actions);
             // Строка пользователя над строкой о шифровании (У5 5.2, Р14): поповер
-            // строки — общая `shell::user_line`, состояние — в `chrome` экрана.
+            // строки — общая `shell::user_line`, состояние — в `chrome` экрана;
+            // строки статуса на списке нет (У5 5.2).
             if let Some(account) = account {
-                let shown = shell::user_line(ui, account, &mut state.chrome);
+                let shown = shell::user_line(ui, account, None, &mut state.chrome);
                 actions.extend(shown.into_iter().map(ServersAction::User));
             }
         });
