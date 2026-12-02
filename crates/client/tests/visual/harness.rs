@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 /// Вьюпорт всех сцен (спека, раздел 6).
 pub const VIEWPORT: egui::Vec2 = egui::vec2(1280.0, 800.0);
+/// Вьюпорт окон входа — «Вход» и «Ваши серверы» (У5 5.1): снапшоты login-сцен в нём же.
+pub const LOGIN_VIEWPORT: egui::Vec2 = egui::vec2(760.0, 600.0);
 /// Узкий вьюпорт приёмки v2: все сцены дополнительно прогоняются в нём — правила
 /// вёрстки ловят сломанную раскладку на маленьком окне (снапшоты только на 1280×800).
 pub const NARROW_VIEWPORT: egui::Vec2 = egui::vec2(800.0, 600.0);
@@ -129,6 +131,11 @@ impl VisualHarness {
 /// Прямоугольник вьюпорта.
 pub fn viewport_rect() -> egui::Rect {
     egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT)
+}
+
+/// Прямоугольник вьюпорта окон входа.
+pub fn login_viewport_rect() -> egui::Rect {
+    egui::Rect::from_min_size(egui::Pos2::ZERO, LOGIN_VIEWPORT)
 }
 
 /// Прямоугольник узкого вьюпорта.

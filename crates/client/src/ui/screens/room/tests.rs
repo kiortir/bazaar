@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use super::texture::{ARROW_OUTLINE, screen_rect};
 use super::*;
 use crate::share::cursor;
-
 const WINDOW: egui::Vec2 = egui::vec2(1280.0, 800.0);
 
 fn row(identity: &str, name: &str) -> ParticipantRow {
@@ -45,6 +44,17 @@ fn room() -> Room {
     Room::new(RoomMedia::default(), info, "Штаб".into(), "Дима".into(), false, false)
 }
 
+/// Учётная запись пользователя: как в тестах окна (`testkit::account`). Сайдбар
+/// рисует по ней строку пользователя (Р14).
+fn account() -> Account {
+    Account {
+        id: "me-id".into(),
+        username: "dima".into(),
+        display_name: "Дима".into(),
+        is_admin: false,
+    }
+}
+
 /// Нарисованный текст кадра: текст и прямоугольник.
 #[derive(Clone)]
 struct Drawn {
@@ -65,7 +75,7 @@ fn draw_frame(
         ..Default::default()
     };
     let mut actions = Vec::new();
-    let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state));
+    let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state, &account()));
     let shapes = std::mem::take(&mut output.shapes);
     output.drop_without_applying_deltas();
     let drawn = shapes
@@ -216,8 +226,10 @@ fn tiles_put_the_user_last_and_count_own_showing() {
     let mut boris = row("b", "Борис");
     boris.microphone_on = false;
     let participants = vec![me(), anna(), boris, row("v", "Вера")];
+    // Имя своей плитки — `display_name` комнаты (Р15), не имя из списка участников:
+    // в фикстуре они разные, иначе тест не отличил бы источники.
     let names = |sharing: &Sharing, recording: bool| {
-        tiles(&participants, sharing, recording, &["Вера".to_string()])
+        tiles(&participants, sharing, recording, &["Вера".to_string()], "Дима Петров")
             .into_iter()
             .map(|tile| (tile.name, tile.status))
             .collect::<Vec<_>>()
@@ -228,19 +240,31 @@ fn tiles_put_the_user_last_and_count_own_showing() {
             ("Анна".to_string(), TileStatus::Showing),
             ("Борис".to_string(), TileStatus::MicrophoneOff),
             ("Вера".to_string(), TileStatus::Recording),
-            ("Дима".to_string(), TileStatus::None),
+            ("Дима Петров".to_string(), TileStatus::None),
         ],
-        "остальные в порядке списка, пользователь последним"
+        "остальные в порядке списка, пользователь последним и по display_name"
     );
     assert_eq!(
         names(&Sharing::Active("Монитор 1".to_string()), true)[3],
-        ("Дима".to_string(), TileStatus::Showing),
+        ("Дима Петров".to_string(), TileStatus::Showing),
         "свой показ важнее своей записи"
     );
     assert_eq!(
         names(&Sharing::Starting, true)[3].1,
         TileStatus::Recording,
         "запускающийся показ ещё не показ"
+    );
+}
+
+/// `apply_name` из профиля (Р15) меняет имя своей плитки, не дожидаясь следующего входа.
+#[test]
+fn apply_name_renames_the_own_tile() {
+    let mut state = room();
+    state.apply_name("Дима Петров".into());
+    let tiles = tiles(&[me()], &Sharing::Idle, false, &[], &state.display_name);
+    assert_eq!(
+        tiles[0].name, "Дима Петров",
+        "своя плитка — по display_name комнаты, не по имени из сессии"
     );
 }
 
@@ -427,7 +451,7 @@ fn room_shows_tiles_header_dock_and_the_people_panel() {
         text(&drawn, "Участники") && text(&drawn, "4"),
         "панель участников открыта и считает всех"
     );
-    for label in ["Анна", "Борис", "Вера", "Дима", "(вы)", "В комнате Default"] {
+    for label in ["Анна", "Борис", "Вера", "Дима", "(вы)", "Дима · @dima"] {
         assert!(text(&drawn, label), "«{label}» не нарисован");
     }
     assert!(
@@ -619,10 +643,15 @@ fn off_microphone_and_reconnecting_are_named() {
     state.connection = "Переподключение…".to_string();
     let (_, drawn) = look(&ctx, &mut state);
     assert!(text(&drawn, "микрофон выключен"), "строка состояния на своей плитке");
-    assert!(text(&drawn, "Микрофон выключен"), "строка пользователя в сайдбаре");
+    // Строка статуса сайдбара (У5 5.4, ревью У6 I5): выключенный микрофон важнее всего — «Микрофон выключен» (решение P2).
+    assert!(text(&drawn, "Дима · @dima"), "низ сайдбара — «Имя · @логин» (Р14)");
+    assert!(
+        text(&drawn, "Микрофон выключен"),
+        "строка статуса сайдбара под именем — «Микрофон выключен»"
+    );
     assert!(
         !text(&drawn, "В комнате Default"),
-        "выключенный микрофон важнее (решение P2)"
+        "выключенный микрофон важнее строки «В комнате <комната>»"
     );
     assert!(
         text(&drawn, "Связь с комнатой потеряна. Переподключение…"),
@@ -630,6 +659,25 @@ fn off_microphone_and_reconnecting_are_named() {
     );
     // Показ при переподключении всё равно можно выбрать — правила MVP 8 без изменений.
     assert!(text(&drawn, "показывает экран"));
+}
+
+/// Строка статуса сайдбара при включённом микрофоне (У5 5.4, ревью У6 I5): «В комнате
+/// <комната>» — пользователь в комнате открытого сервера.
+#[test]
+fn sidebar_status_names_the_room_while_the_microphone_is_on() {
+    let ctx = egui::Context::default();
+    let mut state = room();
+    state.participants = vec![me(), anna()];
+    // Состояние кнопки — не список участников: его показывает и строка статуса.
+    state.mic_on = true;
+    let (_, drawn) = look(&ctx, &mut state);
+    assert!(text(&drawn, "Дима · @dima"), "низ сайдбара — «Имя · @логин» (Р14)");
+    assert!(
+        text(&drawn, "В комнате Default"),
+        "строка статуса сайдбара — «В комнате <комната>»"
+    );
+    assert!(!text(&drawn, "Микрофон выключен"), "микрофон включён — тревоги нет");
+    assert!(!text(&drawn, "Вы не в комнате"), "в комнате пользователь, а не в лобби");
 }
 
 /// Приёмка 11 №17: окно 960×600.

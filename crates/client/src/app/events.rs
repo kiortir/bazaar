@@ -2,27 +2,362 @@
 
 use std::time::Instant;
 
-use crate::api::{ApiError, Created, ServerInfo};
+use crate::api::{self, Account, ApiError, RoomMember, ServerBrief, ServerInfo};
 use crate::audio::devices::DeviceChoice;
-use crate::compat::Link;
 use crate::session::{CONNECTION_CONNECTED, JoinError, SessionCommand, Sharing, UiEvent};
 use crate::share::capture::CaptureTarget;
 use crate::ui::screens::lobby::{Lobby, Poll};
+use crate::ui::screens::login::{Login, LoginStatus};
+use crate::ui::screens::profile::{NAME_NOT_SAVED, PASSWORD_CHANGED, WRONG_OLD_PASSWORD};
 use crate::ui::screens::room::Room;
-use crate::ui::screens::servers::{Servers, Status};
+use crate::ui::screens::servers::{Servers, ServersStatus};
 
-use super::{App, ParticipantsOutcome, Screen, ServerState, ServerView};
+use super::{ApiOutcome, App, PendingLeave, Screen, ServerState, ServerView};
 
 impl App {
     pub(crate) fn pump_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             self.apply_event(event);
         }
-        while let Ok(outcome) = self.participants_rx.try_recv() {
-            self.apply_participants(outcome);
+        while let Ok(outcome) = self.api_rx.try_recv() {
+            self.apply_outcome(outcome);
         }
-        while let Ok(result) = self.created_rx.try_recv() {
-            self.apply_created(result);
+    }
+
+    /// Ответ сервиса (Р8–Р10): один разбор по вариантам `ApiOutcome`.
+    fn apply_outcome(&mut self, outcome: ApiOutcome) {
+        match outcome {
+            ApiOutcome::Login { base, result } => self.apply_login(base, result),
+            ApiOutcome::Me(result) => self.apply_me(result),
+            ApiOutcome::Servers(result) => self.apply_servers(result),
+            ApiOutcome::View { server, result } => self.apply_view(&server, result),
+            ApiOutcome::RoomPoll { server, result } => self.apply_room_poll(&server, result),
+            ApiOutcome::Name(result) => self.apply_name(result),
+            ApiOutcome::Password { new, result } => self.apply_password(new, result),
+            ApiOutcome::Leave { server, result } => self.apply_leave(&server, result),
+        }
+    }
+
+    /// Ответ на «Войти» (Р9) и на авто-перелогин после смены пароля (Р15): чей это
+    /// ответ, различает `pending_relogin` — экрану «Вход» чужой ответ не применить.
+    fn apply_login(&mut self, base: String, result: Result<api::Login, ApiError>) {
+        if self.pending_relogin {
+            self.apply_relogin(result);
+            return;
+        }
+        // Поздний ответ (пользователь уже ушёл с «Входа») не применяется; на «Входе»
+        // ответ ждут только с «Подключаемся…» — успех перелогина, догнавший уже
+        // вышедшего пользователя, в окно сам не входит.
+        let Screen::Login(state) = &mut self.screen else {
+            return;
+        };
+        if state.status != LoginStatus::Checking {
+            return;
+        }
+        state.status = LoginStatus::Idle;
+        let login = match result {
+            Ok(login) => login,
+            Err(error) => {
+                // Тексты отказов — константы маршрутов учётных записей; у «Сервер
+                // недоступен» экран сам рисует «Повторить» (`Login::retryable`).
+                state.error = Some(error.message());
+                return;
+            }
+        };
+        // Адрес — тот, куда ушёл запрос (нормализованный в `handle_login_action`):
+        // поле редактируется, пока идёт «Подключаемся…», и токен одного сервиса
+        // не сохраняется с адресом другого.
+        self.settings.service_url = base;
+        self.settings.session_token = login.token;
+        self.account = Some(login.account);
+        self.save_settings();
+        self.screen = Screen::Servers(Servers::default());
+        self.request_server_list();
+    }
+
+    /// Ответ авто-перелогина (Р15): успех — новый токен в конфиг, учётная запись
+    /// свежая, тост и закрытие профиля; неудача — сессий больше нет (токен отозван
+    /// сменой пароля): токен стёрт, «Вход», как Р8.
+    fn apply_relogin(&mut self, result: Result<api::Login, ApiError>) {
+        self.pending_relogin = false;
+        if let Ok(login) = result {
+            self.settings.session_token = login.token;
+            self.account = Some(login.account);
+            self.save_settings();
+            self.profile = None;
+            self.toasts.push(PASSWORD_CHANGED.to_string());
+        } else {
+            self.profile = None;
+            self.sign_out_silently();
+        }
+    }
+
+    /// Ответ смены отображаемого имени (Р15): успех — учётная запись на окне
+    /// обновляется сразу (строка пользователя и сайдбар рисуют из неё), своя плитка
+    /// получает имя через `Room::apply_name`, диалог закрывается; тоста нет —
+    /// подтверждение сам факт. Отказ — под секцией имени (Р17); 401 — сессия кончилась:
+    /// тихий конец сессии (`session_expired`), а не резервный текст в диалоге.
+    fn apply_name(&mut self, result: Result<Account, ApiError>) {
+        match result {
+            Ok(account) => {
+                let display_name = account.display_name.clone();
+                self.account = Some(account);
+                if let Some(view) = self.room_view() {
+                    view.apply_name(display_name);
+                }
+                self.profile = None;
+            }
+            Err(ApiError::Unauthorized) => self.session_expired(),
+            Err(error) => {
+                if let Some(profile) = self.profile.as_mut() {
+                    profile.busy = false;
+                    profile.name_error = Some(match error {
+                        ApiError::Rejected => NAME_NOT_SAVED,
+                        other => other.message(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Ответ смены пароля (Р15): успех — сервис отозвал все сессии учётки, окно
+    /// перелогинивается само (`POST /api/login` с новым паролем); отказ — под секцией
+    /// пароля (Р17); 401 — сессия кончилась до смены: тихий конец сессии, перелогин
+    /// не заводится. Ответ перелогина придёт как `ApiOutcome::Login`.
+    fn apply_password(&mut self, new: String, result: Result<(), ApiError>) {
+        match result {
+            Ok(()) => {
+                self.pending_relogin = true;
+                let base = self.settings.service_url.clone();
+                let username = self
+                    .account
+                    .as_ref()
+                    .map(|account| account.username.clone())
+                    .unwrap_or_default();
+                self.request_login(base, username, new);
+            }
+            Err(ApiError::Unauthorized) => self.session_expired(),
+            Err(error) => {
+                if let Some(profile) = self.profile.as_mut() {
+                    profile.busy = false;
+                    profile.password_error = Some(match error {
+                        ApiError::Rejected => WRONG_OLD_PASSWORD,
+                        other => other.message(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Ответ молчаливой проверки `/api/me` (Р8): учётная запись известна — за списком;
+    /// 401 — сессии больше нет, тихий выход на «Вход»; прочее — «Повторить», токен
+    /// не тронут (сетевой сбой не равен 401).
+    fn apply_me(&mut self, result: Result<Account, ApiError>) {
+        match result {
+            Ok(account) => {
+                self.account = Some(account);
+                // Список запрашивается там, где его ждут: «Ваши серверы» в загрузке.
+                if matches!(self.screen, Screen::Servers(_)) {
+                    self.request_server_list();
+                }
+            }
+            Err(ApiError::Unauthorized) => self.session_expired(),
+            Err(_) => {
+                if let Screen::Servers(servers) = &mut self.screen {
+                    servers.status = ServersStatus::Unavailable;
+                }
+            }
+        }
+    }
+
+    /// Ответ списка «Ваших серверов» (Р10): показанный список — в порядке привычки
+    /// (знакомые как привыкли, новые в конце в порядке сервиса), привычка
+    /// дополняется и сохраняется; 401 — конец сессии; прочий отказ — «Повторить».
+    fn apply_servers(&mut self, result: Result<Vec<ServerBrief>, ApiError>) {
+        // Поздний ответ (экран уже сменился) не применяется.
+        if !matches!(self.screen, Screen::Servers(_)) {
+            return;
+        }
+        match result {
+            Ok(list) => {
+                let list = by_habit(list, &self.settings.servers);
+                let ids: Vec<String> = list.iter().map(|server| server.id.clone()).collect();
+                self.settings.sync_server_order(&ids);
+                self.save_settings();
+                self.known_servers.clone_from(&list);
+                if let Screen::Servers(servers) = &mut self.screen {
+                    servers.status = ServersStatus::Ready;
+                    servers.list = list;
+                }
+            }
+            Err(ApiError::Unauthorized) => self.session_expired(),
+            Err(_) => {
+                if let Screen::Servers(servers) = &mut self.screen {
+                    servers.status = ServersStatus::Unavailable;
+                }
+            }
+        }
+    }
+
+    /// Тихий выход: токен стирается (и в файле), «Вход» открывается без сообщений,
+    /// адрес остаётся предзаполненным. Уходящие намерения снимаются: пользователь
+    /// вышел — покидать нечего; авто-перелогин — тоже, иначе его поздний успех вернул
+    /// бы токен на «Вход». `pub(crate)`: тот же выход делает полный выход (`sign_out`)
+    /// и принудительный выход после конца встречи (`meeting_left`); 401 вне входа
+    /// приходит через `session_expired`.
+    pub(crate) fn sign_out_silently(&mut self) {
+        self.settings.session_token.clear();
+        self.account = None;
+        self.profile = None;
+        self.pending_relogin = false;
+        self.pending = None;
+        self.leave_ask = None;
+        self.save_settings();
+        self.screen = Screen::Login(Login {
+            service_url: self.settings.service_url.clone(),
+            ..Login::default()
+        });
+    }
+
+    /// Сессия учётной записи кончилась на 401 вне входа (Р16): во время встречи встрече
+    /// уходит выход без вопроса о записи, и после `Left` окно откроет «Вход» без
+    /// сообщений; без встречи выход происходит сразу. Диалог профиля закрывается
+    /// сразу: он о сессии, которой больше нет, — резервного текста в нём не бывает.
+    fn session_expired(&mut self) {
+        self.profile = None;
+        if self.in_room() {
+            self.forced_sign_out = true;
+            self.send_command(SessionCommand::Leave);
+            return;
+        }
+        self.commands = None;
+        self.sign_out_silently();
+    }
+
+    /// Идёт смена пароля: запрос профиля в полёте (`busy`) или авто-перелогин (Р15).
+    /// Сервис отзывает все сессии учётки, и 401 остальных запросов в этом окне —
+    /// от старого токена, а не конец сессии.
+    fn password_change_in_flight(&self) -> bool {
+        self.pending_relogin || self.profile.as_ref().is_some_and(|profile| profile.busy)
+    }
+
+    /// Ответ на покидание сервера (Р16): успех — сервер забыт в порядке привычки и в
+    /// последнем списке, каким бы ни был открытый экран (пока шло удаление, пользователь
+    /// мог вернуться к «Вашим серверам» — оттуда он тоже исчезает); если всё ещё
+    /// открыт тот сервер — «Ваши серверы» со строкой загрузки, список перечитается.
+    /// Отказ — причина тостом, пользователь остаётся на сервере.
+    fn apply_leave(&mut self, server: &str, result: Result<(), ApiError>) {
+        // Экран должен быть тем сервером, чьё покидание отвечало: к нему привязаны
+        // только закрытие и перечитывание.
+        let same = matches!(&self.screen, Screen::Server(state) if state.id == server);
+        match result {
+            Ok(()) => {
+                self.settings.forget_server(server);
+                self.save_settings();
+                self.known_servers.retain(|known| known.id != server);
+                // Показанный список — копия последнего: чистится вместе с ним.
+                if let Screen::Servers(servers) = &mut self.screen {
+                    servers.list.retain(|shown| shown.id != server);
+                }
+                if !same {
+                    return;
+                }
+                self.screen = Screen::Servers(Servers::default());
+                self.request_server_list();
+            }
+            Err(error) => {
+                if same {
+                    self.toasts.push(error.text());
+                }
+            }
+        }
+    }
+
+    /// Ответ на открытие сервера (Р10): применяется, только пока окно ещё ждёт на
+    /// «Ваших серверах» — успех и отказ одинаково. Поздний ответ (тихий 401-выход,
+    /// другой открытый сервер) отбрасывается: лобби нельзя открыть с уже стёртым
+    /// токеном сессии, а ответ открытого сервера его не трогает. `server` — чей запрос
+    /// был: потеря доступа — потеря доступа к этому серверу.
+    fn apply_view(&mut self, server: &str, result: Result<ServerInfo, ApiError>) {
+        // Ответ применяется, только пока ждём: экран сменился — запрос доезжает впустую.
+        if !matches!(self.screen, Screen::Servers(_)) {
+            return;
+        }
+        match result {
+            Ok(info) => self.open_server(info),
+            // 401 — сессия кончилась (Р8): тихий выход, а не «Сервер недоступен»
+            // с «Повторить» на отозванном токене.
+            Err(ApiError::Unauthorized) => self.session_expired(),
+            Err(ApiError::Forbidden) => self.access_lost(server),
+            Err(_) => {
+                if let Screen::Servers(servers) = &mut self.screen {
+                    servers.status = ServersStatus::Unavailable;
+                }
+            }
+        }
+    }
+
+    /// Сервис ответил на открытие (Р10): сервер поднимается в порядке привычки и
+    /// сохраняется, окно открывает лобби с составом из ответа.
+    fn open_server(&mut self, info: ServerInfo) {
+        let ServerInfo { server, rooms, members } = info;
+        let Some(room) = rooms.first().cloned() else {
+            // Сервер без комнат — ответ, который не разобрать: как непрошедший запрос.
+            log::warn!("сервис прислал сервер без комнат: {}", server.id);
+            if let Screen::Servers(servers) = &mut self.screen {
+                servers.status = ServersStatus::Unavailable;
+            }
+            return;
+        };
+        // Открытый сервер — первый в порядке привычки (Р10).
+        self.settings.touch_server(&server.id);
+        self.save_settings();
+        self.known_servers.retain(|known| known.id != server.id);
+        self.known_servers.insert(0, server.clone());
+        let audio = self.lobby_audio();
+        // Состав нужен и лобби, и состоянию сервера: с ним лобби строится заново
+        // после комнаты (Р11), не дожидаясь нового ответа на открытие. Строку
+        // пользователя сайдбар рисует по учётной записи окна (Р14).
+        let lobby = Lobby::new(server.name.clone(), room, members.clone(), audio);
+        self.screen = Screen::Server(ServerState {
+            id: server.id.clone(),
+            name: server.name.clone(),
+            members,
+            view: ServerView::Lobby(lobby),
+        });
+    }
+
+    /// Ответ опроса «кто в комнате» (8.5, Р12): тот же лобби читает список; потеря
+    /// доступа ведёт на «Ваших серверах» с тостом и перечитыванием списка, прочий
+    /// отказ не мешает опросу продолжаться. 401 — сессия учётной записи кончилась:
+    /// принудительный выход (Р16), даже если ответ опоздал к открытой встрече — кроме
+    /// окна смены пароля: там 401 пришёл от старого токена и игнорируется.
+    fn apply_room_poll(&mut self, server: &str, result: Result<Vec<RoomMember>, ApiError>) {
+        if matches!(result, Err(ApiError::Unauthorized)) {
+            if self.password_change_in_flight() {
+                return;
+            }
+            return self.session_expired();
+        }
+        // Пока ответ шёл, лобби могло закрыться или смениться: чужой ответ не применяется.
+        let same_lobby = matches!(
+            &self.screen,
+            Screen::Server(state) if state.id == server && matches!(state.view, ServerView::Lobby(_))
+        );
+        if !same_lobby {
+            return;
+        }
+        match result {
+            Ok(rows) => {
+                if let Screen::Server(state) = &mut self.screen {
+                    let ServerView::Lobby(lobby) = &mut state.view else {
+                        return;
+                    };
+                    lobby.present = rows;
+                }
+            }
+            Err(ApiError::Forbidden) => self.access_lost(server),
+            Err(_) => {} // сервис замолчал или ответил нечитаемо: список и ритм не трогаем
         }
     }
 
@@ -156,23 +491,26 @@ impl App {
     fn room_connected(&mut self) {
         // Имя комнаты сессия берёт из цели входа, а цель — из лобби; комнате нужен `RoomInfo`
         // лобби — с идентификатором.
-        let (server_name, info, user_name) = match &self.screen {
+        let (server_name, info) = match &self.screen {
             Screen::Server(state) => match &state.view {
-                ServerView::Lobby(lobby) => (
-                    state.info.server.name.clone(),
-                    lobby.room.clone(),
-                    lobby.user_name.clone(),
-                ),
+                ServerView::Lobby(lobby) => (state.name.clone(), lobby.room.clone()),
                 ServerView::Room(_) => return,
             },
             _ => return,
         };
+        // Своя плитка — по учётной записи (Р15): имя из токена сервиса догонит её при
+        // следующем входе.
+        let display_name = self
+            .account
+            .as_ref()
+            .map(|account| account.display_name.clone())
+            .unwrap_or_default();
         // Медиа остаются и у приложения: через них окно и сессия делят кадры показа.
         let view = Room::new(
             self.media.clone(),
             info,
             server_name,
-            user_name,
+            display_name,
             self.settings.enhanced_noise_suppression_on,
             // Кнопка входит в последнем известном состоянии, без мигания до первого события.
             self.settings.microphone_on,
@@ -188,20 +526,33 @@ impl App {
         }
     }
 
-    /// Войти не удалось (8.6): неверная ссылка уводит с сервера — она больше не ведёт
-    /// никуда; прочий отказ остаётся в лобби под кнопкой, остановленный на входе тракт
-    /// строится заново (платформенное аудио общее, пересборка `LobbyAudio` подсистему
-    /// не трогает), а опрос начинается по расписанию с начала — он продолжается, пока
-    /// открыто лобби (8.5). Отказ прежней попытки входа отбрасывается: пока он шёл,
-    /// пользователь мог открыть новый лобби и войти снова.
+    /// Войти не удалось (8.6, Р12): потеря доступа (403/404 на токен связи) уводит с
+    /// сервера — права больше нет; кончившаяся сессия учётной записи (401, Р16) —
+    /// принудительный выход, а не отказ входа; прочий отказ остаётся в лобби под
+    /// кнопкой, остановленный на входе тракт строится заново (платформенное аудио
+    /// общее, пересборка `LobbyAudio` подсистему не трогает), а опрос начинается по
+    /// расписанию с начала — он продолжается, пока открыто лобби (8.5). Отказ прежней
+    /// попытки входа отбрасывается: пока он шёл, пользователь мог открыть новое лобби
+    /// и войти снова.
     fn join_failed(&mut self, session: u64, error: JoinError) {
         if session != self.session_seq {
             return;
         }
-        if matches!(error, JoinError::InvalidLink) {
-            // Неверная ссылка уводит с сервера (8.6): в заглушке У2 — тот же честный
-            // статус «вход по ссылке выключен», сетевых проверок больше нет.
-            return self.fail_server();
+        if matches!(error, JoinError::Forbidden) {
+            // Право на связь потеряно: та же потеря доступа, что 403 на любом запросе
+            // сервера (Р10). Сервер — тот, чьё лобби затеяло вход; без открытого сервера
+            // останавливать опрос нечему, и потеря не к кому применить.
+            let server = match &self.screen {
+                Screen::Server(state) => state.id.clone(),
+                _ => String::new(),
+            };
+            return self.access_lost(&server);
+        }
+        if matches!(error, JoinError::Unauthorized) {
+            // Токен связи не выдан: сессия учётной записи кончилась (Р16) — тот же
+            // принудительный выход, что 401 на любом запросе; встречи ещё нет, выход
+            // происходит сразу.
+            return self.session_expired();
         }
         let on_lobby = matches!(&self.screen, Screen::Server(state) if matches!(state.view, ServerView::Lobby(_)));
         if !on_lobby {
@@ -224,10 +575,12 @@ impl App {
 
     /// Встреча закончилась. После подтверждённого закрытия окна окно закрывается. Обрыв связи
     /// в комнате открывает лобби того же сервера, причина — тостом (вход заново придёт с
-    /// шагом 5). Если пользователь уже вышел («Выйти», «Выйти с сервера»), причина конца
+    /// шагом 5). Если пользователь уже вышел («Выйти», «К серверам»), причина конца
     /// встречи — сообщением в лобби под кнопкой (раздел 8: «Запись не закрылась при выходе»).
     /// Конец прежней встречи отбрасывается: пока сессия дообиралась, окно могло открыть
     /// следующую — поздний `Left` иначе обнуил бы её канал команд и выкинул из комнаты.
+    /// Принудительный выход (Р16) уводит на «Вход» без сообщений; отложенное намерение
+    /// уходящего действия (Р16) исполняется.
     fn meeting_left(&mut self, session: u64, notice: String) {
         if session != self.session_seq {
             return;
@@ -238,6 +591,37 @@ impl App {
         if exit_confirmed {
             // Запись закрыта, комнату отпустило: окно закрывается.
             self.closing = true;
+            return;
+        }
+        if self.forced_sign_out {
+            // 401 во время встречи (Р16): токен стёрт, «Вход» без сообщений; запись к
+            // этому моменту сессия закрыла — тост о папке приходит существующим путём.
+            self.forced_sign_out = false;
+            self.sign_out_silently();
+            return;
+        }
+        // Уходящее действие из комнаты (Р16): встреча закрыта — намерение исполняется.
+        // Открытый диалог покидания — намерение ещё не подтверждено: конец встречи
+        // (обрыв, вытеснение) его не исполняет, диалог живёт в лобби и ждёт ответа.
+        if self.leave_ask.is_none()
+            && let Some(intent) = self.pending.take()
+        {
+            match intent {
+                PendingLeave::ToServers => self.to_servers(),
+                PendingLeave::LeaveServer => {
+                    // Состав ещё есть: лобби открывается, пока удаление идёт фоном;
+                    // отказ вернёт тост и оставит в лобби, успех — на «Ваших серверах».
+                    let server = match &self.screen {
+                        Screen::Server(state) => state.id.clone(),
+                        _ => String::new(),
+                    };
+                    self.rebuild_lobby();
+                    if !server.is_empty() {
+                        self.request_leave(server);
+                    }
+                }
+                PendingLeave::SignOut => self.sign_out(),
+            }
             return;
         }
         let in_room = matches!(&mut self.screen, Screen::Server(state) if matches!(state.view, ServerView::Room(_)));
@@ -256,67 +640,133 @@ impl App {
         }
     }
 
-    /// Лобби того же сервера заново: аудио с тем же выбором устройств и имя из настроек.
+    /// Лобби того же сервера заново: аудио с тем же выбором устройств, имя из учётной
+    /// записи, комната — из комнаты, из которой вышли, состав — из ответа на открытие
+    /// сервера (Р11): список постоянный, пока сервер открыт. Кто сейчас в комнате,
+    /// набирается первым же опросом (Р12).
     pub(crate) fn rebuild_lobby(&mut self) {
-        let (server_name, room) = match &self.screen {
-            Screen::Server(state) => (state.info.server.name.clone(), state.info.rooms.first().cloned()),
+        let (server_name, room, members) = match &self.screen {
+            Screen::Server(state) => match &state.view {
+                ServerView::Room(view) => (state.name.clone(), view.info.clone(), state.members.clone()),
+                ServerView::Lobby(lobby) => (state.name.clone(), lobby.room.clone(), state.members.clone()),
+            },
             _ => return,
         };
-        let Some(room) = room else { return };
-        let user_name = self.settings.name.clone();
         let audio = self.lobby_audio();
-        let lobby = Lobby::new(server_name, room, audio, user_name);
+        let lobby = Lobby::new(server_name, room, members, audio);
         if let Screen::Server(state) = &mut self.screen {
             state.view = ServerView::Lobby(lobby);
         }
     }
 
-    /// Ссылка перестала вести на сервер (запуск, опрос, вход): «Ваши серверы» с честным
-    /// статусом «вход по ссылке выключен» (спека У2, раздел 7). Сервер в списке
-    /// остаётся: помнить его или забыть — за пользователем. Отказ по ссылке в заглушке
-    /// У2 неотличим от выключенного входа: сетевых проверок больше нет, показывается
-    /// единственный честный статус экрана.
-    fn fail_server(&mut self) {
-        self.question = None;
-        self.commands = None;
-        self.screen = Screen::Servers(Servers {
-            status: Status::Disabled,
-            forget: None,
+    /// Молчаливая проверка `/api/me` (Р8): учётная запись, затем список. Задача —
+    /// обёртка над `spawn_blocking`: на тестовом `current_thread`-runtime обёртка не
+    /// прокручивается и сеть не трогается (conventions §5).
+    pub(crate) fn request_me(&mut self) {
+        let base = self.settings.service_url.clone();
+        let token = self.settings.session_token.clone();
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            let result = tokio::task::spawn_blocking(move || api::me(&base, &token))
+                .await
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::Me(result));
         });
     }
 
-    /// Сервис признал ссылку: сервер запоминается, окно открывает лобби (8.4).
-    pub(crate) fn open_server(&mut self, link: Link, info: ServerInfo) {
-        let Some(room) = info.rooms.first().cloned() else {
-            // Сервер без комнат — ответ, который не разобрать (8.4).
-            return self.fail_server();
-        };
-        // Сервер ставится первым в список — новый добавляет. Адрес сервиса берётся
-        // из первой ссылки, по которой вошли, если его ещё не задали.
-        if self.settings.server_url.is_empty() {
-            self.settings.server_url.clone_from(&link.base);
-        }
-        // Формат списка настроек прежний (сервер с ссылкой-строкой); разбор выключен
-        // честной заглушкой (спека У2, раздел 7, снято в У6) — строку собираем из тех
-        // же данных, из которых её собирал `kiotalk_core::link::Link::url`.
-        self.settings.touch_server(
-            &info.server.id,
-            &info.server.name,
-            &format!("{}/j#s={}", link.base.trim_end_matches('/'), link.secret),
-        );
-        self.save_settings();
-        let user_name = self.settings.name.clone();
-        let audio = self.lobby_audio();
-        let lobby = Lobby::new(info.server.name.clone(), room, audio, user_name);
-        self.screen = Screen::Server(ServerState {
-            link,
-            info,
-            view: ServerView::Lobby(lobby),
+    /// Список «Ваших серверов» (Р10).
+    pub(crate) fn request_server_list(&mut self) {
+        let base = self.settings.service_url.clone();
+        let token = self.settings.session_token.clone();
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            let result = tokio::task::spawn_blocking(move || api::my_servers(&base, &token))
+                .await
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::Servers(result));
+        });
+    }
+
+    /// Открытие сервера (Р10): `server` — идентификатор из клика, он же ключ ответа.
+    pub(crate) fn request_server_view(&mut self, server: String) {
+        let base = self.settings.service_url.clone();
+        let token = self.settings.session_token.clone();
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            let id = server.clone();
+            let result = tokio::task::spawn_blocking(move || api::server_view(&base, &token, &id))
+                .await
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::View { server, result });
+        });
+    }
+
+    /// Покидание сервера (Р16): `DELETE /api/my/servers/<id>`, `server` — идентификатор
+    /// из намерения, он же ключ ответа. `pub(crate)`: запрос шлёт и ответ в
+    /// подтверждении «Покинуть сервер?» (`actions`).
+    pub(crate) fn request_leave(&mut self, server: String) {
+        let base = self.settings.service_url.clone();
+        let token = self.settings.session_token.clone();
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            let id = server.clone();
+            let result = tokio::task::spawn_blocking(move || api::leave_server(&base, &token, &id))
+                .await
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::Leave { server, result });
+        });
+    }
+
+    /// Вход: и «Войти» на экране входа, и авто-перелогин после смены пароля (Р15).
+    /// Чей это ответ, различает `pending_relogin` — оба приходят как `ApiOutcome::Login`.
+    /// `pub(crate)`: запрос шлёт и обработка «Войти» в `actions`.
+    pub(crate) fn request_login(&mut self, base: String, username: String, password: String) {
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            // Адрес уходит в запрос копией и возвращается с исходом: токен
+            // сохраняется с ним, а не с полем экрана (Р9).
+            let request_base = base.clone();
+            let result = tokio::task::spawn_blocking(move || api::login(&request_base, &username, &password))
+                .await
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::Login { base, result });
+        });
+    }
+
+    /// Смена отображаемого имени (Р15): `PUT /api/me`, в ответ — учётная запись.
+    /// `pub(crate)`: запрос шлёт обработка «Сохранить» в `actions`.
+    pub(crate) fn request_name_change(&mut self, display_name: String) {
+        let base = self.settings.service_url.clone();
+        let token = self.settings.session_token.clone();
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            let result = tokio::task::spawn_blocking(move || api::update_name(&base, &token, &display_name))
+                .await
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::Name(result));
+        });
+    }
+
+    /// Смена пароля (Р15): сервис отзывает все сессии учётки, включая текущую.
+    /// `pub(crate)`: запрос шлёт обработка «Сменить пароль» в `actions`.
+    pub(crate) fn request_password_change(&mut self, old: String, new: String) {
+        let base = self.settings.service_url.clone();
+        let token = self.settings.session_token.clone();
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            // Пароль для исходящего запроса — своя копия: `new` уходит в исход, чтобы
+            // авто-перелогин взял его оттуда (`ApiOutcome::Password` несёт новый пароль).
+            let password = new.clone();
+            let result = tokio::task::spawn_blocking(move || api::change_password(&base, &token, &old, &password))
+                .await
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::Password { new, result });
         });
     }
 
     /// Опрос лобби (8.5): первый — сразу при открытии, дальше раз в 5 секунд, пока
-    /// лобби открыто. Запрос уходит на канал, ответ разбирает `apply_participants`.
+    /// лобби открыто. Запрос уходит на канал, ответ разбирает `apply_room_poll`
+    /// (Р12): контекст — сессия в настройках и идентификатор сервера из состояния.
     pub(crate) fn poll_lobby(&mut self) {
         let now = Instant::now();
         let due = match &mut self.screen {
@@ -329,99 +779,26 @@ impl App {
         if !due {
             return;
         }
-        let (link, room_id) = match &self.screen {
+        let (server_id, room_id) = match &self.screen {
             Screen::Server(state) => match &state.view {
-                ServerView::Lobby(lobby) => (state.link.clone(), lobby.room.id.clone()),
+                ServerView::Lobby(lobby) => (state.id.clone(), lobby.room.id.clone()),
                 ServerView::Room(_) => return,
             },
             _ => return,
         };
-        let tx = self.participants_tx.clone();
+        let base = self.settings.service_url.clone();
+        let token = self.settings.session_token.clone();
+        let tx = self.api_tx.clone();
         self.rt().spawn(async move {
-            let fetch_room = room_id.clone();
-            let result = tokio::task::spawn_blocking(move || crate::api::fetch_participants(&link, &fetch_room))
+            let id = server_id.clone();
+            let result = tokio::task::spawn_blocking(move || api::room_participants(&base, &token, &id, &room_id))
                 .await
-                .unwrap_or(Err(ApiError::ServerUnavailable));
-            let _ = tx.send(ParticipantsOutcome { room_id, result });
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::RoomPoll {
+                server: server_id,
+                result,
+            });
         });
-    }
-
-    /// Ответ опроса: тот же лобби читает список; неверная ссылка уводит с сервера,
-    /// прочий отказ не мешает опросу продолжаться (8.5).
-    fn apply_participants(&mut self, outcome: ParticipantsOutcome) {
-        let same_lobby = matches!(
-            &self.screen,
-            Screen::Server(state)
-                if matches!(&state.view, ServerView::Lobby(lobby) if lobby.room.id == outcome.room_id)
-        );
-        if !same_lobby {
-            return; // пока ответ шёл, лобби закрылось или сменилось
-        }
-        match outcome.result {
-            Ok(rows) => {
-                if let Screen::Server(state) = &mut self.screen {
-                    let ServerView::Lobby(lobby) = &mut state.view else {
-                        return;
-                    };
-                    lobby.participants = rows;
-                }
-            }
-            Err(ApiError::InvalidLink) => self.fail_server(),
-            Err(_) => {} // сервис замолчал или ответил нечитаемо: список и ритм не трогаем
-        }
-    }
-
-    /// Ответ создания сервера (8.3): успех запоминает секрет, имя и сервер и открывает
-    /// лобби; отказ виден в открытом диалоге — закрывшийся ответа не ждёт.
-    fn apply_created(&mut self, result: Result<Created, ApiError>) {
-        let success = match (&mut self.screen, result) {
-            (Screen::Connect(connect), Ok(created)) => match connect.create.as_mut() {
-                Some(create) => {
-                    // Разбор всегда отказывает: ссылок больше нет, новый сервис старому
-                    // клиенту не отвечает — снято в У6. Итог тот же: диалог получает
-                    // `BadResponse`.
-                    if let Ok(link) = Link::parse(&created.url) {
-                        // Сервис не возвращает секрет и имя пользователя: секрет — из формы
-                        // диалога, имя — с экрана (решение 12).
-                        let success = Some((
-                            create.secret.clone(),
-                            connect.name.trim().to_string(),
-                            link,
-                            ServerInfo {
-                                server: created.server,
-                                rooms: created.rooms,
-                            },
-                        ));
-                        connect.create = None;
-                        success
-                    } else {
-                        create.busy = false;
-                        create.failed = Some(ApiError::BadResponse);
-                        None
-                    }
-                }
-                None => None, // диалог закрыли, пока запрос шёл
-            },
-            (Screen::Connect(connect), Err(error)) => {
-                if let Some(create) = connect.create.as_mut() {
-                    create.busy = false;
-                    // 401 экран рисует под полем секрета, прочий отказ — над кнопками с «Повторить».
-                    create.failed = Some(error);
-                }
-                None
-            }
-            _ => None,
-        };
-        let Some((secret, name, link, info)) = success else {
-            return;
-        };
-        self.settings.organizer_secret = secret;
-        // «Создать» сохраняет имя, как «Войти» (решение 12), — но у диалога нет поля
-        // для отказа: пустое имя после trim просто остаётся прежним.
-        if !name.is_empty() {
-            self.settings.name = name;
-        }
-        self.open_server(link, info);
     }
 
     /// Список мониторов и окон для «Что показать». Список нужен, только пока диалог
@@ -431,4 +808,12 @@ impl App {
             view.picker.listed(result);
         }
     }
+}
+
+/// Расставляет присланный список в порядке привычки (Р10): знакомые серверы — в
+/// порядке `habit` (`settings.servers`), незнакомые — в конец. Сортировка устойчивая:
+/// у незнакомых один ключ, и между собой они сохраняют порядок сервиса.
+fn by_habit(mut list: Vec<ServerBrief>, habit: &[String]) -> Vec<ServerBrief> {
+    list.sort_by_key(|server| habit.iter().position(|known| known == &server.id).unwrap_or(usize::MAX));
+    list
 }

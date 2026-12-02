@@ -9,7 +9,7 @@ pub mod dialogs;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::api::RoomInfo;
+use crate::api::{Account, RoomInfo};
 use crate::session::{CONNECTION_CONNECTED, Device, ParticipantRow, RecordingState, Sharing};
 use crate::share::capture::CaptureTarget;
 use crate::share::cursor::{CursorState, CursorView};
@@ -17,7 +17,7 @@ use crate::share::view::{LatestFrame, ScreenTarget};
 use crate::ui::screens::room::dialogs::DialogAction;
 use crate::ui::screens::room::pickers::SourcePicker;
 use crate::ui::screens::room::texture::{ScreenTexture, ScreenView, clamp_offset, paint_cursor};
-use crate::ui::screens::shell::{self, Occupant, ShellAction};
+use crate::ui::screens::shell::{self, Occupant, ShellAction, UserLineAction};
 use crate::ui::theme;
 use crate::ui::widgets::{self, Icon, Tone};
 
@@ -63,10 +63,13 @@ pub enum RoomAction {
     /// Смотреть экран участника; `None` — «Перестать смотреть».
     Watch(Option<String>),
     Leave,
-    ExitServer,
-    /// «Сохранить» в поповере имени; в значении — имя после trim.
-    SaveName(String),
-    CancelName,
+    /// «К серверам» в меню сайдбара: закрыть сервер, вернуться к списку.
+    ToServers,
+    /// «Покинуть сервер» в меню сайдбара (Р16): закрыть встречу, подтвердить и
+    /// удалиться из состава.
+    LeaveServer,
+    /// Действие строки пользователя сайдбара: поповер и «Выйти» (Р14).
+    User(UserLineAction),
 }
 
 impl From<DialogAction> for RoomAction {
@@ -100,8 +103,10 @@ pub struct RoomMedia {
 pub struct Room {
     pub info: RoomInfo,
     pub server_name: String,
-    /// Имя пользователя: строка пользователя сайдбара и черновик поповера «Имя».
-    pub user_name: String,
+    /// Отображаемое имя пользователя: своя плитка (Р15). Меняется сразу из профиля
+    /// (`apply_name`), не дожидаясь следующего входа; строки остальных приходят из
+    /// сессии, имя там ставит сервис при выдаче токена.
+    pub display_name: String,
     pub connection: String,
     pub participants: Vec<ParticipantRow>,
     pub microphones: Vec<Device>,
@@ -154,14 +159,14 @@ impl Room {
         media: RoomMedia,
         room: RoomInfo,
         server_name: String,
-        user_name: String,
+        display_name: String,
         enhanced: bool,
         mic_on: bool,
     ) -> Self {
         Self {
             info: room,
             server_name,
-            user_name,
+            display_name,
             connection: CONNECTION_CONNECTED.to_string(),
             participants: Vec::new(),
             microphones: Vec::new(),
@@ -203,6 +208,13 @@ impl Room {
     pub fn microphone_changed(&mut self, on: bool, pending: bool) {
         self.mic_on = on;
         self.mic_pending = pending;
+    }
+
+    /// Смена отображаемого имени из профиля (Р15): своя плитка показывает новое имя
+    /// сразу; сайдбар и строка пользователя рисуют учётную запись окна и обновляются
+    /// сами.
+    pub fn apply_name(&mut self, name: String) {
+        self.display_name = name;
     }
 
     /// Новый список участников: обновляет строки и возвращает имена тех, чей показ кончился
@@ -341,11 +353,22 @@ struct Tile {
 }
 
 /// Плитки основной области: остальные в порядке списка, собой — последним. Своим показом
-/// считается `Sharing::Active` — строка своего участника его не несёт.
-fn tiles(participants: &[ParticipantRow], sharing: &Sharing, own_recording: bool, recorders: &[String]) -> Vec<Tile> {
+/// считается `Sharing::Active` — строка своего участника его не несёт. Имя своей плитки —
+/// `display_name` комнаты (Р15): новое из профиля видно сразу.
+fn tiles(
+    participants: &[ParticipantRow],
+    sharing: &Sharing,
+    own_recording: bool,
+    recorders: &[String],
+    display_name: &str,
+) -> Vec<Tile> {
     let tile = |row: &ParticipantRow| Tile {
         identity: row.identity.clone(),
-        name: row.name.clone(),
+        name: if row.is_self {
+            display_name.to_owned()
+        } else {
+            row.name.clone()
+        },
         is_self: row.is_self,
         speaking: row.speaking,
         microphone_on: row.microphone_on,
@@ -523,8 +546,9 @@ impl ShareToasts {
     }
 }
 
-/// Рисует комнату и возвращает действия пользователя за этот кадр.
-pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Room) -> Vec<RoomAction> {
+/// Рисует комнату и возвращает действия пользователя за этот кадр. Сайдбар рисует
+/// строку пользователя по учётной записи окна (Р14).
+pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Room, account: &Account) -> Vec<RoomAction> {
     let mut actions = Vec::new();
     let people_open = state
         .people
@@ -550,7 +574,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Room) -> Vec<Roo
                 .fill(theme::SIDEBAR)
                 .inner_margin(egui::Margin::same(8)),
         )
-        .show(ui, |ui| actions.extend(sidebar(ui, state)));
+        .show(ui, |ui| actions.extend(sidebar(ui, state, account)));
     egui::Panel::top(shell::HEADER_ID)
         .resizable(false)
         .exact_size(shell::HEADER_HEIGHT)
@@ -579,8 +603,12 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Room) -> Vec<Roo
 }
 
 /// Сайдбар в состоянии «в комнате» (5.3): строка комнаты активна, индикаторы комнаты, все,
-/// кто в ней, включая пользователя.
-fn sidebar(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
+/// кто в ней, включая пользователя; низ — строка пользователя по учётной записи (Р14)
+/// со строкой статуса «В комнате <комната>» или красным «Микрофон выключен» (У5 5.4).
+fn sidebar(ui: &mut egui::Ui, state: &mut Room, account: &Account) -> Vec<RoomAction> {
+    // Состояние микрофона для строки статуса — кнопки, как у панели управления: его
+    // ведёт сессия и оптимистичный клик, список участников его не задаёт.
+    let status = shell::StatusLine::in_room(microphone_on(state));
     let Room {
         server_name,
         info,
@@ -588,7 +616,6 @@ fn sidebar(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
         sharing,
         recording,
         recorders,
-        user_name,
         chrome,
         ..
     } = state;
@@ -598,7 +625,6 @@ fn sidebar(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
         screen_on: participants.iter().any(|row| row.screen_on) || matches!(sharing, Sharing::Active(_)),
         recording: recording_active(recording) || !recorders.is_empty(),
     };
-    let status = shell::StatusLine::in_room(participants.iter().any(|row| row.is_self && row.microphone_on));
     shell::show_sidebar(
         ui,
         shell::Server {
@@ -608,16 +634,16 @@ fn sidebar(ui: &mut egui::Ui, state: &mut Room) -> Vec<RoomAction> {
         &occupants,
         flags,
         status,
-        user_name,
+        account,
         chrome,
     )
     .into_iter()
     .filter_map(|action| match action {
         // Пользователь уже в комнате: клик по её строке ничего не меняет.
         ShellAction::RoomRow => None,
-        ShellAction::ExitServer => Some(RoomAction::ExitServer),
-        ShellAction::SaveName(name) => Some(RoomAction::SaveName(name)),
-        ShellAction::CancelName => Some(RoomAction::CancelName),
+        ShellAction::ToServers => Some(RoomAction::ToServers),
+        ShellAction::LeaveServer => Some(RoomAction::LeaveServer),
+        ShellAction::User(user) => Some(RoomAction::User(user)),
     })
     .collect()
 }
@@ -935,6 +961,7 @@ fn tiles_area(ui: &mut egui::Ui, state: &Room, area: egui::Rect, actions: &mut V
         &state.sharing,
         recording_active(&state.recording),
         &state.recorders,
+        &state.display_name,
     );
     if tiles.is_empty() {
         // Комната без участников — не тёмный прямоугольник: подпись по центру, как в лобби.

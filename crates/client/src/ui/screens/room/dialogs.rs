@@ -50,14 +50,18 @@ pub fn level_caption(microphone_on: bool) -> &'static str {
 pub enum ExitQuestion {
     /// «Выйти»: комната → лобби.
     LeaveRoom,
-    /// «Выйти с сервера» в меню: комната → «Ваши серверы» (решение 11).
+    /// «К серверам» в меню: комната → «Ваши серверы» (решение 11).
+    ToServers,
+    /// «Покинуть сервер» в меню: комната → лобби → удаление из состава (Р16).
     LeaveServer,
+    /// «Выйти из учётной записи» в поповере: комната → «Вход» (Р16).
+    SignOut,
     /// Закрытие окна (MVP 7.5).
     CloseWindow,
 }
 
 impl ExitQuestion {
-    /// Текст вопроса — один на все три случая (решение 21), поэтому без `self`.
+    /// Текст вопроса — один на все случаи (решение 21), поэтому без `self`.
     #[must_use]
     pub fn ask() -> &'static str {
         "Остановить запись и выйти из комнаты?"
@@ -68,7 +72,7 @@ impl ExitQuestion {
     pub fn confirm(self) -> &'static str {
         match self {
             Self::CloseWindow => "Остановить запись и выйти",
-            Self::LeaveRoom | Self::LeaveServer => "Выйти",
+            Self::LeaveRoom | Self::ToServers | Self::LeaveServer | Self::SignOut => "Выйти",
         }
     }
 }
@@ -189,7 +193,7 @@ pub fn show_devices(anchor: &egui::Response, open: &mut bool, devices: Devices<'
 pub fn show_exit_question(ctx: &egui::Context, question: ExitQuestion) -> Option<bool> {
     let mut answer = None;
     let response = egui::Modal::new(egui::Id::unique("room-exit-question")).show(ctx, |ui| {
-        // «Узкий» диалог: 460 px, как у вопроса «Забыть сервер»; кнопки — «Отмена» и
+        // «Узкий» диалог: 460 px, как у вопроса о выходе; кнопки — «Отмена» и
         // подтверждающая (основная).
         ui.set_min_width(460.0);
         ui.label(egui::RichText::new(ExitQuestion::ask()).font(egui::FontId::new(18.0, theme::heavy_family())));

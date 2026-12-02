@@ -8,15 +8,16 @@ use tokio::sync::mpsc;
 
 use kiotalk_core::{APP_NAME, settings::Settings};
 
-use crate::api::{ApiError, Created, ServerInfo};
+use crate::api::{self, Account, ApiError, Member, RoomMember, ServerBrief, ServerInfo};
 use crate::audio::devices::{DeviceChoice, LobbyAudio};
-use crate::compat::Link;
 use crate::session::{RecordingState, SessionCommand, UiEvent};
-use crate::ui::screens::connect::Connect;
+use crate::ui::screens::leave_ask::LeaveAsk;
 use crate::ui::screens::lobby::Lobby;
+use crate::ui::screens::login::Login;
+use crate::ui::screens::profile::Profile;
 use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::{Room, RoomMedia};
-use crate::ui::screens::servers::{Servers, Status};
+use crate::ui::screens::servers::Servers;
 use crate::ui::toasts::Toasts;
 
 pub(crate) mod actions;
@@ -75,10 +76,56 @@ enum AudioAction {
     RetryLater,
 }
 
-/// Ответ опроса лобби: список участников комнаты.
-struct ParticipantsOutcome {
-    room_id: String,
-    result: Result<Vec<crate::api::ApiParticipant>, ApiError>,
+/// Ответ сервиса на запрос окна (Р8–Р10): один канал `api_tx`/`api_rx` вместо
+/// отдельных каналов каждого запроса.
+#[derive(Debug)]
+enum ApiOutcome {
+    /// Ответ на «Войти» и на авто-перелогин после смены пароля (чей это ответ,
+    /// различает `pending_relogin`). `base` — адрес, куда ушёл запрос: токен
+    /// сохраняется с ним, а не с полем экрана, которое редактируется, пока идёт
+    /// «Подключаемся…» (Р9).
+    Login {
+        base: String,
+        result: Result<api::Login, ApiError>,
+    },
+    /// Ответ молчаливой проверки `/api/me` при запуске и на «Повторить».
+    Me(Result<Account, ApiError>),
+    /// Ответ списка «Ваших серверов».
+    Servers(Result<Vec<ServerBrief>, ApiError>),
+    /// Ответ на открытие сервера: `server` — чей запрос был (поздний ответ чужого
+    /// клика открытый сервер не трогает, потеря доступа применяется к своему).
+    View {
+        server: String,
+        result: Result<ServerInfo, ApiError>,
+    },
+    /// Ответ опроса «кто в комнате».
+    RoomPoll {
+        server: String,
+        result: Result<Vec<RoomMember>, ApiError>,
+    },
+    /// Ответ смены отображаемого имени (Р15).
+    Name(Result<Account, ApiError>),
+    /// Ответ смены пароля (Р15): `new` — пароль для авто-перелогина, сервис отзывает
+    /// все сессии учётки.
+    Password { new: String, result: Result<(), ApiError> },
+    /// Ответ на покидание сервера (Р16): `server` — чей запрос был.
+    Leave {
+        server: String,
+        result: Result<(), ApiError>,
+    },
+}
+
+/// Уходящее действие из комнаты (Р16): намерение, исполнение которого отложено до
+/// конца встречи (`UiEvent::Left`) — встреча закрывается существующей командой
+/// `SessionCommand::Leave`, и только после её конца окно переходит дальше.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingLeave {
+    /// «К серверам»: комната → «Ваши серверы».
+    ToServers,
+    /// «Покинуть сервер»: комната → лобби → удаление из состава.
+    LeaveServer,
+    /// «Выйти из учётной записи»: комната → «Вход», logout фоном.
+    SignOut,
 }
 
 #[expect(
@@ -86,16 +133,22 @@ struct ParticipantsOutcome {
     reason = "машина состояний экрана: вариант — экран целиком со своим состоянием, бокчить ради выравнивания размера нет смысла"
 )]
 enum Screen {
+    /// «Вход»: без токена — первый запуск или сессия кончилась.
+    Login(Login),
+    /// «Ваши серверы»: список с сервиса.
     Servers(Servers),
-    Connect(Connect),
-    /// Сервис признал ссылку: лобби, из него — вход в комнату.
+    /// Сервис ответил на открытие: лобби, из него — вход в комнату.
     Server(ServerState),
 }
 
-/// Состояние открытого сервера: ссылка, сведения сервиса и что на экране — лобби или комната.
+/// Состояние открытого сервера: идентификатор, имя, постоянный состав и что на
+/// экране — лобби или комната.
 struct ServerState {
-    link: Link,
-    info: ServerInfo,
+    id: String,
+    name: String,
+    /// Состав из ответа на открытие (Р11): лобби строится с ним и после комнаты —
+    /// пока сервер не закрыт, список постоянный.
+    members: Vec<Member>,
     view: ServerView,
 }
 
@@ -128,20 +181,34 @@ pub struct App {
     question: Option<ExitQuestion>,
     tx: mpsc::UnboundedSender<UiEvent>,
     rx: mpsc::UnboundedReceiver<UiEvent>,
-    /// Ответы опроса лобби.
-    participants_tx: mpsc::UnboundedSender<ParticipantsOutcome>,
-    participants_rx: mpsc::UnboundedReceiver<ParticipantsOutcome>,
-    /// Ответы сервиса на создание сервера.
-    created_tx: mpsc::UnboundedSender<Result<Created, ApiError>>,
-    created_rx: mpsc::UnboundedReceiver<Result<Created, ApiError>>,
+    /// Ответы сервиса на запросы машины экранов (`ApiOutcome`).
+    api_tx: mpsc::UnboundedSender<ApiOutcome>,
+    api_rx: mpsc::UnboundedReceiver<ApiOutcome>,
     /// Канал команд текущей сессии; `None`, пока встречи нет.
     commands: Option<mpsc::UnboundedSender<SessionCommand>>,
     settings: Settings,
     settings_path: PathBuf,
+    /// Учётная запись сессии: приходит с входом или молчаливой проверкой `/api/me`.
+    /// Пока её нет, строки пользователя не на чём рисовать (Р8).
+    account: Option<Account>,
+    /// Открыт диалог «Профиль» (Р15): живёт поверх любого экрана, как вопрос о выходе.
+    profile: Option<Profile>,
+    /// Идёт авто-перелогин после смены пароля (Р15): следующий `ApiOutcome::Login` —
+    /// его ответ, экрану «Вход» он не принадлежит.
+    pending_relogin: bool,
+    /// Уходящее действие из комнаты (Р16): намерение ждёт конца встречи; в лобби —
+    /// намерение под открытым подтверждением «Покинуть сервер?».
+    pending: Option<PendingLeave>,
+    /// Открыт диалог «Покинуть сервер?» (У5 5.6): живёт поверх экрана сервера, как
+    /// вопрос о выходе.
+    leave_ask: Option<LeaveAsk>,
+    /// Сессия учётной записи кончилась во время встречи (401, Р16): после `Left` —
+    /// принудительный выход без сообщений.
+    forced_sign_out: bool,
+    /// Последний список серверов с сервиса в порядке привычки (последний открытый
+    /// первый): «К серверам» показывает его сразу, без сети (Р10).
+    known_servers: Vec<ServerBrief>,
     screen: Screen,
-    /// Состояние экрана «Добавить сервер» между посещениями: «Назад» и повторное
-    /// «Добавить сервер» сохраняют уже введённое (зонтик, шаг 2, п. 4).
-    connect: Option<Connect>,
     /// Выбор устройств: селекты лобби и комнаты пишут его, вход в комнату применяет
     /// к сессии. Живёт до закрытия приложения и в `config.toml` не пишется (решение 10).
     choice: DeviceChoice,
@@ -190,8 +257,7 @@ impl App {
             .build()
             .expect("не удалось запустить tokio");
         let (tx, rx) = mpsc::unbounded_channel();
-        let (participants_tx, participants_rx) = mpsc::unbounded_channel();
-        let (created_tx, created_rx) = mpsc::unbounded_channel();
+        let (api_tx, api_rx) = mpsc::unbounded_channel();
 
         let settings_path = user_config_path();
         let (settings, settings_error) = match Settings::load(&settings_path) {
@@ -205,15 +271,19 @@ impl App {
             question: None,
             tx,
             rx,
-            participants_tx,
-            participants_rx,
-            created_tx,
-            created_rx,
+            api_tx,
+            api_rx,
             commands: None,
             settings,
             settings_path,
-            screen: Screen::Servers(Servers::default()),
-            connect: None,
+            account: None,
+            profile: None,
+            pending_relogin: false,
+            pending: None,
+            leave_ask: None,
+            forced_sign_out: false,
+            known_servers: Vec::new(),
+            screen: Screen::Login(Login::default()),
             choice: DeviceChoice::default(),
             shared_audio: None,
             audio_retry: AudioRetry {
@@ -247,16 +317,19 @@ impl App {
         self.rt.as_ref().expect("runtime жив, пока живо приложение")
     }
 
-    /// Запуск (8.4, решение 3): пустой список — «Ваши серверы»; с серверами — честный
-    /// статус «вход по ссылке выключен» (спека У2, раздел 7): сеть при запуске не
-    /// трогается вовсе, открытие сервера вернётся с У6 (учётные записи).
+    /// Запуск (Р8): без токена — «Вход» с предзаполненным адресом; с токеном — «Ваши
+    /// серверы» со строкой загрузки и молчаливая проверка `/api/me` (список придёт
+    /// следом; 401 молча стирает токен, сетевой сбой оставляет «Повторить»).
     fn launch(&mut self) {
-        self.screen = Screen::Servers(Servers::default());
-        if !self.settings.servers.is_empty()
-            && let Screen::Servers(servers) = &mut self.screen
-        {
-            servers.status = Status::Disabled;
+        if self.settings.session_token.is_empty() {
+            self.screen = Screen::Login(Login {
+                service_url: self.settings.service_url.clone(),
+                ..Login::default()
+            });
+            return;
         }
+        self.screen = Screen::Servers(Servers::default());
+        self.request_me();
     }
 
     /// Идёт ли запись прямо сейчас: её нельзя оборвать закрытием окна без вопроса.
@@ -294,7 +367,7 @@ impl App {
                 ServerView::Lobby(lobby) => lobby.audio.as_ref().is_some_and(LobbyAudio::needs_audio),
                 ServerView::Room(_) => false,
             },
-            Screen::Servers(_) | Screen::Connect(_) => false,
+            Screen::Servers(_) | Screen::Login(_) => false,
         };
         if !lobby_needs_audio {
             return AudioAction::RetryLater;

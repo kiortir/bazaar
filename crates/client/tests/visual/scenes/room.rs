@@ -1,7 +1,7 @@
 //! Сцены комнаты (спека, раздел 6): плитки, выключенный микрофон, показ экрана,
 //! пикер «Что показать» и диалоги комнаты.
-use crate::scenes::Scene;
-use kiotalk_client::api::RoomInfo;
+use crate::scenes::{Scene, Settle};
+use kiotalk_client::api::{Account, RoomInfo};
 use kiotalk_client::session::{Device, ParticipantRow};
 use kiotalk_client::share::capture::{CaptureKind, CaptureTarget};
 use kiotalk_client::ui::screens::room::dialogs::{self, Devices, ExitQuestion};
@@ -42,6 +42,17 @@ fn anna() -> ParticipantRow {
     }
 }
 
+/// Учётная запись пользователя — копия фикстур тестов окна (`testkit::account`):
+/// сайдбар комнаты рисует по ней строку пользователя (Р14).
+fn account() -> Account {
+    Account {
+        id: "me-id".into(),
+        username: "dima".into(),
+        display_name: "Дима".into(),
+        is_admin: false,
+    }
+}
+
 /// Комната по умолчанию — копия хелпера `room()` из `mod tests` экрана
 /// (названа `room_state`, потому что имя `room` занято модулем экрана).
 fn room_state() -> Room {
@@ -73,7 +84,7 @@ fn load_screen(state: &mut Room) {
 /// эталонным становится устоявшийся кадр, как того ждут тесты экрана.
 fn draw_room(ui: &mut egui::Ui, state: &mut Room, warmup: &mut bool) {
     let ctx = ui.ctx().clone();
-    let _ = room::show(ui, &ctx, state);
+    let _ = room::show(ui, &ctx, state, &account());
     if *warmup {
         *warmup = false;
         ctx.request_repaint();
@@ -166,7 +177,7 @@ fn window() -> CaptureTarget {
 /// разделами, «Показывать» недоступна, пока источник не выбран.
 // «почему»: состояние с открытым диалогом вынесено из замыкания: первый кадр
 // модала — sizing-pass, по-настоящему диалог рисует следующий кадр; `run`
-// харнесса дожидается его сам (как у `connect_create_screen`). Список
+// харнесса дожидается его сам. Список
 // открывается тем же путём, что в тестах пикера (`open` + `listed`), без
 // живого захвата (§5).
 fn room_source_picker_open_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
@@ -238,36 +249,43 @@ pub fn inventory() -> Vec<Scene> {
         Scene {
             name: "room_with_participants",
             ui: room_with_participants_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
         Scene {
             name: "room_mic_muted",
             ui: room_mic_muted_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
         Scene {
             name: "room_screen_share_active",
             ui: room_screen_share_active_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
         Scene {
             name: "room_screen_zoomed",
             ui: room_screen_zoomed_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
         Scene {
             name: "room_source_picker_open",
             ui: room_source_picker_open_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
         Scene {
             name: "room_devices_dialog",
             ui: room_devices_dialog_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
         Scene {
             name: "room_exit_question",
             ui: room_exit_question_ui,
+            settle: Settle::Run,
             allowed_overlaps: &[],
         },
     ]

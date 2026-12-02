@@ -25,7 +25,6 @@ use livekit::prelude::PlatformAudio;
 use tokio::sync::mpsc;
 
 use crate::api;
-use crate::compat::Link;
 use crate::share::capture::{CaptureKind, CaptureTarget};
 use crate::share::cursor::CursorState;
 use crate::share::view::{LatestFrame, ScreenTarget};
@@ -69,6 +68,10 @@ const SUBSCRIPTION_SPACING: Duration = Duration::from_secs(1);
 /// Ритм опроса тапа своего микрофона: индикатор уровня живой, около 20 раз в секунду.
 const LEVEL_TICK: Duration = Duration::from_millis(50);
 const CONNECTION_LOST: &str = "Связь с комнатой потеряна";
+/// Вытеснение: тот же человек вошёл в комнату с другого места, прежнее подключение
+/// сервер закрыл (Р13). Это штатный сценарий, а не авария — называем его прямо,
+/// чтобы второй вход не выглядел потерей связи.
+const DUPLICATE_IDENTITY_NOTICE: &str = "Вы вошли с другого места";
 /// Вывод не переключился: платформенного аудио нет.
 const AUDIO_UNAVAILABLE: &str = "аудиоустройства недоступны";
 /// Показ остановился сам: показываемый монитор или окно исчезли (раздел 8).
@@ -77,17 +80,22 @@ const SOURCE_GONE_NOTICE: &str = "Показ остановлен: источн�
 /// Состояние соединения, которое окно показывает сразу после входа.
 pub(crate) const CONNECTION_CONNECTED: &str = "Подключено";
 
-/// Сервер и комната kiotalk, в которые входит участник. Всё, что окно знает о комнате,
-/// приходит из сведений о сервере, а не из `LiveKit`.
+/// Цель входа в комнату: контекст сессии учётной записи и адресуемая комната. Всё, что
+/// окно знает о комнате, приходит из сведений о сервере, а не из `LiveKit`; личность и
+/// имя участника в комнате ставит сервис в токене связи — окно их не выбирает.
 #[derive(Clone, Debug)]
 pub struct Target {
-    /// Ссылка на сервер: по её секрету сервис ссылок узнаёт участника.
-    pub link: Link,
-    /// Имя сервера: по нему называется папка записи.
-    pub server_name: String,
-    /// Идентификатор комнаты в сервисе ссылок и имя, каким его знает пользователь.
+    /// Адрес сервиса: токен связи спрашивается у него по сессии.
+    pub service_url: String,
+    /// Токен сессии учётной записи: личность участника — сессия в заголовке.
+    pub session_token: String,
+    /// Идентификатор сервера и комнаты в сервисе; имя сервера — как его знает
+    /// пользователь (по нему называется папка записи), имя комнаты — как его
+    /// показывает окно.
+    pub server_id: String,
     pub room_id: String,
     pub room_name: String,
+    pub server_name: String,
 }
 
 pub struct JoinParams {
@@ -200,29 +208,34 @@ pub struct ParticipantRow {
     pub screen_codec: String,
 }
 
-/// Отказ входа в комнату (спека сервера 8.6): почему не пустило и стоит ли повторять.
+/// Отказ входа в комнату (8.6, Р12): почему не пустило и стоит ли повторять.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JoinError {
-    /// Секрета ссылки нет в базе сервиса: ссылкой повторять нечего.
-    InvalidLink,
+    /// Права на связь нет (состава нет, 403) или сервера и комнаты нет (404): та же
+    /// потеря доступа, что 403 на любом запросе сервера, — повторять нечего.
+    Forbidden,
     /// Сеть, таймаут или 5xx: сервис не ответил.
     Unavailable,
     /// Рукопожатие с сервером `LiveKit` не прошло; в значении — причина.
     Handshake(String),
-    /// Код ответа сервиса, который клиент не разбирает.
-    Status(u16),
+    /// Сессия учётной записи кончилась (401 у токена связи): принудительный выход
+    /// (Р16), а не отказ входа.
+    Unauthorized,
 }
 
 impl JoinError {
-    /// Переводит отказ сервиса ссылок в отказ входа: текст и «Повторить» наследуются.
+    /// Переводит отказ сервиса в отказ входа: текст и «Повторить» наследуются.
     fn from_api(error: api::ApiError) -> Self {
         match error {
-            api::ApiError::InvalidLink => Self::InvalidLink,
-            api::ApiError::ServerUnavailable => Self::Unavailable,
-            api::ApiError::UnexpectedStatus(code) => Self::Status(code),
-            // Создание сервера к входу отношения не имеет: `fetch_token` так не отказывает.
-            api::ApiError::BadOrganizerSecret => Self::Handshake(error.text()),
+            api::ApiError::Forbidden => Self::Forbidden,
+            api::ApiError::Unavailable => Self::Unavailable,
             api::ApiError::BadResponse => Self::Handshake("сервис вернул нечитаемый ответ".to_string()),
+            // 401 у токена связи: сессия учётной записи кончилась, пока было открыто
+            // лобби, — тот же принудительный выход, что 401 на любом запросе (Р16).
+            api::ApiError::Unauthorized => Self::Unauthorized,
+            // До токена связи не доходят: `BadCredentials` — только «Войти», `Rejected` —
+            // правки данных профиля.
+            api::ApiError::BadCredentials | api::ApiError::Rejected => Self::Handshake(error.text()),
         }
     }
 
@@ -231,16 +244,18 @@ impl JoinError {
     pub fn text(&self) -> String {
         match self {
             Self::Unavailable => "Сервер недоступен".to_string(),
-            Self::InvalidLink => "Ссылка неверна. Попросите её у участников сервера.".to_string(),
+            Self::Forbidden => "Доступа к этому серверу нет".to_string(),
             Self::Handshake(cause) => format!("Не удалось войти в комнату: {cause}"),
-            Self::Status(code) => format!("Сервер вернул ошибку {code}"),
+            // Не показывается: 401 уводит на «Вход» молча, как любой 401 (Р16).
+            Self::Unauthorized => api::ApiError::Unauthorized.text(),
         }
     }
 
-    /// «Повторить» показывается у всех отказов, кроме неверной ссылки: по ней повторять нечего.
+    /// «Повторить» показывается у всех отказов, кроме потери доступа и кончившейся
+    /// сессии: по ним повторять нечего — право решает сервис, сессию — вход.
     #[must_use]
     pub fn retryable(&self) -> bool {
-        !matches!(self, Self::InvalidLink)
+        !matches!(self, Self::Forbidden | Self::Unauthorized)
     }
 }
 
@@ -319,13 +334,14 @@ pub enum UiEvent {
     },
 }
 
-/// Берёт токен у сервиса по секрету ссылки и проводит встречу. Всё в одной tokio-задаче.
-/// `audio` — общее платформенное аудио приложения (`App::shared_audio`): сессия пользуется
-/// им по `Arc` и не роняет — teardown инстанса отключает аудиоподсистему целиком.
-/// `session` — номер встречи: конечные события (`Left`, `JoinFailed`) несут его, чтобы
-/// окно отбрасывало запоздалые концы прежней встречи.
-/// `warm` — тёплый тракт из лобби; при отказе входа он роняется вместе с задачей — лобби
-/// после отказа строит свой тракт заново.
+/// Берёт у сервиса токен связи по сессии учётной записи и проводит встречу. Всё в одной
+/// tokio-задаче. Личность и имя участника в `LiveKit` ставит сервис в токене связи —
+/// окно их не выбирает. `audio` — общее платформенное аудио приложения
+/// (`App::shared_audio`): сессия пользуется им по `Arc` и не роняет — teardown инстанса
+/// отключает аудиоподсистему целиком. `session` — номер встречи: конечные события
+/// (`Left`, `JoinFailed`) несут его, чтобы окно отбрасывало запоздалые концы прежней
+/// встречи. `warm` — тёплый тракт из лобби; при отказе входа он роняется вместе с
+/// задачей — лобби после отказа строит свой тракт заново.
 #[expect(
     clippy::too_many_arguments,
     reason = "стартовая задача сессии собирает разрозненные параметры запуска; сворачивать их в struct — отдельный шаг"
@@ -333,7 +349,6 @@ pub enum UiEvent {
 #[must_use]
 pub fn spawn(
     target: Target,
-    name: String,
     microphone_on: bool,
     enhanced_noise_suppression_on: bool,
     warm: Option<WarmMic>,
@@ -358,8 +373,17 @@ pub fn spawn(
             let _ = tx.send(UiEvent::JoinFailed { error, session });
         };
 
-        let (link, room_id) = (target.link.clone(), target.room_id.clone());
-        let request = tokio::task::spawn_blocking(move || api::fetch_token(&link, &room_id, &name));
+        // Токен связи — блокирующий ureq: только под `spawn_blocking`. Контекст цели
+        // клонируется: задача запроса обязана владеть своими данными (`'static`), а цель
+        // ещё нужна живой после ответа — с ней открывается встреча.
+        let (service_url, session_token, server_id, room_id) = (
+            target.service_url.clone(),
+            target.session_token.clone(),
+            target.server_id.clone(),
+            target.room_id.clone(),
+        );
+        let request =
+            tokio::task::spawn_blocking(move || api::room_token(&service_url, &session_token, &server_id, &room_id));
         let fetched = match request.await {
             Ok(Ok(fetched)) => fetched,
             Ok(Err(error)) => return failed(JoinError::from_api(error)),

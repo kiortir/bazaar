@@ -38,9 +38,9 @@ use crate::share::view::{PreviewSink, Viewer, Watch};
 
 use super::{
     ANNOUNCE, ANNOUNCE_FLUSH, AUDIO_UNAVAILABLE, CHOICE_GRACE, CLOSE_TIMEOUT, CONNECTION_CONNECTED, CONNECTION_LOST,
-    CURSOR_REPAINT, DEVICES_REFRESH, Device, JoinParams, LEVEL_TICK, ParticipantRow, RECORD_STOP_TIMEOUT,
-    RecordingState, SHARE_STOP_TIMEOUT, SOURCE_GONE_NOTICE, SOURCES_TIMEOUT, SOURCES_TIMEOUT_NOTICE, SessionCommand,
-    SessionSink, Sharing, Target, UiEvent, WATCH_STALL, WarmMic,
+    CURSOR_REPAINT, DEVICES_REFRESH, DUPLICATE_IDENTITY_NOTICE, Device, JoinParams, LEVEL_TICK, ParticipantRow,
+    RECORD_STOP_TIMEOUT, RecordingState, SHARE_STOP_TIMEOUT, SOURCE_GONE_NOTICE, SOURCES_TIMEOUT,
+    SOURCES_TIMEOUT_NOTICE, SessionCommand, SessionSink, Sharing, Target, UiEvent, WATCH_STALL, WarmMic,
 };
 
 /// Так часто список участников сверяется со снимком комнаты: расхождение с истиной живёт
@@ -1382,13 +1382,18 @@ fn snapshot_present(room: &Room) -> Vec<ParticipantSnapshot> {
 pub(crate) enum End {
     /// Участник вышел сам.
     Left,
-    /// Соединение оборвалось и не восстановилось; в значении — сообщение для окна.
+    /// Встреча кончилась не выходом участника: обрыв связи, вытеснение другим входом
+    /// с того же места; в значении — сообщение для окна.
     Lost(String),
 }
 
 pub(crate) fn disconnected_end(reason: DisconnectReason) -> End {
-    if reason == DisconnectReason::ClientInitiated {
-        return End::Left;
+    match reason {
+        DisconnectReason::ClientInitiated => return End::Left,
+        // Вытеснение: тот же человек вошёл в комнату с другого места (Р13) —
+        // не обрыв связи, и причина называется прямо.
+        DisconnectReason::DuplicateIdentity => return End::Lost(DUPLICATE_IDENTITY_NOTICE.to_string()),
+        _ => {}
     }
     // Всё остальное — не по воле участника: обрыв сети, закрытие или удаление комнаты LiveKit,
     // например после перезапуска сервера. Комната kiotalk вечная, для участника это один обрыв.

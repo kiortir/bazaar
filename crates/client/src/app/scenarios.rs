@@ -1,20 +1,23 @@
 //! Сценарии сквозной приёмки автомата окна (OW-5): цепочки «вход → отказ → показ →
 //! запись → выход» на синтетических `UiEvent`, без сервера и Docker (спека
 //! 2026-11-28). Юнит-тесты `tests.rs` проверяют отдельные переходы; здесь — склейка
-//! и команды, ушедшие в сессию. Сеть не трогается: задачи сессии на
+//! и команды, ушедшие в сессию. Вход и открытие сервера — через инъекцию исходов
+//! (`ApiOutcome`): настоящая машина, сеть не трогается. Задачи сессии на
 //! `current_thread`-runtime не прокручиваются (conventions §5).
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::testkit::{app_in_lobby, participants};
+use super::testkit::{SERVER_ID, app_in_lobby, open_server, participants, shtab, signed_in};
 use super::*;
 use crate::session::JoinError;
 use crate::session::Sharing;
 use crate::share::capture::{CaptureKind, CaptureTarget};
+use crate::ui::screens::leave_ask::LeaveAsk;
 use crate::ui::screens::lobby::LobbyAction;
 use crate::ui::screens::room::RoomAction;
 use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::pickers::Picker;
+use crate::ui::screens::servers::ServersStatus;
 
 /// Микрофон, который сценарии выбирают в лобби: настоящий путь «действие лобби →
 /// `choice` → сессия». Тракт в лобби не стартует, генератор кадров не нужен.
@@ -81,9 +84,10 @@ fn start_recording(app: &mut App, folder: &Path) {
 
 #[test]
 fn enter_server_join_room_leave_and_rejoin() {
-    // Вход по ссылке выключен (спека У2, раздел 7): лобби собирается testkit напрямую,
-    // как в тестах лобби и комнаты; смысл сценария — сессия: вход, выход, повторный вход.
-    let mut app = app_in_lobby();
+    // Вход в систему и список — инъекцией исходов (`signed_in`); открытие сервера —
+    // настоящим путём машины: клик по строке, ответ сервиса — лобби.
+    let mut app = signed_in(&[shtab()]);
+    open_server(&mut app, &shtab());
     assert!(
         matches!(
             app.screen,
@@ -92,8 +96,17 @@ fn enter_server_join_room_leave_and_rejoin() {
                 ..
             })
         ),
-        "сервер признан — лобби открыто"
+        "сервер признан сервисом — лобби открыто"
     );
+    assert_eq!(app.settings.servers, [SERVER_ID], "открытый сервер поднят в порядке");
+    let Screen::Server(state) = &app.screen else {
+        panic!("сервер открыт")
+    };
+    let ServerView::Lobby(lobby) = &state.view else {
+        panic!("лобби открыто")
+    };
+    assert_eq!(lobby.room.id, "default", "комната — из ответа сервиса");
+    assert_eq!(lobby.members.len(), 2, "состав — из ответа сервиса");
 
     // Выбор микрофона в лобби: доходит до сессии через `choice` при входе.
     select_microphone(&mut app);
@@ -394,16 +407,19 @@ fn recording_exit_asks_and_closes_after_left() {
     assert!(lobby.exit_notice.is_none());
 }
 
+/// «К серверам» из комнаты при записи — тот же вопрос о выходе (решение 11); после
+/// подтверждения встреча закрывается (Р16), и на конец встречи открывается «Ваши
+/// серверы» с последним списком.
 #[test]
-fn leave_server_from_room_asks_while_recording() {
+fn to_servers_from_room_asks_while_recording() {
     let mut app = app_in_lobby();
     let mut rx = join(&mut app);
     start_recording(&mut app, &PathBuf::from("C:/Записи/встреча"));
     drain(&mut rx); // команда записи учтена; дальше интересен только выход
 
-    // «Выйти с сервера» при записи: тот же вопрос о выходе (решение 11).
-    app.handle_room_action(RoomAction::ExitServer);
-    assert_eq!(app.question, Some(ExitQuestion::LeaveServer));
+    // «К серверам» при записи: сначала вопрос.
+    app.handle_room_action(RoomAction::ToServers);
+    assert_eq!(app.question, Some(ExitQuestion::ToServers));
     assert!(app.room_view().is_some(), "вопрос открыт — комната ещё жива");
 
     // «Отмена»: всё живо.
@@ -411,13 +427,109 @@ fn leave_server_from_room_asks_while_recording() {
     assert_eq!(app.question, None);
     assert!(app.room_view().is_some());
 
-    // Подтверждение: встреча и сервер закрываются разом.
-    app.handle_room_action(RoomAction::ExitServer);
+    // Подтверждение: встреча закрывается, намерение ждёт конца встречи (Р16).
+    app.handle_room_action(RoomAction::ToServers);
     app.answer_exit(true);
-    assert!(
-        matches!(app.screen, Screen::Servers(_)),
-        "сервер закрыт — экран «Ваши серверы»"
+    assert_eq!(app.pending, Some(PendingLeave::ToServers));
+    assert!(app.room_view().is_some(), "встреча закрывается прежде перехода");
+    assert_eq!(drain(&mut rx), vec![SessionCommand::Leave]);
+
+    // Конец встречи исполняет намерение: «Ваши серверы» с последним списком.
+    feed(
+        &mut app,
+        UiEvent::Left {
+            notice: String::new(),
+            session: 1,
+        },
     );
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("сервер закрыт — экран «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Ready, "список показан сразу, без сети");
+    assert_eq!(servers.list, [shtab()], "состав сохраняется");
     assert!(app.commands.is_none(), "канал встречи брошен");
+}
+
+/// «Покинуть сервер» из комнаты при записи (Р16, поправка ревью): пункт меню сразу
+/// открывает подтверждение (У5 5.6), после него — существующий вопрос о записи, и на
+/// конец встречи лобби открывается вместе с запросом покидания.
+#[test]
+fn leave_server_from_room_asks_while_recording() {
+    let mut app = app_in_lobby();
+    let mut rx = join(&mut app);
+    start_recording(&mut app, &PathBuf::from("C:/Записи/встреча"));
+    drain(&mut rx); // команда записи учтена; дальше интересен только выход
+
+    // Пункт меню открывает подтверждение покидания, а не вопрос записи.
+    app.handle_room_action(RoomAction::LeaveServer);
+    assert_eq!(
+        app.leave_ask,
+        Some(LeaveAsk {
+            server: "Штаб".into()
+        })
+    );
+    assert_eq!(app.question, None);
     assert_eq!(drain(&mut rx), vec![] as Vec<SessionCommand>);
+
+    // «Отмена»: всё живо, ничего не уходит.
+    app.answer_pending(false);
+    assert_eq!(app.leave_ask, None);
+    assert_eq!(app.pending, None);
+    assert_eq!(drain(&mut rx), vec![] as Vec<SessionCommand>);
+
+    // Подтверждение покидания: при записи — сначала существующий вопрос о записи.
+    app.handle_room_action(RoomAction::LeaveServer);
+    app.answer_pending(true);
+    assert_eq!(app.leave_ask, None, "диалог закрыт");
+    assert_eq!(app.question, Some(ExitQuestion::LeaveServer));
+    assert!(app.room_view().is_some(), "вопрос записи открыт — комната ещё жива");
+
+    // «Отмена» вопроса записи: покидание снято целиком.
+    app.answer_exit(false);
+    assert_eq!(app.question, None);
+    assert_eq!(app.pending, None);
+    assert_eq!(drain(&mut rx), vec![] as Vec<SessionCommand>);
+
+    // Подтверждение вопроса записи: встреча закрывается, намерение ждёт конца встречи.
+    app.handle_room_action(RoomAction::LeaveServer);
+    app.answer_pending(true);
+    app.answer_exit(true);
+    assert_eq!(app.pending, Some(PendingLeave::LeaveServer));
+    assert!(app.room_view().is_some(), "встреча закрывается прежде удаления");
+    assert_eq!(drain(&mut rx), vec![SessionCommand::Leave]);
+
+    // Конец встречи исполняет намерение: лобби того же сервера, удаление в полёте.
+    feed(
+        &mut app,
+        UiEvent::Left {
+            notice: String::new(),
+            session: 1,
+        },
+    );
+    assert!(
+        matches!(
+            app.screen,
+            Screen::Server(ServerState {
+                view: ServerView::Lobby(_),
+                ..
+            })
+        ),
+        "после конца встречи открыто лобби, пока удаление идёт фоном"
+    );
+    assert_eq!(app.pending, None);
+    assert!(app.commands.is_none(), "канал встречи брошен");
+    // Ответ покидания (успех) — «Ваши серверы» с перечитыванием списка.
+    let _ = app.api_tx.send(ApiOutcome::Leave {
+        server: SERVER_ID.to_string(),
+        result: Ok(()),
+    });
+    app.pump_events();
+    let Screen::Servers(servers) = &app.screen else {
+        panic!("после покидания — экран «Ваши серверы»")
+    };
+    assert_eq!(servers.status, ServersStatus::Loading, "список перечитывается");
+    assert!(
+        !app.settings.servers.contains(&SERVER_ID.to_string()),
+        "порядок почищен"
+    );
 }

@@ -1,14 +1,16 @@
-//! Лобби сервера (5.2): участники комнаты, «Присоединиться», устройства и уровень.
+//! Лобби сервера (5.2, У5 5.3): постоянный состав сервера с пометками «в комнате»,
+//! «Присоединиться», устройства и уровень.
 //!
-//! Сети лобби не касается: список участников запрашивает машина состояний окна (задача 10)
-//! по расписанию `Poll`, а экран только сообщает о намерениях пользователя — `LobbyAction`.
+//! Сети лобби не касается: состав и список участников запрашивает машина состояний
+//! окна (задача 10) по расписанию `Poll`, а экран только сообщает о намерениях
+//! пользователя — `LobbyAction`.
 
 use std::time::{Duration, Instant};
 
-use crate::api::{ApiParticipant, RoomInfo};
+use crate::api::{Account, Member, RoomInfo, RoomMember};
 use crate::audio::devices::LobbyAudio;
 use crate::session::JoinError;
-use crate::ui::screens::shell;
+use crate::ui::screens::shell::{self, UserLineAction};
 
 /// Расписание опроса: сразу при открытии лобби и раз в 5 секунд (8.5).
 pub struct Poll {
@@ -51,26 +53,31 @@ pub enum LobbyAction {
     Join,
     /// Клик по строке комнаты в сайдбаре — тот же вход.
     RoomRow,
-    /// «Выйти с сервера» в меню шапки.
-    ExitServer,
+    /// «К серверам» в меню шапки: закрыть сервер, вернуться к списку.
+    ToServers,
+    /// «Покинуть сервер» в меню шапки (Р16): машина спросит подтверждение и удалит
+    /// из состава.
+    LeaveServer,
     /// Выбор микрофона; `None` — системное устройство по умолчанию.
     SelectMicrophone(Option<String>),
     /// Выбор устройства вывода; `None` — системное устройство по умолчанию.
     SelectOutput(Option<String>),
-    /// «Сохранить» в поповере имени; в значении — имя после trim.
-    SaveName(String),
-    /// «Отмена» в поповере имени.
-    CancelName,
+    /// Действие строки пользователя сайдбара: поповер и «Выйти» (Р14).
+    User(UserLineAction),
 }
 
-/// Состояние лобби. `participants` уже отсортированы `api::fetch_participants`.
+/// Состояние лобби. `present` уже отсортирован `api::room_participants`, `members`
+/// приходят с ответом на открытие сервера. Строка пользователя сайдбара рисуется
+/// по учётной записи окна: её передаёт `show` каждый кадр (Р14), в `Lobby` её нет.
 pub struct Lobby {
     pub server_name: String,
     pub room: RoomInfo,
-    /// Имя пользователя: строка пользователя сайдбара и черновик поповера «Имя»
-    /// стартуют с него.
-    pub user_name: String,
-    pub participants: Vec<ApiParticipant>,
+    /// Постоянный состав сервера (Р11): полный список приходит с открытием, основная
+    /// область рисует его с пометками «в комнате» (У5 5.3); `present` дополняет его
+    /// «сейчас в комнате».
+    pub members: Vec<Member>,
+    /// Кто сейчас в комнате — из опроса (8.5): сайдбар и счётчики.
+    pub present: Vec<RoomMember>,
     pub poll: Poll,
     /// Идёт вход в комнату: «Присоединиться» недоступна, рядом спиннер (решение 7).
     pub joining: bool,
@@ -78,22 +85,22 @@ pub struct Lobby {
     pub join_error: Option<JoinError>,
     /// `None` только в тестах: живое лобби всегда держит тракт.
     pub audio: Option<LobbyAudio>,
-    /// Состояние сайдбара между кадрами — меню сервера и черновик имени (`shell::Chrome`).
+    /// Состояние сайдбара между кадрами — меню сервера и поповер пользователя
+    /// (`shell::Chrome`).
     pub chrome: shell::Chrome,
     /// Сообщение после конца встречи (8: «Запись не закрылась при выходе»); `None` — его нет.
     pub exit_notice: Option<String>,
 }
 
 impl Lobby {
-    /// Живое лобби строит машина состояний (задача 10): `Lobby::new(server_name, room,
-    /// audio, user_name)`.
+    /// Живое лобби строит машина состояний: `Lobby::new(server_name, room, members, audio)`.
     #[must_use]
-    pub fn new(server_name: String, room: RoomInfo, audio: LobbyAudio, user_name: String) -> Self {
+    pub fn new(server_name: String, room: RoomInfo, members: Vec<Member>, audio: LobbyAudio) -> Self {
         Self {
             server_name,
             room,
-            user_name,
-            participants: Vec::new(),
+            members,
+            present: Vec::new(),
             poll: Poll::start(Instant::now()),
             joining: false,
             join_error: None,
@@ -113,9 +120,21 @@ const DEVICES_PENDING: &str = "Список устройств обновляе�
 const DEVICES_MISSING: &str = "Устройства не найдены";
 /// Устройство вывода не переключилось: строка под селектами, в значении — причина.
 const OUTPUT_SWITCH_FAILED: &str = "Устройство вывода не переключилось";
+/// Состав сервера (У5 5.3, тексты дословно): заголовок с числом и пометка присутствия.
+const ROSTER: &str = "Состав";
+const IN_ROOM_MARK: &str = "в комнате";
+/// Ширина списка состава (прототип У5 5.3: `min(440px, 100%)`).
+const ROSTER_WIDTH: f32 = 440.0;
+/// Строка состава 44 px, аватар 40 px, промежуток строк 2 px (прототип).
+const ROSTER_ROW: f32 = 44.0;
+const ROSTER_AVATAR: f32 = 40.0;
+const ROSTER_GAP: f32 = 2.0;
+/// Приглушение офлайн-строки (прототип У5 5.3: `.mem.dim { opacity: .45 }`).
+const OFFLINE_OPACITY: f32 = 0.45;
 
-/// Рисует лобби: сайдбар (`shell.rs`), шапку над основной областью и саму основную область.
-pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<LobbyAction> {
+/// Рисует лобби: сайдбар (`shell.rs`), шапку над основной областью и саму основную
+/// область. Сайдбар рисует строку пользователя по учётной записи окна (Р14).
+pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby, account: &Account) -> Vec<LobbyAction> {
     // Контекст сайдбару больше не нужен — поповеры сами читают его из откликов;
     // параметр остаётся, чтобы машина состояний звала экран одинаково.
     let _ = ctx;
@@ -127,16 +146,15 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
         let Lobby {
             server_name,
             room,
-            participants,
-            user_name,
+            present,
             chrome,
             ..
         } = state;
-        let occupants: Vec<shell::Occupant<'_>> = participants.iter().map(shell::Occupant::from).collect();
-        // Индикатор показа на строке комнаты в лобби даёт список участников сервиса (как в шаге 2).
+        let occupants: Vec<shell::Occupant<'_>> = present.iter().map(shell::Occupant::from).collect();
+        // Индикатор показа на строке комнаты в лобби даёт опрос комнаты (как в шаге 2).
         let flags = shell::RoomFlags {
             active: false,
-            screen_on: participants.iter().any(|participant| participant.screen_on),
+            screen_on: present.iter().any(|member| member.screen_on),
             recording: false,
         };
         egui::Panel::left(shell::SIDEBAR_ID)
@@ -156,16 +174,17 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
                     },
                     &occupants,
                     flags,
+                    // Строка статуса (У5 5.4): в лобби пользователь не в комнате.
                     shell::StatusLine::NotInRoom,
-                    user_name,
+                    account,
                     chrome,
                 );
                 // Действия сайдбара — действия лобби; клик по строке комнаты и здесь входит в комнату.
                 actions.extend(shown.into_iter().map(|action| match action {
-                    shell::ShellAction::ExitServer => LobbyAction::ExitServer,
+                    shell::ShellAction::ToServers => LobbyAction::ToServers,
+                    shell::ShellAction::LeaveServer => LobbyAction::LeaveServer,
                     shell::ShellAction::RoomRow => LobbyAction::RoomRow,
-                    shell::ShellAction::SaveName(name) => LobbyAction::SaveName(name),
-                    shell::ShellAction::CancelName => LobbyAction::CancelName,
+                    shell::ShellAction::User(user) => LobbyAction::User(user),
                 }));
             });
     }
@@ -176,7 +195,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0)))
         .show(ui, |ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let count = state.participants.len();
+                let count = state.present.len();
                 let caption = format!(
                     "{} · {} {} в комнате",
                     state.room.name,
@@ -233,15 +252,9 @@ fn main_area(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyAction
     ui.ctx().data_mut(|d| d.insert_temp(height_id, actual_height));
 }
 
-/// Столбец лобби: аватары, имя комнаты, кто в ней, «Присоединиться» и ряд устройств.
+/// Столбец лобби: имя комнаты, кто в ней, «Присоединиться», ряд устройств и постоянный
+/// состав сервера.
 fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyAction>) {
-    // Аватары участников в ряд.
-    ui.horizontal(|ui| {
-        for participant in &state.participants {
-            crate::ui::widgets::avatar(ui, &participant.name, &participant.identity, 48.0);
-        }
-    });
-    ui.add_space(12.0);
     ui.heading(&state.room.name);
     people_line(ui, state);
     ui.add_space(16.0);
@@ -279,18 +292,95 @@ fn column_content(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyA
 
     ui.add_space(16.0);
     device_row(ui, state, actions);
+    roster(ui, state);
+}
+
+/// Состав сервера (У5 5.3): постоянный список под рядом устройств — заголовок
+/// «Состав · N человек» (число — весь состав, не только присутствующие) и строки
+/// по алфавиту отображаемых имён (Р15): у находящихся в комнате зелёная пометка
+/// «в комнате», офлайн-строки приглушены; «(вы)» в составе не ставится — эталон,
+/// кто где, это сайдбар и стенд.
+fn roster(ui: &mut egui::Ui, state: &Lobby) {
+    ui.add_space(10.0);
+    let count = state.members.len();
+    // Столбец лобби центрирует детей по горизонтали, а кнопка и устройства прижаты
+    // к его левой линии; состав — с ними на одной кромке (прототип У5 5.3).
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 0.0),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{ROSTER} · {count} {}",
+                    crate::ui::widgets::plural(count, "человек", "человека", "человек")
+                ))
+                .small()
+                .color(crate::ui::theme::TEXT_SECONDARY),
+            );
+            // Список фиксированной ширины прототипа (`min(440px, 100%)`): строки
+            // прижаты к его левому краю, пометка присутствия — к правому.
+            let width = ROSTER_WIDTH.min(ui.available_width());
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = ROSTER_GAP;
+                    for member in roster_order(&state.members) {
+                        let in_room = state.present.iter().any(|row| row.identity == member.id);
+                        member_row(ui, member, in_room);
+                    }
+                },
+            );
+        },
+    );
+}
+
+/// Состав в порядке отображаемых имён без учёта регистра (Р15): пометка «в комнате»
+/// порядок не меняет.
+fn roster_order(members: &[Member]) -> Vec<&Member> {
+    let mut rows: Vec<&Member> = members.iter().collect();
+    rows.sort_by_key(|member| member.display_name.to_lowercase());
+    rows
+}
+
+/// Строка состава: аватар 40 px с цветом по `Member.id` (Р18), имя 15 px; у находящегося
+/// в комнате — зелёная пометка справа (12 px), офлайн-строка приглушена целиком
+/// (прототип У5 5.3: `.mem.dim { opacity: .45 }`).
+fn member_row(ui: &mut egui::Ui, member: &Member, in_room: bool) {
+    ui.horizontal(|ui| {
+        if !in_room {
+            ui.set_opacity(OFFLINE_OPACITY);
+        }
+        ui.set_min_height(ROSTER_ROW);
+        crate::ui::widgets::avatar(ui, &member.display_name, &member.id, ROSTER_AVATAR);
+        // Промежуток аватар—имя 12 px с межвиджетными 8 (прототип: `gap: 12px`).
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(&member.display_name).size(15.0));
+        if in_room {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Пометка не упирается в край списка — как содержимое строк прототипа
+                // (`padding: 0 10px`).
+                ui.add_space(crate::ui::widgets::ROW_INSET);
+                ui.label(
+                    egui::RichText::new(IN_ROOM_MARK)
+                        .size(12.0)
+                        .color(crate::ui::theme::GREEN),
+                );
+            });
+        }
+    });
 }
 
 /// Строка под именем комнаты: сколько людей и кто показывает экран (7.1) — или P1.
 fn people_line(ui: &mut egui::Ui, state: &Lobby) {
-    let count = state.participants.len();
+    let count = state.present.len();
     ui.horizontal(|ui| {
         // Части строки рисуются вплотную: запятая и показ экрана продолжают счёт.
         ui.spacing_mut().item_spacing.x = 0.0;
         let secondary = egui::RichText::new(count_line(count))
             .small()
             .color(crate::ui::theme::TEXT_SECONDARY);
-        match state.participants.iter().find(|participant| participant.screen_on) {
+        match state.present.iter().find(|member| member.screen_on) {
             Some(sharer) => {
                 ui.label(secondary);
                 ui.label(
@@ -447,8 +537,8 @@ mod tests {
     use super::*;
     use crate::session::JoinError;
 
-    fn anna() -> ApiParticipant {
-        ApiParticipant {
+    fn anna() -> RoomMember {
+        RoomMember {
             identity: "a".into(),
             name: "Анна".into(),
             microphone_on: true,
@@ -457,7 +547,9 @@ mod tests {
     }
 
     /// Лобби для тестов: без тракта (`audio: None`) — уровень 0, селекты пусты.
-    fn lobby(participants: Vec<ApiParticipant>, microphone_on: bool) -> Lobby {
+    /// Строка пользователя сайдбара рисуется по учётной записи — фикстура Димы
+    /// передаётся в `show` вместе с состоянием.
+    fn lobby(present: Vec<RoomMember>, microphone_on: bool) -> Lobby {
         let _ = microphone_on; // в тестах тракта нет; живое лобби строит App через LobbyAudio::start
         Lobby {
             server_name: "Штаб".into(),
@@ -465,14 +557,24 @@ mod tests {
                 id: "default".into(),
                 name: "Default".into(),
             },
-            user_name: "Дима".into(),
-            participants,
+            members: Vec::new(),
+            present,
             poll: Poll::start(Instant::now()),
             joining: false,
             join_error: None,
             audio: None,
             chrome: shell::Chrome::default(),
             exit_notice: None,
+        }
+    }
+
+    /// Учётная запись пользователя: как в тестах окна (`testkit::account`).
+    fn account() -> Account {
+        Account {
+            id: "me-id".into(),
+            username: "dima".into(),
+            display_name: "Дима".into(),
+            is_admin: false,
         }
     }
 
@@ -487,11 +589,11 @@ mod tests {
             ..Default::default()
         };
         ctx.run_ui(input.clone(), |ui| {
-            let _ = show(ui, ctx, state);
+            let _ = show(ui, ctx, state, &account());
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
-        let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state));
+        let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state, &account()));
         let shapes = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
         let texts = shapes
@@ -541,7 +643,7 @@ mod tests {
         let ctx = egui::Context::default();
         for (n, line) in [(2, "В комнате 2 человека"), (5, "В комнате 5 человек")] {
             let people: Vec<_> = (0..n)
-                .map(|i| ApiParticipant {
+                .map(|i| RoomMember {
                     identity: format!("i{i}"),
                     name: format!("У{i}"),
                     microphone_on: true,
@@ -573,16 +675,23 @@ mod tests {
         assert!(texts.iter().any(|(t, _)| t == "Повторить"));
     }
 
+    /// Низ сайдбара лобби — строка пользователя по учётной записи окна (Р14):
+    /// «Имя · @логин» и под ней строка статуса (У5 5.4, ревью У6 I5): в лобби
+    /// пользователь не в комнате.
     #[test]
-    fn user_row_opens_the_name_popover() {
+    fn user_line_draws_the_account_in_the_sidebar() {
+        // Сама строка и поповер проверены в `shell`; здесь — что лобби её рисует.
         let ctx = egui::Context::default();
         let mut state = lobby(vec![], true);
-        state.chrome.name_draft = Some("Дима".into());
         let (_, texts) = show_offscreen(&ctx, &mut state);
-        let text = |s: &str| texts.iter().any(|(t, _)| t == s);
-        assert!(text("Вы не в комнате"));
-        assert!(text("Имя") && text("Сохранить") && text("Отмена"));
-        assert!(text("Дима"), "черновик в поле");
+        assert!(
+            texts.iter().any(|(t, _)| t == "Дима · @dima"),
+            "строка пользователя в сайдбаре — из `Account`"
+        );
+        assert!(
+            texts.iter().any(|(t, _)| t == "Вы не в комнате"),
+            "строка статуса под именем (У5 5.4): в лобби пользователь не в комнате"
+        );
     }
 
     #[test]
@@ -641,7 +750,7 @@ mod tests {
                 events: vec![event],
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state));
+            let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state, &account()));
             let shapes = std::mem::take(&mut output.shapes);
             output.drop_without_applying_deltas();
             let _ = shapes;
@@ -660,5 +769,208 @@ mod tests {
             texts.iter().any(|(t, _)| t == DEVICES_MISSING),
             "плейсхолдер пустого списка нарисован"
         );
+    }
+
+    // --- состав сервера (Р11, задача 4 плана У6) ---
+
+    /// Член состава сервера: `id` — постоянный идентификатор учётки (Р18), он же
+    /// identity присутствующих в опросе.
+    fn member(id: &str, name: &str) -> Member {
+        Member {
+            id: id.into(),
+            username: id.into(),
+            display_name: name.into(),
+            is_admin: false,
+        }
+    }
+
+    /// Присутствующий в комнате с identity-образцом.
+    fn in_room(identity: &str, name: &str) -> RoomMember {
+        RoomMember {
+            identity: identity.into(),
+            name: name.into(),
+            microphone_on: true,
+            screen_on: false,
+        }
+    }
+
+    /// Лобби с составом и присутствующими: аудио-тракта нет (см. `lobby`).
+    fn roster_lobby(members: Vec<Member>, present: Vec<RoomMember>) -> Lobby {
+        let mut state = lobby(present, true);
+        state.members = members;
+        state
+    }
+
+    /// Тексты кадра с цветом первой строки глифов: цвет метки живёт в вершинах галлеи.
+    type ColoredTexts = Vec<(String, egui::Pos2, egui::Color32)>;
+
+    /// Залитые круги кадра: заливка и радиус — по ним читаются диски аватаров состава.
+    type Disks = Vec<(egui::Color32, f32)>;
+
+    /// Рисует окно 1280×800 и возвращает действия, тексты с цветами и залитые круги.
+    fn show_offscreen_detailed(ctx: &egui::Context, state: &mut Lobby) -> (Vec<LobbyAction>, ColoredTexts, Disks) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input.clone(), |ui| {
+            let _ = show(ui, ctx, state, &account());
+        })
+        .drop_without_applying_deltas();
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state, &account()));
+        let shapes = std::mem::take(&mut output.shapes);
+        output.drop_without_applying_deltas();
+        let mut texts = ColoredTexts::new();
+        let mut disks = Disks::new();
+        for clipped in &shapes {
+            match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    // Цвет — своя заливка фигуры, иначе первая вершина глифов строки.
+                    let color = text.override_text_color.or_else(|| {
+                        text.galley.rows.iter().find_map(|row| {
+                            row.visuals
+                                .mesh
+                                .vertices
+                                .get(row.visuals.glyph_vertex_range.clone())
+                                .and_then(|glyphs| glyphs.first())
+                                .map(|vertex| vertex.color)
+                        })
+                    });
+                    if let Some(color) = color {
+                        texts.push((text.galley.text().to_string(), text.pos, color));
+                    }
+                }
+                egui::Shape::Circle(circle) => {
+                    // Заливки нет — круг контурный (кольца, точки): тестам состава
+                    // нужны только залитые диски аватаров.
+                    if circle.fill != egui::Color32::TRANSPARENT {
+                        disks.push((circle.fill, circle.radius));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (actions, texts, disks)
+    }
+
+    #[test]
+    fn roster_lists_all_members_alphabetically() {
+        let ctx = egui::Context::default();
+        let mut state = roster_lobby(
+            vec![member("b", "Борис"), member("a", "анна"), member("v", "Вера")],
+            Vec::new(),
+        );
+        let (_, texts, _) = show_offscreen_detailed(&ctx, &mut state);
+        // Порядок по отображаемому имени без учёта регистра (Р15): анна, Борис, Вера —
+        // порядок байтов поставил бы «анна» после заглавных.
+        let rows: Vec<(&str, f32)> = ["анна", "Борис", "Вера"]
+            .into_iter()
+            .map(|name| {
+                let y = texts
+                    .iter()
+                    .find(|(text, _, _)| text == name)
+                    .map_or_else(|| panic!("«{name}» не нарисован"), |(_, pos, _)| pos.y);
+                (name, y)
+            })
+            .collect();
+        assert!(
+            rows[0].1 < rows[1].1 && rows[1].1 < rows[2].1,
+            "состав по алфавиту без учёта регистра: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn roster_marks_members_in_room() {
+        let ctx = egui::Context::default();
+        let mut state = roster_lobby(
+            vec![member("a", "Анна"), member("b", "Борис")],
+            vec![in_room("a", "Анна")],
+        );
+        let (_, texts, _) = show_offscreen_detailed(&ctx, &mut state);
+        let marks: Vec<_> = texts.iter().filter(|(text, _, _)| text == IN_ROOM_MARK).collect();
+        assert_eq!(marks.len(), 1, "пометка одна — у Анны, офлайн-строки её не имеют");
+        // «Анна» в кадре дважды: сайдбар (кто в комнате) и состав; ищем строку состава —
+        // правее сайдбара.
+        let roster_y = texts
+            .iter()
+            .filter(|(text, pos, _)| text == "Анна" && pos.x > shell::SIDEBAR_WIDTH)
+            .map(|(_, pos, _)| pos.y)
+            .next()
+            .expect("Анна в составе нарисована");
+        assert!(
+            (marks[0].1.y - roster_y).abs() < ROSTER_ROW,
+            "пометка в строке состава Анны: {} против {roster_y}",
+            marks[0].1.y
+        );
+        assert_eq!(marks[0].2, crate::ui::theme::GREEN, "пометка зелёная");
+    }
+
+    #[test]
+    fn offline_members_are_dimmed() {
+        let ctx = egui::Context::default();
+        let mut state = roster_lobby(
+            vec![member("a", "Анна"), member("b", "Борис")],
+            vec![in_room("a", "Анна")],
+        );
+        let (_, _, disks) = show_offscreen_detailed(&ctx, &mut state);
+        // Диски аватаров состава 40 px — радиус 20; других кругов такого радиуса в
+        // кадре нет: аватарная полка заменена составом (Р7).
+        let roster: Vec<_> = disks
+            .into_iter()
+            .filter(|(_, radius)| *radius == ROSTER_AVATAR / 2.0)
+            .collect();
+        assert_eq!(roster.len(), 2, "аватар у каждой строки состава: {roster:?}");
+        assert!(
+            roster.contains(&(crate::ui::widgets::avatar_color("a"), ROSTER_AVATAR / 2.0)),
+            "Анна в комнате — полная насыщенность"
+        );
+        assert!(
+            roster.contains(&(
+                crate::ui::widgets::avatar_color("b").gamma_multiply(OFFLINE_OPACITY),
+                ROSTER_AVATAR / 2.0,
+            )),
+            "Борис офлайн — приглушён"
+        );
+    }
+
+    #[test]
+    fn roster_avatar_color_uses_member_id() {
+        // Фикстура: по постоянному идентификатору и по имени цвета разные — иначе
+        // тест ничего не ловит.
+        assert_ne!(
+            crate::ui::widgets::avatar_color("me-id"),
+            crate::ui::widgets::avatar_color("Дима"),
+            "фикстура: цвет по id отличается от цвета по имени"
+        );
+        let ctx = egui::Context::default();
+        // Член состава в комнате: строка с полной насыщенностью — тест про источник
+        // цвета диска, приглушение офлайна проверяет `offline_members_are_dimmed`.
+        let mut state = roster_lobby(vec![member("me-id", "Дима")], vec![in_room("me-id", "Дима")]);
+        let (_, _, disks) = show_offscreen_detailed(&ctx, &mut state);
+        assert!(
+            disks.contains(&(crate::ui::widgets::avatar_color("me-id"), ROSTER_AVATAR / 2.0)),
+            "диск строки состава — по постоянному идентификатору (Р18)"
+        );
+    }
+
+    #[test]
+    fn empty_roster_header_uses_plural() {
+        let ctx = egui::Context::default();
+        // В комнате никого (Р8): заголовок считает постоянный состав, склонение —
+        // существующий помощник.
+        for (count, header) in [
+            (1usize, "Состав · 1 человек"),
+            (2, "Состав · 2 человека"),
+            (5, "Состав · 5 человек"),
+        ] {
+            let members: Vec<Member> = (0..count).map(|i| member(&format!("u{i}"), &format!("У{i}"))).collect();
+            let mut state = roster_lobby(members, Vec::new());
+            let (_, texts, _) = show_offscreen_detailed(&ctx, &mut state);
+            assert!(
+                texts.iter().any(|(text, _, _)| text == header),
+                "заголовок состава «{header}» не нарисован"
+            );
+        }
     }
 }

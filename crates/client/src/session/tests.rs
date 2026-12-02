@@ -58,31 +58,33 @@ fn join_errors_name_their_texts_and_retryability() {
     assert_eq!(JoinError::Unavailable.text(), "Сервер недоступен");
     assert!(JoinError::Unavailable.retryable());
     assert_eq!(
-        JoinError::InvalidLink.text(),
-        "Ссылка неверна. Попросите её у участников сервера."
+        JoinError::Forbidden.text(),
+        "Доступа к этому серверу нет",
+        "текст потери доступа — тот же, что у 403 на любом запросе сервера"
     );
-    assert!(!JoinError::InvalidLink.retryable(), "по ссылке повторять нечего");
+    assert!(!JoinError::Forbidden.retryable(), "права нет — повторять нечего");
     assert_eq!(
         JoinError::Handshake("тик".into()).text(),
         "Не удалось войти в комнату: тик"
     );
     assert!(JoinError::Handshake("тик".into()).retryable());
-    assert_eq!(JoinError::Status(500).text(), "Сервер вернул ошибку 500");
-    assert!(JoinError::Status(400).retryable()); // «как сейчас»: прочие коды тоже дают «Повторить»
+    // Текст 401 у окна не показывается: сессия кончилась — принудительный выход (Р16).
+    assert_eq!(JoinError::Unauthorized.text(), "Сессия закончилась. Войдите ещё раз.");
+    assert!(!JoinError::Unauthorized.retryable(), "сессии нет — повторять нечего");
 }
 
 #[test]
 fn api_errors_map_to_join_errors() {
-    assert_eq!(JoinError::from_api(ApiError::InvalidLink), JoinError::InvalidLink);
-    assert_eq!(JoinError::from_api(ApiError::ServerUnavailable), JoinError::Unavailable);
-    assert_eq!(
-        JoinError::from_api(ApiError::UnexpectedStatus(404)),
-        JoinError::Status(404)
-    );
+    // Права на связь нет (состав, 403) или сервера и комнаты нет (404) — потеря доступа.
+    assert_eq!(JoinError::from_api(ApiError::Forbidden), JoinError::Forbidden);
+    assert_eq!(JoinError::from_api(ApiError::Unavailable), JoinError::Unavailable);
     assert_eq!(
         JoinError::from_api(ApiError::BadResponse),
         JoinError::Handshake("сервис вернул нечитаемый ответ".into())
     );
+    // 401 у токена связи: сессия учётной записи кончилась — принудительный выход (Р16),
+    // а не отказ входа «не удалось войти» под кнопкой.
+    assert_eq!(JoinError::from_api(ApiError::Unauthorized), JoinError::Unauthorized);
 }
 
 #[test]
@@ -520,5 +522,15 @@ fn any_disconnect_not_by_the_user_is_a_lost_connection() {
     assert_eq!(
         disconnected_end(DisconnectReason::UnknownReason),
         End::Lost(CONNECTION_LOST.to_string())
+    );
+}
+
+#[test]
+fn displaced_by_duplicate_identity_reports_sign_in_from_another_place() {
+    // Повторный вход того же человека вытесняет прежнее подключение: это не обрыв
+    // связи, и причина должна называть случившееся, а не выглядеть потерей комнаты.
+    assert_eq!(
+        disconnected_end(DisconnectReason::DuplicateIdentity),
+        End::Lost("Вы вошли с другого места".to_string())
     );
 }

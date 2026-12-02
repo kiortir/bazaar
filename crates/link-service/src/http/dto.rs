@@ -35,6 +35,12 @@ pub struct ChangePasswordRequestDto {
     pub new: String,
 }
 
+/// Тело `PUT /api/me`: новое отображаемое имя учётки сессии.
+#[derive(Deserialize)]
+pub struct UpdateMeRequestDto {
+    pub display_name: String,
+}
+
 /// Тело `POST /api/accounts`: логин, отображаемое имя и пароль новой учётки.
 #[derive(Deserialize)]
 pub struct CreateAccountRequestDto {

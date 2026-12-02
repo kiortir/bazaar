@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use kiotalk_core::APP_NAME;
 
+use crate::api::Account;
 use crate::session::SessionCommand;
+use crate::ui::screens::leave_ask::{self, LeaveAskAction};
 use crate::ui::screens::room::RoomAction;
 use crate::ui::screens::room::dialogs::{self, ExitQuestion};
 use crate::ui::screens::room::pickers;
@@ -33,12 +35,12 @@ impl App {
         false
     }
 
-    /// Желаемый вид окна по экрану (P5): вход — 760×600 и меньше не бывает, сервер —
-    /// 1280×800 с минимумом 960×600.
+    /// Желаемый вид окна по экрану (P5): вход и «Ваши серверы» — 760×600 и меньше не
+    /// бывает, сервер — 1280×800 с минимумом 960×600.
     pub(crate) fn desired_window(&self) -> DesiredWindow {
         match &self.screen {
             Screen::Server(state) => DesiredWindow {
-                title: format!("{} — {}", state.info.server.name, APP_NAME),
+                title: format!("{} — {}", state.name, APP_NAME),
                 size: (1280.0, 800.0),
                 min: (960.0, 600.0),
             },
@@ -62,6 +64,19 @@ impl App {
         let (min_width, min_height) = desired.min;
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(min_width, min_height)));
         self.window = Some(desired);
+    }
+
+    /// Учётная запись для серверного экрана (Р8): без входа сервер не открыть, поэтому
+    /// `None` — нарушенный инвариант машины: в отладке паника, в release — запись в
+    /// журнал, и экран просто не рисуется. Ассоциированная функция, а не метод: кадр
+    /// держит `&mut self.screen`, и метод занял бы всё `self`. `pub(super)`: проверяет
+    /// её тест окна.
+    pub(super) fn server_account(account: Option<&Account>) -> Option<&Account> {
+        debug_assert!(account.is_some(), "учётная запись не установлена для серверного экрана");
+        if account.is_none() {
+            log::warn!("учётная запись не установлена для серверного экрана");
+        }
+        account
     }
 }
 
@@ -104,31 +119,43 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // Один клон контекста на кадр: экранам он нужен рядом с `&mut ui`.
         let ctx = ui.ctx().clone();
+        let mut login_actions = Vec::new();
         let mut servers_actions = Vec::new();
-        let mut connect_actions = Vec::new();
         let mut lobby_actions = Vec::new();
         let mut room_actions = Vec::new();
+        let mut profile_actions = Vec::new();
         match &mut self.screen {
-            Screen::Servers(state) => servers_actions = crate::ui::screens::servers::show(ui, state, &self.settings),
-            Screen::Connect(state) => {
-                connect_actions = crate::ui::screens::connect::show(ui, &ctx, state, &self.settings);
+            Screen::Login(state) => login_actions = crate::ui::screens::login::show(ui, state),
+            Screen::Servers(state) => {
+                // Строка пользователя внизу — по учётной записи; пока её нет
+                // (молчаливая проверка запуска), строки нет (Р8).
+                servers_actions = crate::ui::screens::servers::show(ui, state, self.account.as_ref());
             }
-            Screen::Server(state) => match &mut state.view {
-                ServerView::Lobby(lobby) => lobby_actions = crate::ui::screens::lobby::show(ui, &ctx, lobby),
-                ServerView::Room(view) => {
-                    room_actions = crate::ui::screens::room::show(ui, &ctx, view);
-                    // «Что показать» рисуется поверх комнаты; «Показывать» отдаёт источник.
-                    if let Some(target) = pickers::show_what_to_show(&ctx, &mut view.picker) {
-                        room_actions.push(RoomAction::StartScreenShare(target));
+            Screen::Server(state) => {
+                // Учётная запись есть всегда, пока открыт сервер: без входа сервер не
+                // открыть (Р8); состояние без неё — ошибка машины, а не «нечего
+                // рисовать» (`server_account`).
+                if let Some(account) = Self::server_account(self.account.as_ref()) {
+                    match &mut state.view {
+                        ServerView::Lobby(lobby) => {
+                            lobby_actions = crate::ui::screens::lobby::show(ui, &ctx, lobby, account);
+                        }
+                        ServerView::Room(view) => {
+                            room_actions = crate::ui::screens::room::show(ui, &ctx, view, account);
+                            // «Что показать» рисуется поверх комнаты; «Показывать» отдаёт источник.
+                            if let Some(target) = pickers::show_what_to_show(&ctx, &mut view.picker) {
+                                room_actions.push(RoomAction::StartScreenShare(target));
+                            }
+                        }
                     }
                 }
-            },
+            }
+        }
+        for action in login_actions {
+            self.handle_login_action(action);
         }
         for action in servers_actions {
             self.handle_servers_action(action);
-        }
-        for action in connect_actions {
-            self.handle_connect_action(action);
         }
         for action in lobby_actions {
             self.handle_lobby_action(action);
@@ -147,6 +174,21 @@ impl eframe::App for App {
             && let Some(confirmed) = dialogs::show_exit_question(&ctx, question)
         {
             self.answer_exit(confirmed);
+        }
+        // «Покинуть сервер?» — поверх экрана сервера (У5 5.6), как вопрос о выходе.
+        let mut leave_actions = Vec::new();
+        if let Some(ask) = &self.leave_ask {
+            leave_actions = leave_ask::show(ui, ask);
+        }
+        for action in leave_actions {
+            self.answer_pending(matches!(action, LeaveAskAction::Confirm));
+        }
+        // Диалог «Профиль» — поверх любого экрана (Р15), как вопрос о выходе.
+        if let Some(profile) = self.profile.as_mut() {
+            profile_actions = crate::ui::screens::profile::show(ui, profile);
+        }
+        for action in profile_actions {
+            self.handle_profile_action(action);
         }
         // Тосты — последними: поверх всего нарисованного; в комнате — над панелью управления (6.4).
         let bottom = if self.in_room() {
