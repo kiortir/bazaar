@@ -1870,6 +1870,43 @@ fn password_change_poll_401_during_relogin_is_ignored() {
     );
 }
 
+/// 401 открытия сервера в окне смены пароля (OW-24): клик по серверу ушёл со
+/// старым токеном, сервис отозвал все сессии — это не конец сессии: «Сервер
+/// недоступен» с «Повторить» (повтор уйдёт уже с новым токеном перелогина),
+/// а не «Вход», на котором пользователь застревал бы с живым токеном.
+#[test]
+fn server_open_401_during_password_change_shows_unavailable_not_login() {
+    let mut app = signed_in(&[shtab()]);
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Ok(()),
+        },
+    );
+    assert!(app.pending_relogin, "авто-перелогин пошёл");
+
+    // Клик по серверу со старым токеном: в ответе — 401 отзыва.
+    app.handle_servers_action(ServersAction::Enter(shtab()));
+    feed_outcome(
+        &mut app,
+        ApiOutcome::View {
+            server: SERVER_ID.into(),
+            result: Err(ApiError::Unauthorized),
+        },
+    );
+    assert!(matches!(app.screen, Screen::Servers(_)), "сессия жива: не «Вход»");
+    assert!(
+        matches!(&app.screen, Screen::Servers(servers) if servers.status == ServersStatus::Unavailable),
+        "«Сервер недоступен» с «Повторить»"
+    );
+    assert_eq!(app.settings.session_token, TOKEN, "токен не тронут");
+    assert!(app.account.is_some(), "учётная запись на месте");
+}
+
 /// Выход во время авто-перелогина (Р15/Р16, ревью У6 M4): пользователь вышел, пока
 /// шёл перелогин, — поздний успех не возвращает токен на «Вход».
 #[test]

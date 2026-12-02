@@ -14,6 +14,17 @@ use crate::ui::screens::servers::{Servers, ServersStatus};
 
 use super::{ApiOutcome, App, LoginAttempt, PendingLeave, Screen, ServerState, ServerView};
 
+/// Чей 401 вне входа (OW-24): старого токена в окне смены пароля или истёкшей
+/// сессии. Один диспетчер решает для всех «401 вне входа» — иначе ветки расходятся.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaleToken {
+    /// Запрос ушёл со старым токеном: сессия заменяется перелогином, ответ не
+    /// кончина сессии — повтор запроса уйдёт с новым токеном.
+    OldToken,
+    /// Сессия кончилась на самом деле: тихий выход (`session_expired`).
+    Expired,
+}
+
 impl App {
     pub(crate) fn pump_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
@@ -158,7 +169,8 @@ impl App {
     }
 
     /// Ответ молчаливой проверки `/api/me` (Р8): учётная запись известна — за списком;
-    /// 401 — сессии больше нет, тихий выход на «Вход»; прочее — «Повторить», токен
+    /// 401 — сессии больше нет, тихий выход на «Вход» (в окне смены пароля — как
+    /// сетевой сбой, см. `dispatch_unauthorized`); прочее — «Повторить», токен
     /// не тронут (сетевой сбой не равен 401).
     fn apply_me(&mut self, result: Result<Account, ApiError>) {
         match result {
@@ -169,7 +181,16 @@ impl App {
                     self.request_server_list();
                 }
             }
-            Err(ApiError::Unauthorized) => self.session_expired(),
+            Err(ApiError::Unauthorized) => match self.dispatch_unauthorized() {
+                StaleToken::Expired => self.session_expired(),
+                // 401 от старого токена в окне смены пароля: сессия жива — как
+                // сетевой сбой, «Сервер недоступен» с самоисцелением «Повторить».
+                StaleToken::OldToken => {
+                    if let Screen::Servers(servers) = &mut self.screen {
+                        servers.status = ServersStatus::Unavailable;
+                    }
+                }
+            },
             Err(_) => {
                 if let Screen::Servers(servers) = &mut self.screen {
                     servers.status = ServersStatus::Unavailable;
@@ -180,7 +201,8 @@ impl App {
 
     /// Ответ списка «Ваших серверов» (Р10): показанный список — в порядке привычки
     /// (знакомые как привыкли, новые в конце в порядке сервиса), привычка
-    /// дополняется и сохраняется; 401 — конец сессии; прочий отказ — «Повторить».
+    /// дополняется и сохраняется; 401 — конец сессии (в окне смены пароля — как
+    /// сетевой сбой, см. `dispatch_unauthorized`); прочий отказ — «Повторить».
     fn apply_servers(&mut self, result: Result<Vec<ServerBrief>, ApiError>) {
         // Поздний ответ (экран уже сменился) не применяется.
         if !matches!(self.screen, Screen::Servers(_)) {
@@ -198,7 +220,16 @@ impl App {
                     servers.list = list;
                 }
             }
-            Err(ApiError::Unauthorized) => self.session_expired(),
+            Err(ApiError::Unauthorized) => match self.dispatch_unauthorized() {
+                StaleToken::Expired => self.session_expired(),
+                // 401 от старого токена в окне смены пароля: сессия жива — как
+                // сетевой сбой, «Сервер недоступен» с самоисцелением «Повторить».
+                StaleToken::OldToken => {
+                    if let Screen::Servers(servers) = &mut self.screen {
+                        servers.status = ServersStatus::Unavailable;
+                    }
+                }
+            },
             Err(_) => {
                 if let Screen::Servers(servers) = &mut self.screen {
                     servers.status = ServersStatus::Unavailable;
@@ -242,11 +273,21 @@ impl App {
         self.sign_out_silently();
     }
 
-    /// Идёт смена пароля: запрос профиля в полёте (`busy`) или авто-перелогин (Р15).
-    /// Сервис отзывает все сессии учётки, и 401 остальных запросов в этом окне —
-    /// от старого токена, а не конец сессии.
+    /// Идёт ли смена пароля: запрос профиля в полёте (`busy`) или авто-перелогин
+    /// (Р15).
     fn password_change_in_flight(&self) -> bool {
         self.pending_relogin || self.profile.as_ref().is_some_and(|profile| profile.busy)
+    }
+
+    /// Чей пришёл 401 вне входа (Р8, OW-24): в окне смены пароля сервис уже отозвал
+    /// все сессии учётки, и 401 остальных запросов — от старого токена, а не конец
+    /// сессии; вне окна — конец сессии.
+    fn dispatch_unauthorized(&self) -> StaleToken {
+        if self.password_change_in_flight() {
+            StaleToken::OldToken
+        } else {
+            StaleToken::Expired
+        }
     }
 
     /// Ответ на покидание сервера (Р16): успех — сервер забыт в порядке привычки и в
@@ -293,9 +334,16 @@ impl App {
         }
         match result {
             Ok(info) => self.open_server(info),
-            // 401 — сессия кончилась (Р8): тихий выход, а не «Сервер недоступен»
-            // с «Повторить» на отозванном токене.
-            Err(ApiError::Unauthorized) => self.session_expired(),
+            Err(ApiError::Unauthorized) => match self.dispatch_unauthorized() {
+                StaleToken::Expired => self.session_expired(),
+                // 401 от старого токена в окне смены пароля: сессия жива — как
+                // сетевой сбой, «Сервер недоступен» с самоисцелением «Повторить».
+                StaleToken::OldToken => {
+                    if let Screen::Servers(servers) = &mut self.screen {
+                        servers.status = ServersStatus::Unavailable;
+                    }
+                }
+            },
             Err(ApiError::Forbidden) => self.access_lost(server),
             Err(_) => {
                 if let Screen::Servers(servers) = &mut self.screen {
@@ -342,7 +390,8 @@ impl App {
     /// окна смены пароля: там 401 пришёл от старого токена и игнорируется.
     fn apply_room_poll(&mut self, server: &str, result: Result<Vec<RoomMember>, ApiError>) {
         if matches!(result, Err(ApiError::Unauthorized)) {
-            if self.password_change_in_flight() {
+            // 401 от старого токена в окне смены пароля: опрос сам повторится.
+            if let StaleToken::OldToken = self.dispatch_unauthorized() {
                 return;
             }
             return self.session_expired();
