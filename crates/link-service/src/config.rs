@@ -89,14 +89,13 @@ mod tests {
 
     #[test]
     fn old_link_variables_are_ignored() {
-        // Переменные ссылок и секрет организатора ушли: оставшиеся в окружении
-        // переменные не читаются и ошибкой не становятся. Имена развёртывания
-        // (с опечаткой `KIOTALT_`) не меняются — переход конфига стенда в У7.
+        // Переменные мира ссылок (в том числе секрет организатора) ушли с У2:
+        // оставшиеся в окружении не читаются и ошибкой не становятся.
         let mut leftover: Vec<_> = REQUIRED.to_vec();
         leftover.push(("KIOTALK_LINK_SECRET", "unused"));
         leftover.push(("KIOTALK_LINK_TTL_SECS", "soon"));
-        leftover.push(("KIOTALT_PUBLIC_URL", "unused"));
-        leftover.push(("KIOTALT_ORGANIZER_SECRET", "unused"));
+        leftover.push(("KIOTALK_PUBLIC_URL", "unused"));
+        leftover.push(("KIOTALK_ORGANIZER_SECRET", "unused"));
         let cfg = Config::from_lookup(lookup(&leftover)).unwrap();
         assert_eq!(cfg.token_ttl_secs, 21_600);
     }
