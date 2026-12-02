@@ -69,8 +69,11 @@ impl ApiError {
 }
 
 /// Учётная запись: из ответа входа и `GET`/`PUT /api/me`. Хеш пароля наружу не выходит.
+// «почему» `pub` среди `pub(crate)` окружения: строка пользователя и профиль рисуются
+// по ней (Р14), визуальная приёмка собирает их состояния из `kiotalk_client::api`
+// (conventions.md §6 — фасад).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Account {
+pub struct Account {
     pub id: String,
     pub username: String,
     pub display_name: String,
@@ -470,13 +473,6 @@ pub(crate) fn me(base: &str, token: &str) -> Result<Account, ApiError> {
 ///
 /// Возвращает `ApiError`: имя не прошло проверку сервиса (400) — `Rejected`, сессии нет
 /// (401) — `Unauthorized`, сеть или 5xx — `Unavailable`, нечитаемый ответ — `BadResponse`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "зарезервированное API: потребители — профиль в задаче 7 плана У6"
-    )
-)]
 pub(crate) fn update_name(base: &str, token: &str, display_name: &str) -> Result<Account, ApiError> {
     let response = authorized(ureq::put(&format!("{base}/api/me")), token)
         .send_json(serde_json::json!({ "display_name": display_name }));
@@ -491,13 +487,6 @@ pub(crate) fn update_name(base: &str, token: &str, display_name: &str) -> Result
 /// Возвращает `ApiError`: старый пароль неверен или новый слаб (400) — `Rejected`,
 /// сессии нет (401) — `Unauthorized`, сеть или 5xx — `Unavailable`, нечитаемый ответ —
 /// `BadResponse`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "зарезервированное API: потребители — профиль в задаче 7 плана У6"
-    )
-)]
 pub(crate) fn change_password(base: &str, token: &str, old: &str, new: &str) -> Result<(), ApiError> {
     let response = authorized(ureq::post(&format!("{base}/api/me/password")), token)
         .send_json(serde_json::json!({ "old": old, "new": new }));

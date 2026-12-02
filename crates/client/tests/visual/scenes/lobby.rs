@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::scenes::{Scene, Settle};
-use kiotalk_client::api::{Member, RoomInfo, RoomMember};
+use kiotalk_client::api::{Account, Member, RoomInfo, RoomMember};
 use kiotalk_client::audio::devices::LobbyAudio;
 use kiotalk_client::ui::screens::lobby::{self, Lobby, Poll};
 use kiotalk_client::ui::screens::shell;
@@ -49,14 +49,25 @@ fn default_room() -> RoomInfo {
     }
 }
 
+/// Учётная запись пользователя — копия фикстур тестов окна (`testkit::account`):
+/// «Дима» с логином «dima». Сайдбар рисует по ней строку пользователя (Р14).
+fn account() -> Account {
+    Account {
+        id: "me-id".into(),
+        username: "dima".into(),
+        display_name: "Дима".into(),
+        is_admin: false,
+    }
+}
+
 /// Лобби для сцен без тракта — копия хелпера `lobby` из `mod tests` экрана:
 /// устройства пусты, «Микрофон выключен», уровень нулевой. Состав (`members`)
-/// приходит с открытием сервера, «сейчас в комнате» — с опросом.
+/// приходит с открытием сервера, «сейчас в комнате» — с опросом. Строку
+/// пользователя сайдбар рисует по учётной записи окна (Р14).
 fn lobby_state(members: Vec<Member>, present: Vec<RoomMember>) -> Lobby {
     Lobby {
         server_name: "Штаб".into(),
         room: default_room(),
-        user_name: "Дима".into(),
         members,
         present,
         poll: Poll::start(Instant::now()),
@@ -80,7 +91,7 @@ fn draw_screen(ui: &mut egui::Ui, state: &mut Lobby) {
     let ctx = ui.ctx().clone();
     let height_id = egui::Id::unique("lobby-column-height");
     let before = ctx.data(|d| d.get_temp::<f32>(height_id));
-    let _ = lobby::show(ui, &ctx, state);
+    let _ = lobby::show(ui, &ctx, state, &account());
     if before != ctx.data(|d| d.get_temp::<f32>(height_id)) {
         ctx.request_repaint();
     }
@@ -125,7 +136,6 @@ fn lobby_mic_check_with_level_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
         default_room(),
         Vec::new(),
         LobbyAudio::start(false, false, None),
-        "Дима".into(),
     );
     state.present.push(participant("a", "Анна", true));
     Box::new(move |ui| draw_screen(ui, &mut state))

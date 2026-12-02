@@ -108,19 +108,32 @@ impl eframe::App for App {
         let mut servers_actions = Vec::new();
         let mut lobby_actions = Vec::new();
         let mut room_actions = Vec::new();
+        let mut profile_actions = Vec::new();
         match &mut self.screen {
             Screen::Login(state) => login_actions = crate::ui::screens::login::show(ui, state),
-            Screen::Servers(state) => servers_actions = crate::ui::screens::servers::show(ui, state),
-            Screen::Server(state) => match &mut state.view {
-                ServerView::Lobby(lobby) => lobby_actions = crate::ui::screens::lobby::show(ui, &ctx, lobby),
-                ServerView::Room(view) => {
-                    room_actions = crate::ui::screens::room::show(ui, &ctx, view);
-                    // «Что показать» рисуется поверх комнаты; «Показывать» отдаёт источник.
-                    if let Some(target) = pickers::show_what_to_show(&ctx, &mut view.picker) {
-                        room_actions.push(RoomAction::StartScreenShare(target));
+            Screen::Servers(state) => {
+                // Строка пользователя внизу — по учётной записи; пока её нет
+                // (молчаливая проверка запуска), строки нет (Р8).
+                servers_actions = crate::ui::screens::servers::show(ui, state, self.account.as_ref());
+            }
+            Screen::Server(state) => {
+                // Учётная запись есть всегда, пока открыт сервер: без входа сервер не
+                // открыть (Р8); собранные вручную состояния тестов окно не рисуют.
+                if let Some(account) = self.account.as_ref() {
+                    match &mut state.view {
+                        ServerView::Lobby(lobby) => {
+                            lobby_actions = crate::ui::screens::lobby::show(ui, &ctx, lobby, account);
+                        }
+                        ServerView::Room(view) => {
+                            room_actions = crate::ui::screens::room::show(ui, &ctx, view, account);
+                            // «Что показать» рисуется поверх комнаты; «Показывать» отдаёт источник.
+                            if let Some(target) = pickers::show_what_to_show(&ctx, &mut view.picker) {
+                                room_actions.push(RoomAction::StartScreenShare(target));
+                            }
+                        }
                     }
                 }
-            },
+            }
         }
         for action in login_actions {
             self.handle_login_action(action);
@@ -145,6 +158,13 @@ impl eframe::App for App {
             && let Some(confirmed) = dialogs::show_exit_question(&ctx, question)
         {
             self.answer_exit(confirmed);
+        }
+        // Диалог «Профиль» — поверх любого экрана (Р15), как вопрос о выходе.
+        if let Some(profile) = self.profile.as_mut() {
+            profile_actions = crate::ui::screens::profile::show(ui, profile);
+        }
+        for action in profile_actions {
+            self.handle_profile_action(action);
         }
         // Тосты — последними: поверх всего нарисованного; в комнате — над панелью управления (6.4).
         let bottom = if self.in_room() {

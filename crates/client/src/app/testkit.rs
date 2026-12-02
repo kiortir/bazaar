@@ -110,6 +110,8 @@ pub(super) fn app() -> App {
         },
         settings_path: settings_path(),
         account: None,
+        profile: None,
+        pending_relogin: false,
         known_servers: Vec::new(),
         screen: Screen::Login(Login::default()),
         choice: DeviceChoice::default(),

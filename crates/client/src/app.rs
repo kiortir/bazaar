@@ -13,6 +13,7 @@ use crate::audio::devices::{DeviceChoice, LobbyAudio};
 use crate::session::{RecordingState, SessionCommand, UiEvent};
 use crate::ui::screens::lobby::Lobby;
 use crate::ui::screens::login::Login;
+use crate::ui::screens::profile::Profile;
 use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::{Room, RoomMedia};
 use crate::ui::screens::servers::Servers;
@@ -77,7 +78,8 @@ enum AudioAction {
 /// Ответ сервиса на запрос окна (Р8–Р10): один канал `api_tx`/`api_rx` вместо
 /// отдельных каналов каждого запроса.
 enum ApiOutcome {
-    /// Ответ на «Войти».
+    /// Ответ на «Войти» и на авто-перелогин после смены пароля (чей это ответ,
+    /// различает `pending_relogin`).
     Login(Result<api::Login, ApiError>),
     /// Ответ молчаливой проверки `/api/me` при запуске и на «Повторить».
     Me(Result<Account, ApiError>),
@@ -94,7 +96,12 @@ enum ApiOutcome {
         server: String,
         result: Result<Vec<RoomMember>, ApiError>,
     },
-    // Name / Password / Leave добавят задачи 7–8 плана У6.
+    /// Ответ смены отображаемого имени (Р15).
+    Name(Result<Account, ApiError>),
+    /// Ответ смены пароля (Р15): `new` — пароль для авто-перелогина, сервис отзывает
+    /// все сессии учётки.
+    Password { new: String, result: Result<(), ApiError> },
+    // Leave добавит задача 8 плана У6 (покидание сервера).
 }
 
 #[expect(
@@ -160,6 +167,11 @@ pub struct App {
     /// Учётная запись сессии: приходит с входом или молчаливой проверкой `/api/me`.
     /// Пока её нет, строки пользователя не на чём рисовать (Р8).
     account: Option<Account>,
+    /// Открыт диалог «Профиль» (Р15): живёт поверх любого экрана, как вопрос о выходе.
+    profile: Option<Profile>,
+    /// Идёт авто-перелогин после смены пароля (Р15): следующий `ApiOutcome::Login` —
+    /// его ответ, экрану «Вход» он не принадлежит.
+    pending_relogin: bool,
     /// Последний список серверов с сервиса в порядке привычки (последний открытый
     /// первый): «К серверам» показывает его сразу, без сети (Р10).
     known_servers: Vec<ServerBrief>,
@@ -232,6 +244,8 @@ impl App {
             settings,
             settings_path,
             account: None,
+            profile: None,
+            pending_relogin: false,
             known_servers: Vec::new(),
             screen: Screen::Login(Login::default()),
             choice: DeviceChoice::default(),

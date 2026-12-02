@@ -4,6 +4,7 @@
 // Экраны на фасаде: визуальная приёмка в `tests/` собирает их состояния.
 pub mod lobby;
 pub mod login;
+pub mod profile;
 pub mod room;
 pub mod servers;
 pub mod shell;

@@ -7,10 +7,10 @@
 
 use std::time::{Duration, Instant};
 
-use crate::api::{Member, RoomInfo, RoomMember};
+use crate::api::{Account, Member, RoomInfo, RoomMember};
 use crate::audio::devices::LobbyAudio;
 use crate::session::JoinError;
-use crate::ui::screens::shell;
+use crate::ui::screens::shell::{self, UserLineAction};
 
 /// Расписание опроса: сразу при открытии лобби и раз в 5 секунд (8.5).
 pub struct Poll {
@@ -59,20 +59,16 @@ pub enum LobbyAction {
     SelectMicrophone(Option<String>),
     /// Выбор устройства вывода; `None` — системное устройство по умолчанию.
     SelectOutput(Option<String>),
-    /// «Сохранить» в поповере имени; в значении — имя после trim.
-    SaveName(String),
-    /// «Отмена» в поповере имени.
-    CancelName,
+    /// Действие строки пользователя сайдбара: поповер и «Выйти» (Р14).
+    User(UserLineAction),
 }
 
 /// Состояние лобби. `present` уже отсортирован `api::room_participants`, `members`
-/// приходят с ответом на открытие сервера.
+/// приходят с ответом на открытие сервера. Строка пользователя сайдбара рисуется
+/// по учётной записи окна: её передаёт `show` каждый кадр (Р14), в `Lobby` её нет.
 pub struct Lobby {
     pub server_name: String,
     pub room: RoomInfo,
-    /// Имя пользователя: строка пользователя сайдбара и черновик поповера «Имя»
-    /// стартуют с него.
-    pub user_name: String,
     /// Постоянный состав сервера (Р11): полный список приходит с открытием, основная
     /// область рисует его с пометками «в комнате» (У5 5.3); `present` дополняет его
     /// «сейчас в комнате».
@@ -86,27 +82,20 @@ pub struct Lobby {
     pub join_error: Option<JoinError>,
     /// `None` только в тестах: живое лобби всегда держит тракт.
     pub audio: Option<LobbyAudio>,
-    /// Состояние сайдбара между кадрами — меню сервера и черновик имени (`shell::Chrome`).
+    /// Состояние сайдбара между кадрами — меню сервера и поповер пользователя
+    /// (`shell::Chrome`).
     pub chrome: shell::Chrome,
     /// Сообщение после конца встречи (8: «Запись не закрылась при выходе»); `None` — его нет.
     pub exit_notice: Option<String>,
 }
 
 impl Lobby {
-    /// Живое лобби строит машина состояний: `Lobby::new(server_name, room, members,
-    /// audio, user_name)`.
+    /// Живое лобби строит машина состояний: `Lobby::new(server_name, room, members, audio)`.
     #[must_use]
-    pub fn new(
-        server_name: String,
-        room: RoomInfo,
-        members: Vec<Member>,
-        audio: LobbyAudio,
-        user_name: String,
-    ) -> Self {
+    pub fn new(server_name: String, room: RoomInfo, members: Vec<Member>, audio: LobbyAudio) -> Self {
         Self {
             server_name,
             room,
-            user_name,
             members,
             present: Vec::new(),
             poll: Poll::start(Instant::now()),
@@ -140,8 +129,9 @@ const ROSTER_GAP: f32 = 2.0;
 /// Приглушение офлайн-строки (прототип У5 5.3: `.mem.dim { opacity: .45 }`).
 const OFFLINE_OPACITY: f32 = 0.45;
 
-/// Рисует лобби: сайдбар (`shell.rs`), шапку над основной областью и саму основную область.
-pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<LobbyAction> {
+/// Рисует лобби: сайдбар (`shell.rs`), шапку над основной областью и саму основную
+/// область. Сайдбар рисует строку пользователя по учётной записи окна (Р14).
+pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby, account: &Account) -> Vec<LobbyAction> {
     // Контекст сайдбару больше не нужен — поповеры сами читают его из откликов;
     // параметр остаётся, чтобы машина состояний звала экран одинаково.
     let _ = ctx;
@@ -154,7 +144,6 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
             server_name,
             room,
             present,
-            user_name,
             chrome,
             ..
         } = state;
@@ -182,16 +171,14 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Lobby) -> Vec<Lo
                     },
                     &occupants,
                     flags,
-                    shell::StatusLine::NotInRoom,
-                    user_name,
+                    account,
                     chrome,
                 );
                 // Действия сайдбара — действия лобби; клик по строке комнаты и здесь входит в комнату.
                 actions.extend(shown.into_iter().map(|action| match action {
                     shell::ShellAction::ToServers => LobbyAction::ToServers,
                     shell::ShellAction::RoomRow => LobbyAction::RoomRow,
-                    shell::ShellAction::SaveName(name) => LobbyAction::SaveName(name),
-                    shell::ShellAction::CancelName => LobbyAction::CancelName,
+                    shell::ShellAction::User(user) => LobbyAction::User(user),
                 }));
             });
     }
@@ -554,6 +541,8 @@ mod tests {
     }
 
     /// Лобби для тестов: без тракта (`audio: None`) — уровень 0, селекты пусты.
+    /// Строка пользователя сайдбара рисуется по учётной записи — фикстура Димы
+    /// передаётся в `show` вместе с состоянием.
     fn lobby(present: Vec<RoomMember>, microphone_on: bool) -> Lobby {
         let _ = microphone_on; // в тестах тракта нет; живое лобби строит App через LobbyAudio::start
         Lobby {
@@ -562,7 +551,6 @@ mod tests {
                 id: "default".into(),
                 name: "Default".into(),
             },
-            user_name: "Дима".into(),
             members: Vec::new(),
             present,
             poll: Poll::start(Instant::now()),
@@ -571,6 +559,16 @@ mod tests {
             audio: None,
             chrome: shell::Chrome::default(),
             exit_notice: None,
+        }
+    }
+
+    /// Учётная запись пользователя: как в тестах окна (`testkit::account`).
+    fn account() -> Account {
+        Account {
+            id: "me-id".into(),
+            username: "dima".into(),
+            display_name: "Дима".into(),
+            is_admin: false,
         }
     }
 
@@ -585,11 +583,11 @@ mod tests {
             ..Default::default()
         };
         ctx.run_ui(input.clone(), |ui| {
-            let _ = show(ui, ctx, state);
+            let _ = show(ui, ctx, state, &account());
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
-        let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state));
+        let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state, &account()));
         let shapes = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
         let texts = shapes
@@ -672,15 +670,20 @@ mod tests {
     }
 
     #[test]
-    fn user_row_opens_the_name_popover() {
+    fn user_line_draws_the_account_in_the_sidebar() {
+        // Низ сайдбара — строка пользователя по учётной записи окна (Р14): «Имя · @логин».
+        // Сама строка и поповер проверены в `shell`; здесь — что лобби её рисует.
         let ctx = egui::Context::default();
         let mut state = lobby(vec![], true);
-        state.chrome.name_draft = Some("Дима".into());
         let (_, texts) = show_offscreen(&ctx, &mut state);
-        let text = |s: &str| texts.iter().any(|(t, _)| t == s);
-        assert!(text("Вы не в комнате"));
-        assert!(text("Имя") && text("Сохранить") && text("Отмена"));
-        assert!(text("Дима"), "черновик в поле");
+        assert!(
+            texts.iter().any(|(t, _)| t == "Дима · @dima"),
+            "строка пользователя в сайдбаре — из `Account`"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == "Вы не в комнате"),
+            "статусной строки под именем больше нет (У5 5.4)"
+        );
     }
 
     #[test]
@@ -739,7 +742,7 @@ mod tests {
                 events: vec![event],
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state));
+            let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state, &account()));
             let shapes = std::mem::take(&mut output.shapes);
             output.drop_without_applying_deltas();
             let _ = shapes;
@@ -803,11 +806,11 @@ mod tests {
             ..Default::default()
         };
         ctx.run_ui(input.clone(), |ui| {
-            let _ = show(ui, ctx, state);
+            let _ = show(ui, ctx, state, &account());
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
-        let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state));
+        let mut output = ctx.run_ui(input, |ui| actions = show(ui, ctx, state, &account()));
         let shapes = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
         let mut texts = ColoredTexts::new();

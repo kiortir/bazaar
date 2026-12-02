@@ -11,11 +11,13 @@ use crate::session::{self, SessionCommand, SessionSink, Sharing, Target};
 use crate::share::capture::CaptureTarget;
 use crate::ui::screens::lobby::LobbyAction;
 use crate::ui::screens::login::{LoginAction, LoginStatus, NO_SERVER};
+use crate::ui::screens::profile::{Profile, ProfileAction};
 use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::{RoomAction, RoomMedia};
 use crate::ui::screens::servers::{Servers, ServersAction, ServersStatus};
+use crate::ui::screens::shell::UserLineAction;
 
-use super::{ApiOutcome, App, EXIT_GRACE, Screen, ServerView};
+use super::{App, EXIT_GRACE, Screen, ServerView};
 
 impl App {
     /// Вход в комнату из лобби (8.6, Р12): лобби передаёт сессии тёплый тракт и
@@ -114,6 +116,7 @@ impl App {
         self.screen = Screen::Servers(Servers {
             status: ServersStatus::Ready,
             list: self.known_servers.clone(),
+            chrome: crate::ui::screens::shell::Chrome::default(),
         });
     }
 
@@ -162,13 +165,9 @@ impl App {
         state.error = None;
         let username = state.username.trim().to_string();
         let password = state.password.trim().to_string();
-        let tx = self.api_tx.clone();
-        self.rt().spawn(async move {
-            let result = tokio::task::spawn_blocking(move || api::login(&base, &username, &password))
-                .await
-                .unwrap_or(Err(api::ApiError::Unavailable));
-            let _ = tx.send(ApiOutcome::Login(result));
-        });
+        // Запрос — общий с авто-перелогином: оба ответа приходят как `ApiOutcome::Login`
+        // (Р15), чей это ответ, различает `pending_relogin`.
+        self.request_login(base, username, password);
     }
 
     pub(crate) fn handle_servers_action(&mut self, action: ServersAction) {
@@ -190,6 +189,8 @@ impl App {
                 servers.status = ServersStatus::Loading;
                 self.request_me();
             }
+            // Строка пользователя на «Ваших серверах» (Р14).
+            ServersAction::User(action) => self.handle_user_line_action(action),
         }
     }
 
@@ -197,6 +198,7 @@ impl App {
         match action {
             LobbyAction::Join | LobbyAction::RoomRow => self.join_room(),
             LobbyAction::ToServers => self.to_servers(),
+            LobbyAction::User(action) => self.handle_user_line_action(action),
             LobbyAction::SelectMicrophone(id) => {
                 let Screen::Server(state) = &mut self.screen else {
                     return;
@@ -219,33 +221,66 @@ impl App {
                 audio.select_output(id);
                 self.choice = audio.choice.clone();
             }
-            LobbyAction::SaveName(name) => {
-                let name = name.trim().to_string();
-                // Пустое имя экран не пропускает (решение 19): до сюда не доходит.
-                if name.is_empty() {
+        }
+    }
+
+    /// Действия строки пользователя и её поповера (Р14): «Профиль» открывает диалог;
+    /// выход — минимально корректный: встрече уходит существующая команда выхода,
+    /// токен стирается локально, «Вход». Полный поток уходящих действий — задача 8
+    /// плана У6.
+    pub(crate) fn handle_user_line_action(&mut self, action: UserLineAction) {
+        match action {
+            // Поповер открыла сама `user_line` — окну делать нечего.
+            UserLineAction::ShowMenu => {}
+            UserLineAction::Profile => self.open_profile(),
+            UserLineAction::SignOut => {
+                if self.in_room() {
+                    // Встреча прощается существующим путём — без новых подтверждений (Р16).
+                    self.send_command(SessionCommand::Leave);
+                }
+                self.sign_out_silently();
+            }
+        }
+    }
+
+    /// Открывает диалог профиля с текущим именем учётной записи; без учётной записи
+    /// диалога нет (Р8).
+    fn open_profile(&mut self) {
+        let Some(account) = self.account.as_ref() else {
+            return;
+        };
+        self.profile = Some(Profile::new(account.display_name.clone()));
+    }
+
+    /// «Сохранить», «Сменить пароль» и «Закрыть» в профиле (Р15): запросы уходят
+    /// фоном, `busy` держит кнопки обеих секций до ответа.
+    pub(crate) fn handle_profile_action(&mut self, action: ProfileAction) {
+        match action {
+            ProfileAction::Close => self.profile = None,
+            ProfileAction::SaveName => {
+                let Some(profile) = self.profile.as_mut() else {
+                    return;
+                };
+                // Кнопку проверил экран (`name_ready`), машина проверяет ещё раз:
+                // имя уходит после trim (сервис отбрасывает края и отклонил бы иное).
+                if !profile.name_ready() || profile.busy {
                     return;
                 }
-                // Имя живёт до ответа сервиса: профиль меняет `PUT /api/me` (задача 7
-                // плана У6), в конфиге имени больше нет.
-                if let Screen::Server(state) = &mut self.screen {
-                    let ServerView::Lobby(lobby) = &mut state.view else {
-                        return;
-                    };
-                    lobby.chrome.name_draft = None;
-                    // Строка пользователя показывает сохранённое имя; комната увидит его
-                    // при следующем входе — об этом и тост.
-                    lobby.user_name = name;
-                }
-                self.toasts
-                    .push("Имя изменено. Новое имя появится при следующем входе в комнату".to_string());
+                let name = profile.name.trim().to_string();
+                profile.busy = true;
+                self.request_name_change(name);
             }
-            LobbyAction::CancelName => {
-                if let Screen::Server(state) = &mut self.screen {
-                    let ServerView::Lobby(lobby) = &mut state.view else {
-                        return;
-                    };
-                    lobby.chrome.name_draft = None;
+            ProfileAction::ChangePassword => {
+                let Some(profile) = self.profile.as_mut() else {
+                    return;
+                };
+                if !profile.password_ready() || profile.busy {
+                    return;
                 }
+                let old = profile.old_password.clone();
+                let new = profile.new_password.clone();
+                profile.busy = true;
+                self.request_password_change(old, new);
             }
         }
     }
@@ -261,28 +296,9 @@ impl App {
                 }
                 return;
             }
-            RoomAction::SaveName(name) => {
-                let name = name.trim().to_string();
-                // Пустое имя экран не пропускает (решение 19): до сюда не доходит.
-                if name.is_empty() {
-                    return;
-                }
-                // Имя живёт до ответа сервиса: профиль меняет `PUT /api/me` (задача 7
-                // плана У6), в конфиге имени больше нет.
-                if let Some(view) = self.room_view() {
-                    view.chrome.name_draft = None;
-                    // Строка пользователя показывает сохранённое имя; комната увидит его
-                    // при следующем входе — об этом и тост.
-                    view.user_name = name;
-                }
-                self.toasts
-                    .push("Имя изменено. Новое имя появится при следующем входе в комнату".to_string());
-                return;
-            }
-            RoomAction::CancelName => {
-                if let Some(view) = self.room_view() {
-                    view.chrome.name_draft = None;
-                }
+            RoomAction::User(action) => {
+                // Действия строки пользователя — не команды сессии, обрабатываются окном.
+                self.handle_user_line_action(action);
                 return;
             }
             RoomAction::StopRecording => SessionCommand::StopRecording,

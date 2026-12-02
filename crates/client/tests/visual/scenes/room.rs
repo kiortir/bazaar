@@ -1,7 +1,7 @@
 //! Сцены комнаты (спека, раздел 6): плитки, выключенный микрофон, показ экрана,
 //! пикер «Что показать» и диалоги комнаты.
 use crate::scenes::{Scene, Settle};
-use kiotalk_client::api::RoomInfo;
+use kiotalk_client::api::{Account, RoomInfo};
 use kiotalk_client::session::{Device, ParticipantRow};
 use kiotalk_client::share::capture::{CaptureKind, CaptureTarget};
 use kiotalk_client::ui::screens::room::dialogs::{self, Devices, ExitQuestion};
@@ -42,6 +42,17 @@ fn anna() -> ParticipantRow {
     }
 }
 
+/// Учётная запись пользователя — копия фикстур тестов окна (`testkit::account`):
+/// сайдбар комнаты рисует по ней строку пользователя (Р14).
+fn account() -> Account {
+    Account {
+        id: "me-id".into(),
+        username: "dima".into(),
+        display_name: "Дима".into(),
+        is_admin: false,
+    }
+}
+
 /// Комната по умолчанию — копия хелпера `room()` из `mod tests` экрана
 /// (названа `room_state`, потому что имя `room` занято модулем экрана).
 fn room_state() -> Room {
@@ -73,7 +84,7 @@ fn load_screen(state: &mut Room) {
 /// эталонным становится устоявшийся кадр, как того ждут тесты экрана.
 fn draw_room(ui: &mut egui::Ui, state: &mut Room, warmup: &mut bool) {
     let ctx = ui.ctx().clone();
-    let _ = room::show(ui, &ctx, state);
+    let _ = room::show(ui, &ctx, state, &account());
     if *warmup {
         *warmup = false;
         ctx.request_repaint();

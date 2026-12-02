@@ -18,10 +18,12 @@ use crate::session::{self, JoinError, Sharing};
 use crate::share::capture::{CaptureKind, CaptureTarget};
 use crate::ui::screens::lobby::LobbyAction;
 use crate::ui::screens::login::{self, Login, LoginAction, LoginStatus};
+use crate::ui::screens::profile::{self, ProfileAction};
 use crate::ui::screens::room::RoomAction;
 use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::pickers::Picker;
 use crate::ui::screens::servers::{ServersAction, ServersStatus};
+use crate::ui::screens::shell::UserLineAction;
 
 /// Приложение в комнате: вход из лобби доведён до события `Connected`.
 fn app_in_room() -> App {
@@ -1274,27 +1276,178 @@ fn микрофонное_событие_обновляет_кнопку() {
     assert!(!view.mic_pending, "«в процессе» снят");
 }
 
-/// Имя из поповера меняет строку пользователя до конца сеанса; учётной записи это
-/// не касается — имя в сервисе меняет профиль (задача 7 плана У6).
+// --- профиль: строка пользователя, поповер, диалог (задача 7 плана У6, Р14–Р18) ---
+
+/// Открывает профиль действием поповера строки пользователя.
+fn open_profile(app: &mut App) {
+    app.handle_user_line_action(UserLineAction::Profile);
+    assert!(app.profile.is_some(), "диалог профиля открыт");
+}
+
+/// Имя в диалоге изменено: черновик готов к «Сохранить».
+fn rename_draft(app: &mut App, name: &str) {
+    let profile = app.profile.as_mut().expect("диалог профиля открыт");
+    profile.name = name.to_string();
+    profile.name_dirty = true;
+}
+
+/// Пароли в диалоге заполнены.
+fn password_draft(app: &mut App, old: &str, new: &str) {
+    let profile = app.profile.as_mut().expect("диалог профиля открыт");
+    profile.old_password = old.to_string();
+    profile.new_password = new.to_string();
+}
+
+/// Ответ успешного входа с данным токеном — авто-перелогин после смены пароля.
+fn relogin_ok(token: &str) -> ApiOutcome {
+    ApiOutcome::Login(Ok(api::Login {
+        token: token.into(),
+        account: account(),
+    }))
+}
+
+/// Успех смены имени (Р15): учётная запись на окне обновляется сразу — строка
+/// пользователя и сайдбар рисуют из неё, своя плитка в комнате получает новое имя;
+/// диалог закрывается, тоста нет (подтверждение — сам факт).
 #[test]
-fn saved_name_shows_in_the_lobby_line_and_toasts() {
-    let mut app = app_in_lobby();
-    app.handle_lobby_action(LobbyAction::SaveName("Дима Петров".into()));
-    let Screen::Server(state) = &app.screen else {
-        panic!("ожидается сервер")
-    };
-    let ServerView::Lobby(lobby) = &state.view else {
-        panic!("ожидается лобби")
-    };
-    assert_eq!(lobby.chrome.name_draft, None, "поповер имени закрылся");
+fn profile_save_updates_account_immediately() {
+    let mut app = app_in_room();
+    open_profile(&mut app);
+    rename_draft(&mut app, "Дима Петров");
+    app.handle_profile_action(ProfileAction::SaveName);
+    assert!(
+        app.profile.as_ref().is_some_and(|profile| profile.busy),
+        "запрос в полёте — диалог держит busy"
+    );
+    let mut renamed = account();
+    renamed.display_name = "Дима Петров".into();
+    feed_outcome(&mut app, ApiOutcome::Name(Ok(renamed)));
     assert_eq!(
-        lobby.user_name, "Дима Петров",
-        "строка пользователя показывает сохранённое имя"
+        app.account.as_ref().map(|account| account.display_name.as_str()),
+        Some("Дима Петров"),
+        "учётная запись обновилась сразу"
+    );
+    assert_eq!(
+        app.room_view().map(|view| view.display_name.as_str()),
+        Some("Дима Петров"),
+        "своя плитка в комнате показывает новое имя не дожидаясь следующего входа"
+    );
+    assert!(app.profile.is_none(), "диалог закрылся");
+    assert!(
+        app.toasts.texts(Instant::now()).is_empty(),
+        "тоста нет: подтверждение — сам факт обновления UI (Р15)"
+    );
+}
+
+/// Отказ смены имени (Р17): 400 — клиентская формулировка «Не удалось сохранить имя».
+#[test]
+fn profile_save_rejected_maps_to_client_wording() {
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    rename_draft(&mut app, "Дима Петров");
+    app.handle_profile_action(ProfileAction::SaveName);
+    feed_outcome(&mut app, ApiOutcome::Name(Err(ApiError::Rejected)));
+    let profile = app.profile.as_ref().expect("диалог остаётся открытым");
+    assert_eq!(
+        profile.name_error,
+        Some(profile::NAME_NOT_SAVED),
+        "400 смены имени — «Не удалось сохранить имя»"
+    );
+    assert!(!profile.busy, "ответ пришёл — кнопки вернулись");
+}
+
+/// Отказ смены пароля (Р17): 400 — «Старый пароль неверен» под секцией.
+#[test]
+fn password_400_shows_wrong_old_password() {
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Err(ApiError::Rejected),
+        },
+    );
+    let profile = app.profile.as_ref().expect("диалог остаётся открытым");
+    assert_eq!(
+        profile.password_error,
+        Some(profile::WRONG_OLD_PASSWORD),
+        "400 смены пароля после локальной проверки — неверный старый (Р17)"
+    );
+    assert!(!profile.busy, "ответ пришёл — кнопки вернулись");
+}
+
+/// Успех смены пароля (Р15): авто-перелогин, новый токен — в конфиг, тост
+/// «Пароль изменён», диалог закрывается.
+#[test]
+fn password_success_relogins_and_keeps_token() {
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    // Смена прошла: сервис отозвал все сессии учётки — окно перелогинивается само.
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Ok(()),
+        },
+    );
+    assert!(app.pending_relogin, "авто-перелогин пошёл");
+    feed_outcome(&mut app, relogin_ok("новый-токен"));
+    assert_eq!(
+        app.settings.session_token, "новый-токен",
+        "новый токен сохранён в конфиг"
+    );
+    assert!(app.profile.is_none(), "диалог закрылся");
+    assert!(
+        app.toasts.texts(Instant::now()).contains(&profile::PASSWORD_CHANGED),
+        "тост «Пароль изменён»"
     );
     assert!(
-        app.toasts
-            .texts(Instant::now())
-            .contains(&"Имя изменено. Новое имя появится при следующем входе в комнату")
+        matches!(app.screen, Screen::Server(_)),
+        "пользователь остаётся там, где был: перелогин экраны не меняет"
+    );
+}
+
+/// Авто-перелогин не удался (Р15): токен стёрт, «Вход» — как Р8.
+#[test]
+fn password_relogin_failure_opens_login() {
+    let mut app = app_in_lobby();
+    open_profile(&mut app);
+    password_draft(&mut app, "старый-пароль", "новый-пароль");
+    app.handle_profile_action(ProfileAction::ChangePassword);
+    feed_outcome(
+        &mut app,
+        ApiOutcome::Password {
+            new: "новый-пароль".into(),
+            result: Ok(()),
+        },
+    );
+    feed_outcome(&mut app, ApiOutcome::Login(Err(ApiError::BadCredentials)));
+    assert!(
+        matches!(app.screen, Screen::Login(_)),
+        "неудавшийся авто-перелогин — экран «Вход»"
+    );
+    assert!(app.settings.session_token.is_empty(), "токен стёрт");
+    assert!(app.account.is_none(), "учётной записи больше нет");
+    assert!(app.profile.is_none(), "диалог не переживает выход");
+}
+
+/// «Выйти» из строки пользователя — минимальный корректный выход: токен стёрт
+/// локально, «Вход» с предзаполненным адресом; полный поток — задача 8 (Р16).
+#[test]
+fn sign_out_from_the_user_line_clears_the_token_and_opens_login() {
+    let mut app = app_in_lobby();
+    app.handle_user_line_action(UserLineAction::SignOut);
+    assert!(matches!(app.screen, Screen::Login(_)), "выход — экран «Вход»");
+    assert!(app.settings.session_token.is_empty(), "токен стёрт локально");
+    assert!(app.account.is_none());
+    assert!(
+        matches!(&app.screen, Screen::Login(state) if !state.service_url.is_empty()),
+        "адрес остаётся предзаполненным"
     );
 }
 

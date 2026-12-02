@@ -1,12 +1,13 @@
-//! Экран «Ваши серверы» (У5, 5.1): список серверов с сервиса в порядке привычки и
-//! строка состояния.
+//! Экран «Ваши серверы» (У5, 5.1): список серверов с сервиса, строка состояния и
+//! строка пользователя внизу (Р14).
 //!
 //! Сети экран не касается: список и статус приходят в `Servers` извне (машина состояний
 //! окна), а экран только сообщает о намерениях пользователя — `ServersAction`. Строка
-//! пользователя появится с задачей 7 плана У6 (Р14): пока учётная запись не получена,
-//! рисовать её нечем (Р8).
+//! пользователя рисуется по учётной записи окна; пока её нет (молчаливая проверка
+//! запуска), строки нет (Р8).
 
-use crate::api::ServerBrief;
+use crate::api::{Account, ServerBrief};
+use crate::ui::screens::shell::{self, UserLineAction};
 use crate::ui::screens::{self, SIDE, TOP};
 use crate::ui::theme;
 use crate::ui::widgets::{ROW_INSET, link_button, server_badge, status_row};
@@ -18,7 +19,8 @@ pub enum ServersAction {
     Enter(ServerBrief),
     /// «Повторить» у строки «Сервер недоступен»: проверка сессии и список заново (Р8).
     Retry,
-    // Вариант User(UserLineAction) добавит задача 7 плана У6 вместе со строкой пользователя.
+    /// Действие строки пользователя внизу: поповер и «Выйти» (Р14).
+    User(UserLineAction),
 }
 
 /// Состояние списка (5.1): грузится, готов или сервис не ответил.
@@ -39,6 +41,9 @@ pub struct Servers {
     pub status: ServersStatus,
     /// Серверы с сервиса в порядке привычки: последний открытый — первый (Р10).
     pub list: Vec<ServerBrief>,
+    /// Состояние строки пользователя между кадрами — открыт ли её поповер
+    /// (`shell::Chrome`, как у лобби и комнаты).
+    pub chrome: shell::Chrome,
 }
 
 /// Тексты экрана (У5, раздел 6).
@@ -57,8 +62,9 @@ const EMPTY_HEIGHT: f32 = 132.0;
 /// Строка состояния резервирует высоту и пустой (прототип: `min-height: 20px`).
 const STATUS_HEIGHT: f32 = 20.0;
 
-/// Рисует экран и возвращает действия пользователя за этот кадр.
-pub fn show(ui: &mut egui::Ui, state: &mut Servers) -> Vec<ServersAction> {
+/// Рисует экран и возвращает действия пользователя за этот кадр. Строка пользователя
+/// внизу — по учётной записи окна; `None` — строки нет (Р8).
+pub fn show(ui: &mut egui::Ui, state: &mut Servers, account: Option<&Account>) -> Vec<ServersAction> {
     let mut actions = Vec::new();
 
     // Внизу окна — строка о шифровании (5.1); над ней — весь экран.
@@ -86,6 +92,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut Servers) -> Vec<ServersAction> {
                 ServersStatus::Loading | ServersStatus::Unavailable => {}
             }
             status_line(ui, state, &mut actions);
+            // Строка пользователя над строкой о шифровании (У5 5.2, Р14): поповер
+            // строки — общая `shell::user_line`, состояние — в `chrome` экрана.
+            if let Some(account) = account {
+                let shown = shell::user_line(ui, account, &mut state.chrome);
+                actions.extend(shown.into_iter().map(ServersAction::User));
+            }
         });
 
     actions
@@ -179,6 +191,16 @@ fn status_line(ui: &mut egui::Ui, state: &Servers, actions: &mut Vec<ServersActi
 mod tests {
     use super::*;
 
+    /// Учётная запись пользователя: как в тестах окна (`testkit::account`).
+    fn account() -> Account {
+        Account {
+            id: "me-id".into(),
+            username: "dima".into(),
+            display_name: "Дима".into(),
+            is_admin: false,
+        }
+    }
+
     /// Нарисованные тексты кадра с их положением.
     type Texts = Vec<(String, egui::Pos2)>;
 
@@ -189,11 +211,11 @@ mod tests {
             ..Default::default()
         };
         ctx.run_ui(input.clone(), |ui| {
-            let _ = show(ui, state);
+            let _ = show(ui, state, Some(&account()));
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
-        let mut output = ctx.run_ui(input, |ui| actions = show(ui, state));
+        let mut output = ctx.run_ui(input, |ui| actions = show(ui, state, Some(&account())));
         let shapes = std::mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
         let texts = shapes
@@ -232,10 +254,19 @@ mod tests {
                 events: vec![event],
                 ..Default::default()
             };
-            let output = ctx.run_ui(input, |ui| actions = show(ui, state));
+            let output = ctx.run_ui(input, |ui| actions = show(ui, state, Some(&account())));
             output.drop_without_applying_deltas();
         }
         actions
+    }
+
+    /// Экран со списком из одного сервера — для кликов.
+    fn one_server() -> Servers {
+        Servers {
+            status: ServersStatus::Ready,
+            list: list(&[("id-штаб", "Штаб")]),
+            chrome: shell::Chrome::default(),
+        }
     }
 
     #[test]
@@ -244,6 +275,7 @@ mod tests {
         let mut state = Servers {
             status: ServersStatus::Ready,
             list: Vec::new(),
+            chrome: shell::Chrome::default(),
         };
         let (actions, texts) = show_offscreen(&ctx, &mut state);
         assert!(actions.is_empty(), "без ввода действий нет");
@@ -256,6 +288,44 @@ mod tests {
             !text(LOADING) && !text(NO_SERVER),
             "пустой готовый список — без строки состояния"
         );
+        // Строка пользователя на месте: учётная запись известна (Р14).
+        assert!(text("Дима · @dima"), "низ окна — строка пользователя «Имя · @логин»");
+    }
+
+    /// Строки пользователя нет, пока учётной записи нет (Р8): молчаливая проверка
+    /// запуска ещё идёт или не удалась.
+    #[test]
+    fn user_line_waits_for_the_account() {
+        let ctx = egui::Context::default();
+        let mut state = Servers {
+            status: ServersStatus::Loading,
+            list: Vec::new(),
+            chrome: shell::Chrome::default(),
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))),
+            ..Default::default()
+        };
+        let mut texts = Texts::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                let _ = show(ui, &mut state, None);
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            texts = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some((text.galley.text().to_string(), text.pos)),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(
+            !texts.iter().any(|(t, _)| t == "Дима · @dima") && !texts.iter().any(|(t, _)| t == "Выйти"),
+            "без учётной записи строки пользователя нет (Р8)"
+        );
+        assert!(texts.iter().any(|(t, _)| t == LOADING));
     }
 
     #[test]
@@ -264,6 +334,7 @@ mod tests {
         let mut state = Servers {
             status: ServersStatus::Ready,
             list: list(&[("id-штаб", "Штаб"), ("id-кладовка", "Кладовка")]),
+            chrome: shell::Chrome::default(),
         };
         let (actions, texts) = show_offscreen(&ctx, &mut state);
         for name in ["Штаб", "Кладовка"] {
@@ -283,10 +354,7 @@ mod tests {
         // по своему тексту; тема приложения выключает выделение — клик доходит до строки.
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let mut state = Servers {
-            status: ServersStatus::Ready,
-            list: list(&[("id-штаб", "Штаб")]),
-        };
+        let mut state = one_server();
         let (_, texts) = show_offscreen(&ctx, &mut state);
         let target = texts.iter().find(|(t, _)| t == "Штаб").map_or_else(
             || panic!("«Штаб» не нарисован"),
@@ -309,6 +377,7 @@ mod tests {
         let mut state = Servers {
             status: ServersStatus::Loading,
             list: Vec::new(),
+            chrome: shell::Chrome::default(),
         };
         let (_, texts) = show_offscreen(&ctx, &mut state);
         assert!(text(&texts, LOADING), "«Получаем список…» нарисовано");
@@ -317,6 +386,7 @@ mod tests {
         let mut state = Servers {
             status: ServersStatus::Unavailable,
             list: Vec::new(),
+            chrome: shell::Chrome::default(),
         };
         let (_, texts) = show_offscreen(&ctx, &mut state);
         assert!(text(&texts, NO_SERVER), "«Сервер недоступен» нарисовано");
@@ -327,10 +397,7 @@ mod tests {
         let actions = click_at(&ctx, &mut state, retry);
         assert_eq!(actions, [ServersAction::Retry], "«Повторить» — действие Retry");
 
-        let mut state = Servers {
-            status: ServersStatus::Ready,
-            list: list(&[("id-штаб", "Штаб")]),
-        };
+        let mut state = one_server();
         let (_, texts) = show_offscreen(&ctx, &mut state);
         assert!(
             !text(&texts, LOADING) && !text(&texts, NO_SERVER) && !text(&texts, RETRY),
@@ -347,6 +414,7 @@ mod tests {
             let mut state = Servers {
                 status,
                 list: list(&[("id-штаб", "Штаб")]),
+                chrome: shell::Chrome::default(),
             };
             let (_, texts) = show_offscreen(&ctx, &mut state);
             assert!(

@@ -8,6 +8,7 @@ use crate::session::{CONNECTION_CONNECTED, JoinError, SessionCommand, Sharing, U
 use crate::share::capture::CaptureTarget;
 use crate::ui::screens::lobby::{Lobby, Poll};
 use crate::ui::screens::login::{Login, LoginStatus};
+use crate::ui::screens::profile::{NAME_NOT_SAVED, PASSWORD_CHANGED, WRONG_OLD_PASSWORD};
 use crate::ui::screens::room::Room;
 use crate::ui::screens::servers::{Servers, ServersStatus};
 
@@ -31,12 +32,18 @@ impl App {
             ApiOutcome::Servers(result) => self.apply_servers(result),
             ApiOutcome::View { server, result } => self.apply_view(&server, result),
             ApiOutcome::RoomPoll { server, result } => self.apply_room_poll(&server, result),
+            ApiOutcome::Name(result) => self.apply_name(result),
+            ApiOutcome::Password { new, result } => self.apply_password(new, result),
         }
     }
 
-    /// Ответ на «Войти» (Р9): успех — токен и учётная запись в окно и конфиг, «Ваши
-    /// серверы» с загрузкой списка; отказ — строка состояния, поля остаются.
+    /// Ответ на «Войти» (Р9) и на авто-перелогин после смены пароля (Р15): чей это
+    /// ответ, различает `pending_relogin` — экрану «Вход» чужой ответ не применить.
     fn apply_login(&mut self, result: Result<api::Login, ApiError>) {
+        if self.pending_relogin {
+            self.apply_relogin(result);
+            return;
+        }
         // Поздний ответ (пользователь уже ушёл с «Входа») не применяется.
         let Screen::Login(state) = &mut self.screen else {
             return;
@@ -63,6 +70,76 @@ impl App {
         self.save_settings();
         self.screen = Screen::Servers(Servers::default());
         self.request_server_list();
+    }
+
+    /// Ответ авто-перелогина (Р15): успех — новый токен в конфиг, учётная запись
+    /// свежая, тост и закрытие профиля; неудача — сессий больше нет (токен отозван
+    /// сменой пароля): токен стёрт, «Вход», как Р8.
+    fn apply_relogin(&mut self, result: Result<api::Login, ApiError>) {
+        self.pending_relogin = false;
+        if let Ok(login) = result {
+            self.settings.session_token = login.token;
+            self.account = Some(login.account);
+            self.save_settings();
+            self.profile = None;
+            self.toasts.push(PASSWORD_CHANGED.to_string());
+        } else {
+            self.profile = None;
+            self.sign_out_silently();
+        }
+    }
+
+    /// Ответ смены отображаемого имени (Р15): успех — учётная запись на окне
+    /// обновляется сразу (строка пользователя и сайдбар рисуют из неё), своя плитка
+    /// получает имя через `Room::apply_name`, диалог закрывается; тоста нет —
+    /// подтверждение сам факт. Отказ — под секцией имени (Р17).
+    fn apply_name(&mut self, result: Result<Account, ApiError>) {
+        match result {
+            Ok(account) => {
+                let display_name = account.display_name.clone();
+                self.account = Some(account);
+                if let Some(view) = self.room_view() {
+                    view.apply_name(display_name);
+                }
+                self.profile = None;
+            }
+            Err(error) => {
+                if let Some(profile) = self.profile.as_mut() {
+                    profile.busy = false;
+                    profile.name_error = Some(match error {
+                        ApiError::Rejected => NAME_NOT_SAVED,
+                        other => other.message(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Ответ смены пароля (Р15): успех — сервис отозвал все сессии учётки, окно
+    /// перелогинивается само (`POST /api/login` с новым паролем); отказ — под секцией
+    /// пароля (Р17). Ответ перелогина придёт как `ApiOutcome::Login`.
+    fn apply_password(&mut self, new: String, result: Result<(), ApiError>) {
+        match result {
+            Ok(()) => {
+                self.pending_relogin = true;
+                let base = self.settings.service_url.clone();
+                let username = self
+                    .account
+                    .as_ref()
+                    .map(|account| account.username.clone())
+                    .unwrap_or_default();
+                self.request_login(base, username, new);
+            }
+            Err(error) => {
+                if let Some(profile) = self.profile.as_mut() {
+                    profile.busy = false;
+                    profile.password_error = Some(match error {
+                        ApiError::Rejected => WRONG_OLD_PASSWORD,
+                        other => other.message(),
+                    });
+                }
+            }
+        }
     }
 
     /// Ответ молчаливой проверки `/api/me` (Р8): учётная запись известна — за списком;
@@ -114,10 +191,12 @@ impl App {
     }
 
     /// 401 вне входа (Р8): сессии больше нет — токен стирается (и в файле), «Вход»
-    /// открывается без сообщений, адрес остаётся предзаполненным.
-    fn sign_out_silently(&mut self) {
+    /// открывается без сообщений, адрес остаётся предзаполненным. `pub(crate)`: тот же
+    /// выход делает и «Выйти» строки пользователя, и неудавшийся авто-перелогин (Р15).
+    pub(crate) fn sign_out_silently(&mut self) {
         self.settings.session_token.clear();
         self.account = None;
+        self.profile = None;
         self.save_settings();
         self.screen = Screen::Login(Login {
             service_url: self.settings.service_url.clone(),
@@ -163,17 +242,11 @@ impl App {
         self.save_settings();
         self.known_servers.retain(|known| known.id != server.id);
         self.known_servers.insert(0, server.clone());
-        // Строка пользователя — отображаемое имя учётной записи (Р8); в тестах его не
-        // бывает только у собранного вручную состояния.
-        let user_name = self
-            .account
-            .as_ref()
-            .map(|account| account.display_name.clone())
-            .unwrap_or_default();
         let audio = self.lobby_audio();
         // Состав нужен и лобби, и состоянию сервера: с ним лобби строится заново
-        // после комнаты (Р11), не дожидаясь нового ответа на открытие.
-        let lobby = Lobby::new(server.name.clone(), room, members.clone(), audio, user_name);
+        // после комнаты (Р11), не дожидаясь нового ответа на открытие. Строку
+        // пользователя сайдбар рисует по учётной записи окна (Р14).
+        let lobby = Lobby::new(server.name.clone(), room, members.clone(), audio);
         self.screen = Screen::Server(ServerState {
             id: server.id.clone(),
             name: server.name.clone(),
@@ -338,19 +411,26 @@ impl App {
     fn room_connected(&mut self) {
         // Имя комнаты сессия берёт из цели входа, а цель — из лобби; комнате нужен `RoomInfo`
         // лобби — с идентификатором.
-        let (server_name, info, user_name) = match &self.screen {
+        let (server_name, info) = match &self.screen {
             Screen::Server(state) => match &state.view {
-                ServerView::Lobby(lobby) => (state.name.clone(), lobby.room.clone(), lobby.user_name.clone()),
+                ServerView::Lobby(lobby) => (state.name.clone(), lobby.room.clone()),
                 ServerView::Room(_) => return,
             },
             _ => return,
         };
+        // Своя плитка — по учётной записи (Р15): имя из токена сервиса догонит её при
+        // следующем входе.
+        let display_name = self
+            .account
+            .as_ref()
+            .map(|account| account.display_name.clone())
+            .unwrap_or_default();
         // Медиа остаются и у приложения: через них окно и сессия делят кадры показа.
         let view = Room::new(
             self.media.clone(),
             info,
             server_name,
-            user_name,
+            display_name,
             self.settings.enhanced_noise_suppression_on,
             // Кнопка входит в последнем известном состоянии, без мигания до первого события.
             self.settings.microphone_on,
@@ -451,13 +531,8 @@ impl App {
             },
             _ => return,
         };
-        let user_name = self
-            .account
-            .as_ref()
-            .map(|account| account.display_name.clone())
-            .unwrap_or_default();
         let audio = self.lobby_audio();
-        let lobby = Lobby::new(server_name, room, members, audio, user_name);
+        let lobby = Lobby::new(server_name, room, members, audio);
         if let Screen::Server(state) = &mut self.screen {
             state.view = ServerView::Lobby(lobby);
         }
@@ -502,6 +577,50 @@ impl App {
                 .await
                 .unwrap_or(Err(ApiError::Unavailable));
             let _ = tx.send(ApiOutcome::View { server, result });
+        });
+    }
+
+    /// Вход: и «Войти» на экране входа, и авто-перелогин после смены пароля (Р15).
+    /// Чей это ответ, различает `pending_relogin` — оба приходят как `ApiOutcome::Login`.
+    /// `pub(crate)`: запрос шлёт и обработка «Войти» в `actions`.
+    pub(crate) fn request_login(&mut self, base: String, username: String, password: String) {
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            let result = tokio::task::spawn_blocking(move || api::login(&base, &username, &password))
+                .await
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::Login(result));
+        });
+    }
+
+    /// Смена отображаемого имени (Р15): `PUT /api/me`, в ответ — учётная запись.
+    /// `pub(crate)`: запрос шлёт обработка «Сохранить» в `actions`.
+    pub(crate) fn request_name_change(&mut self, display_name: String) {
+        let base = self.settings.service_url.clone();
+        let token = self.settings.session_token.clone();
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            let result = tokio::task::spawn_blocking(move || api::update_name(&base, &token, &display_name))
+                .await
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::Name(result));
+        });
+    }
+
+    /// Смена пароля (Р15): сервис отзывает все сессии учётки, включая текущую.
+    /// `pub(crate)`: запрос шлёт обработка «Сменить пароль» в `actions`.
+    pub(crate) fn request_password_change(&mut self, old: String, new: String) {
+        let base = self.settings.service_url.clone();
+        let token = self.settings.session_token.clone();
+        let tx = self.api_tx.clone();
+        self.rt().spawn(async move {
+            // Пароль для исходящего запроса — своя копия: `new` уходит в исход, чтобы
+            // авто-перелогин взял его оттуда (`ApiOutcome::Password` несёт новый пароль).
+            let password = new.clone();
+            let result = tokio::task::spawn_blocking(move || api::change_password(&base, &token, &old, &password))
+                .await
+                .unwrap_or(Err(ApiError::Unavailable));
+            let _ = tx.send(ApiOutcome::Password { new, result });
         });
     }
 
