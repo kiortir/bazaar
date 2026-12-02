@@ -1,0 +1,5 @@
+#!/bin/sh
+# Гейт перед коммитом (conventions.md, §20): сборка тестами, clippy -D warnings,
+# канонический формат. Линт-долг выжжен 2026-11-27 (§19) — гейт неснимаемый.
+cargo c || exit 1
+cargo cl -- -D warnings && cargo fmt --check || exit 1

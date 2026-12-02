@@ -6,8 +6,15 @@ use std::{fs, io, path::Path};
 /// Сбой посреди записи не портит прежнее содержимое и не оставляет временный файл.
 /// Если заменить цель не вышло — на Windows её может держать открытой другая программа, —
 /// файл перезаписывается на месте.
+///
+/// # Errors
+///
+/// Временный файл не записался — `io::Error` записи; цель не заменилась и на месте
+/// не перезаписалась — `io::Error` перезаписи.
 pub fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let temporary = path.with_file_name(format!(".{name}.tmp"));
     if let Err(error) = fs::write(&temporary, contents) {
         let _ = fs::remove_file(&temporary);
@@ -22,6 +29,10 @@ pub fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 /// Перезаписывает файл на месте, не создавая новый: на переполненном диске для нового файла
 /// может не найтись места. Сбой посреди записи портит содержимое.
+///
+/// # Errors
+///
+/// Файл не открылся на запись, запись не удалась или длину не изменили — `io::Error`.
 pub fn overwrite_in_place(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = fs::File::options().write(true).open(path)?;
     io::Write::write_all(&mut file, contents)?;
@@ -30,7 +41,11 @@ pub fn overwrite_in_place(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use super::*;
 
@@ -38,7 +53,11 @@ mod tests {
 
     /// Своё имя на тест: тесты идут параллельно.
     fn temp_path() -> PathBuf {
-        let unique = format!("kiotalk-files-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let unique = format!(
+            "kiotalk-files-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         std::env::temp_dir().join(unique).join("nested").join("data.json")
     }
 

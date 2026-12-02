@@ -1,9 +1,14 @@
+// В тестах разворачивать ошибки — норма (conventions.md, раздел 11).
+#![cfg_attr(
+    test,
+    expect(clippy::unwrap_used, reason = "тесты намеренно разворачивают ошибки через unwrap")
+)]
+
 pub const APP_NAME: &str = "kiotalk";
 /// Папка в «Документах», куда по умолчанию складываются записи.
 pub const RECORDINGS_DIR: &str = "Kiotalk";
 
 pub mod files;
-pub mod invite;
 pub mod recording;
 pub mod screen;
 pub mod settings;

@@ -1,0 +1,3 @@
+# Скрипты хуков — только LF: sh не переносит CRLF в shebang.
+.githooks/** text eol=lf
+*.sh text eol=lf

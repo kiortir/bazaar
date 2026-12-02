@@ -2,14 +2,26 @@
 name = "kiotalk-core"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+# Частный проект; cargo-deny требует лицензию и на собственные крейты (deny.toml).
+license = "LicenseRef-Proprietary"
 
 [dependencies]
-base64.workspace = true
-hmac.workspace = true
 serde.workspace = true
-sha2.workspace = true
 toml = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 fs2 = "0.4"
 humantime.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "basics"
+harness = false
+
+[lints]
+workspace = true

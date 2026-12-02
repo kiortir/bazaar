@@ -1,16 +1,18 @@
-//! Зонд самозахвата: проверяет `self_capture::SelfCapture` на живом устройстве —
+//! Зонд самозахвата: проверяет `capture::Capture` на живом устройстве —
 //! приходят ли кадры своего микрофона в 48 кГц моно. Временный инструмент разбора,
 //! после разбора удалить.
 //!
 //! Запуск: `cargo run -p kiotalk-client --example self_capture_probe -- <секунды> [<guid устройства>]`
 
-use std::{sync::mpsc, time::{Duration, Instant}};
+// Отладочный инструмент: печатает в терминал.
+#![expect(
+    clippy::print_stdout,
+    reason = "зонд живого захвата: вывод в терминал — его назначение"
+)]
 
-// Модуль подключается из исходника бинаря: у крейта нет библиотечной цели.
-#[path = "../src/self_capture.rs"]
-mod self_capture;
+use std::time::{Duration, Instant};
 
-use self_capture::SelfCapture;
+use kiotalk_client::audio::capture::Capture;
 
 fn main() {
     env_logger::init();
@@ -18,8 +20,10 @@ fn main() {
     let seconds: u64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(5);
     let device = args.next();
 
-    let (tx, rx) = mpsc::channel();
-    let capture = match SelfCapture::start(device.clone(), tx) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    // Канал смерти захвату нужен, зонду не полезен: приёмник бросается сразу.
+    let (ended, _ended_rx) = tokio::sync::mpsc::unbounded_channel();
+    let capture = match Capture::start(device.clone(), tx, ended) {
         Ok(capture) => capture,
         Err(error) => {
             println!("захват не начался: {error}");
@@ -27,7 +31,10 @@ fn main() {
         }
     };
     let _guard = capture; // живёт до конца прогона
-    println!("захват начался, устройство: {} — говорите у микрофона", device.as_deref().unwrap_or("по умолчанию"));
+    println!(
+        "захват начался, устройство: {} — говорите у микрофона",
+        device.as_deref().unwrap_or("по умолчанию")
+    );
 
     let started = Instant::now();
     let mut frames = 0u64;
@@ -35,7 +42,8 @@ fn main() {
     let mut peak: i16 = 0;
     let mut next_report = Duration::from_secs(1);
     while started.elapsed() < Duration::from_secs(seconds) {
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        // tokio-канал не даёт таймаута чтения; опрашиваем без блокировки и подстраховываемся паузой.
+        match rx.try_recv() {
             Ok(chunk) => {
                 frames += 1;
                 samples += chunk.len() as u64;
@@ -45,7 +53,7 @@ fn main() {
                     }
                 }
             }
-            Err(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
         if started.elapsed() >= next_report {
             next_report += Duration::from_secs(1);
@@ -58,11 +66,24 @@ fn main() {
             );
         }
     }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "метрики зонда — диагностика на глаз: точность u64 сверх f64 не нужна"
+    )]
     let seconds = seconds.max(1) as f64;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "метрики зонда — диагностика на глаз: точность u64 сверх f64 не нужна"
+    )]
+    let rate = frames as f64 / seconds;
     println!(
         "итог: {} кадров/с, пик {} — {}",
-        frames as f64 / seconds,
+        rate,
         peak,
-        if peak > 0 { "звук идёт" } else { "полная тишина: захват не работает" }
+        if peak > 0 {
+            "звук идёт"
+        } else {
+            "полная тишина: захват не работает"
+        }
     );
 }

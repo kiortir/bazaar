@@ -1,20 +1,13 @@
-mod api;
-mod app;
-mod recording_indicator;
-mod recorder;
-mod room_screen;
-mod screen_capture;
-mod screen_view;
-mod self_capture;
-mod session;
-mod start_screen;
+//! Тонкий запуск (conventions.md §8): logger, окно, `App` из фасада `lib.rs`.
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
     let options = eframe::NativeOptions {
-        // Окно просторнее, чем до показа экрана: основная площадь должна быть близка к кадру 1080p,
-        // иначе текст на чужом экране мелкий.
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]),
+        // Вход всегда открывается на «Ваших серверах»: окно 760×600 и уменьшать его нельзя;
+        // окно сервера 1280×800 (минимум 960×600) ставится командой при открытии лобби.
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([760.0, 600.0])
+            .with_min_inner_size([760.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -23,7 +16,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             // Стандартное Ctrl+Q закрывало бы окно в обход вопроса о записи.
             cc.egui_ctx.options_mut(|options| options.quit_shortcuts.clear());
-            Ok(Box::new(app::App::new(cc.egui_ctx.clone())))
+            Ok(Box::new(kiotalk_client::app::App::new(cc.egui_ctx.clone())))
         }),
     )
 }

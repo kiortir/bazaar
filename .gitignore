@@ -1,3 +1,7 @@
 /target
 /.worktrees/
 /webrtc-prebuilt/
+/deploy/docker/data/
+/.superpowers/
+/crates/link-service/admin-ui/node_modules/
+/crates/link-service/admin-ui/tsconfig.tsbuildinfo

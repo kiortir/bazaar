@@ -1,21 +1,75 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/client", "crates/link-service"]
+members = ["crates/core", "crates/client", "crates/admin", "crates/link-service", "crates/e2e"]
 
 [workspace.dependencies]
 kiotalk-core = { path = "crates/core" }
 anyhow = "1"
+# Хеш паролей учётных записей (У1): параметры OWASP — умолчания крейта.
+argon2 = "0.5"
 base64 = "0.22"
+# Команды административной строки (У3).
+clap = { version = "4", features = ["derive"] }
+# Бенчи горячих путей (core: основы; client: кадр DFN, RNNoise, ресемплер).
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 env_logger = "0.11"
 futures-util = "0.3"
-hmac = "0.12"
 humantime = "2"
 log = "0.4"
+proptest = "1"
 rand = "0.8"
+# Скрытый ввод пароля в терминале (зонтик, раздел 8).
+rpassword = "7"
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+# Идентификаторы учётных записей: UUIDv7 упорядочен по времени заводки (У1).
+uuid = { version = "1", features = ["std", "v7", "rng"] }
+
+# Линты воркспейса (conventions.md, раздел 19). Всё — предупреждения, чтобы долг
+# был виден при разработке; гейт «ноль предупреждений» включается командой
+# `cargo clippy --workspace --all-targets -- -D warnings` после выжигания текущего
+# долга (запланированная мутация кода). Нечего выжигать — deny сразу.
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+# Cargo ставит `bench` бенч-целям, но в списке известных rustc его нет (OW-2).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bench)'] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Из restriction — набор полный, масочных отключений семейств нет: каждое
+# исключение — точечный #[expect] с reason (строка, функция, модуль).
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+exit = "warn"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+# Отладочные print'ы — только в examples и на старте сервиса; там — allow с reason.
+print_stdout = "warn"
+print_stderr = "warn"
+# Каждый unsafe-блок объясняет, почему он безопасен.
+undocumented_unsafe_blocks = "warn"
+rc_mutex = "warn"
+# Зависимости без звёздочек; модули — только в стиле `foo.rs` + `foo/`.
+wildcard_dependencies = "deny"
+mod_module_files = "warn"
+# Любое исключение — только #[expect(…, reason = "…")]: expect сам истекает,
+# когда линт перестаёт срабатывать на своей области, — отписки не живут вечно.
+# allow запрещён; атрибут без reason — ошибка (проверено на clippy 1.100:
+# allow_attributes_without_reason ловит и expect без reason). Pedantic включён
+# целиком (cast-семейство, doc_markdown, must_use_candidate — долг на
+# выжигание на местах, см. §19).
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 
 [profile.release]
 lto = "thin"
@@ -25,3 +79,35 @@ codegen-units = 1
 # статически слинкованным libwebrtc не раздувается до ~0.5 ГБ.
 [profile.dev]
 debug = "line-tables-only"
+
+# Отладочная сборка без оптимизации проваливает кадры DFN (3,5 мс на кадр — спека A9,
+# раздел 6). С этими профилями кадр укладывается в 0,8 мс, создание модели — 0,35–0,46 с.
+[profile.dev.package.deep_filter]
+opt-level = 3
+[profile.dev.package.tract-core]
+opt-level = 3
+[profile.dev.package.tract-data]
+opt-level = 3
+[profile.dev.package.tract-hir]
+opt-level = 3
+[profile.dev.package.tract-linalg]
+opt-level = 3
+[profile.dev.package.tract-nnef]
+opt-level = 3
+[profile.dev.package.tract-onnx]
+opt-level = 3
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3
+[profile.dev.package.tract-pulse]
+opt-level = 3
+[profile.dev.package.tract-pulse-opl]
+opt-level = 3
+[profile.dev.package.ndarray]
+opt-level = 3
+[profile.dev.package.matrixmultiply]
+opt-level = 3
+# RNNoise работает на каждом кадре воздушного пути всегда (tract.rs): без оптимизации
+# отладочная сборка подходит к бюджету реального времени на кадр 10 мс — отсюда
+# вялый индикатор уровня и подползающая задержка в dev-сборке.
+[profile.dev.package.nnnoiseless]
+opt-level = 3

@@ -1,3 +1,5 @@
 target
 .git
 .superpowers
+webrtc-prebuilt
+deploy/*/data

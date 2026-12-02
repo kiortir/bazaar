@@ -1,377 +1,618 @@
-use std::{future::Future, pin::Pin, sync::Arc};
-use std::time::{Duration, SystemTime};
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{FromRequest, Request, State},
-    http::{HeaderMap, StatusCode},
+    body::Bytes,
+    extract::{Path, State},
+    http::{
+        HeaderMap, HeaderName, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_TYPE},
+    },
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
-use humantime::format_rfc3339_seconds;
-use serde::{Deserialize, Serialize};
-
-use kiotalk_core::invite::Invite;
-use kiotalk_core::APP_NAME;
-use livekit_api::services::{LiveKitApi, ServerError, ServerErrorCode, ServiceError};
-use livekit_api::services::room::CreateRoomOptions;
 
 use crate::{
+    auth::{self, Identity, LoginLimiter},
     config::Config,
-    links::{new_invite, now_unix},
+    http::dto::{
+        AccountDto, AccountsResponse, AddMemberRequestDto, ApiError, ChangePasswordRequestDto, CreateAccountRequestDto,
+        CreateServerRequestDto, LoginRequestDto, LoginResponse, MemberDto, MyServersResponse, ParticipantDto,
+        ParticipantsResponse, RoomDto, ServerDto, ServerOverviewDto, ServerResponse, ServersResponse,
+        SetPasswordRequestDto, UpdateMeRequestDto,
+    },
+    http::gate::RoomGate,
+    ident::{random_account_id, random_id, random_key, random_session_token},
+    store::{self, DEFAULT_ROOM_ID, DEFAULT_ROOM_NAME, Store, StoredAccount, StoredRoom, StoredServer, StoredSession},
     tokens::{TokenConfig, TokenError, TokenResponse, issue_token},
 };
-
-pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-#[derive(Debug)]
-pub struct RoomError(pub String);
-
-/// Создаёт комнату на сервере LiveKit или убеждается, что она уже есть.
-pub trait RoomGate: Send + Sync {
-    fn ensure(&self, room: String) -> BoxFut<'static, Result<(), RoomError>>;
-}
 
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub gate: Arc<dyn RoomGate>,
-}
-
-#[derive(Deserialize)]
-pub struct TokenRequestDto {
-    pub room: String,
-    pub exp: u64,
-    pub sig: String,
-    pub name: String,
-}
-
-#[derive(Serialize)]
-pub struct RoomResponse {
-    pub url: String,
-    pub expires_at: String,
-}
-
-pub enum ApiError {
-    Unauthorized,
-    BadRequest,
-    InvalidInvite,
-    RoomUnavailable(String),
-}
-
-/// Создаёт комнату через Server API LiveKit.
-pub struct LiveKitGate {
-    pub api: Arc<LiveKitApi>,
-}
-
-impl RoomGate for LiveKitGate {
-    fn ensure(&self, room: String) -> BoxFut<'static, Result<(), RoomError>> {
-        let api = Arc::clone(&self.api);
-        Box::pin(async move {
-            let options = CreateRoomOptions { empty_timeout: 300, max_participants: 10, ..Default::default() };
-            match api.room().create_room(&room, options).await {
-                Ok(_) => Ok(()),
-                // Комната уже создана: это норма, когда по одной ссылке входят несколько человек.
-                Err(ServiceError::Twirp(ServerError::Twirp(code)))
-                    if code.code == ServerErrorCode::ALREADY_EXISTS =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(RoomError(error.to_string())),
-            }
-        })
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let (status, code, detail) = match self {
-            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized", String::new()),
-            Self::BadRequest => (StatusCode::BAD_REQUEST, "bad_request", String::new()),
-            Self::InvalidInvite => (StatusCode::FORBIDDEN, "invalid_invite", String::new()),
-            Self::RoomUnavailable(detail) => (StatusCode::SERVICE_UNAVAILABLE, "room_unavailable", detail),
-        };
-        let body = if detail.is_empty() {
-            serde_json::json!({ "error": code })
-        } else {
-            serde_json::json!({ "error": code, "detail": detail })
-        };
-        (status, Json(body)).into_response()
-    }
-}
-
-/// Тело запроса токена. Любое отклонение от JSON-контракта — 400 bad_request,
-/// а не стандартные ответы axum (400 текстом, 422, 415).
-struct TokenRequest(TokenRequestDto);
-
-impl<S> FromRequest<S> for TokenRequest
-where
-    S: Send + Sync,
-{
-    type Rejection = ApiError;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match Json::<TokenRequestDto>::from_request(req, state).await {
-            Ok(Json(request)) => Ok(Self(request)),
-            Err(_) => Err(ApiError::BadRequest),
-        }
-    }
+    pub store: Arc<dyn Store>,
+    /// Способ входа: сейчас «пароль», позже — «внешний провайдер» (зонтик, раздел 4).
+    pub identity: Arc<dyn Identity>,
+    /// Счётчик неудачных входов: пауза при переборе.
+    pub limiter: Arc<LoginLimiter>,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/j", get(page))
-        .route("/api/rooms", post(create_room))
-        .route("/api/token", post(token))
+        .route("/api/login", post(login))
+        .route("/api/me", get(me).put(update_me))
+        .route("/api/logout", post(logout))
+        .route("/api/me/password", post(change_password))
+        .route("/api/accounts", post(create_account).get(list_accounts))
+        .route("/api/accounts/{username}/password", post(admin_set_password))
+        .route("/api/my/servers", get(my_servers))
+        .route("/api/my/servers/{id}", delete(leave_server))
+        .route("/api/servers", post(create_server).get(list_servers))
+        .route("/api/servers/{id}", get(server_view))
+        .route("/api/servers/{id}/members", post(add_member))
+        .route("/api/servers/{id}/members/{username}", delete(remove_member))
+        .route("/api/servers/{id}/rooms/{room}/participants", get(participants))
+        .route("/api/servers/{id}/rooms/{room}/token", post(token))
+        .route("/admin", get(admin_page))
+        .route("/admin/admin.css", get(admin_stylesheet))
+        .route("/admin/admin.js", get(admin_script))
         .with_state(state)
 }
 
-/// Заглушка для людей, открывших ссылку в браузере.
-async fn page() -> impl IntoResponse {
-    let html = format!(
-        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>{APP_NAME}</title></head>\
-         <body style=\"font-family:sans-serif;padding:2rem\"><h1>{APP_NAME}</h1>\
-         <p>Откройте эту ссылку в приложении {APP_NAME}.</p></body></html>"
-    );
-    ([(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], html)
+/// Страница и ассеты веб-консоли администратора: собираются Vite из `admin-ui/`,
+/// встраиваются в бинарь — деплой не везёт файлы отдельно (спека У4, разделы 3 и 6).
+const ADMIN_PAGE_HTML: &str = include_str!("../assets/admin/index.html");
+const ADMIN_STYLESHEET_CSS: &str = include_str!("../assets/admin/admin.css");
+const ADMIN_SCRIPT_JS: &str = include_str!("../assets/admin/admin.js");
+
+/// CSP консоли: внешних ресурсов нет по построению; `frame-ancestors` — отдельно,
+/// у неё нет значения по умолчанию из `default-src` (спека У4, раздел 3).
+const ADMIN_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+/// Ответ со статикой консоли: тип, запрет кэша и CSP на каждом файле.
+fn admin_asset(content_type: &'static str, body: &'static str) -> Response {
+    (
+        [
+            (CONTENT_TYPE, content_type),
+            (CACHE_CONTROL, "no-store"),
+            (HeaderName::from_static("content-security-policy"), ADMIN_CSP),
+        ],
+        body,
+    )
+        .into_response()
 }
 
-fn authorize(cfg: &Config, headers: &HeaderMap) -> Result<(), ApiError> {
+/// Страница консоли: отдаётся без сессии — сама и есть форма входа (спека У4, раздел 6).
+async fn admin_page() -> Response {
+    admin_asset("text/html; charset=utf-8", ADMIN_PAGE_HTML)
+}
+
+/// Стили консоли (спека У4, раздел 6).
+async fn admin_stylesheet() -> Response {
+    admin_asset("text/css; charset=utf-8", ADMIN_STYLESHEET_CSS)
+}
+
+/// Скрипт консоли (спека У4, раздел 6).
+async fn admin_script() -> Response {
+    admin_asset("text/javascript; charset=utf-8", ADMIN_SCRIPT_JS)
+}
+
+/// Секрет из заголовка `Authorization: Bearer …`.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get("authorization").and_then(|value| value.to_str().ok());
-    let secret = value.and_then(|value| value.strip_prefix("Bearer "));
-    match secret {
-        Some(secret) if secret_matches(&cfg.organizer_secret, secret) => Ok(()),
-        _ => Err(ApiError::Unauthorized),
-    }
+    value.and_then(|value| value.strip_prefix("Bearer "))
 }
 
-/// Сравнивает секреты за постоянное время: по длительности ответа нельзя подобрать секрет.
-fn secret_matches(expected: &str, actual: &str) -> bool {
-    let (expected, actual) = (expected.as_bytes(), actual.as_bytes());
-    expected.len() == actual.len()
-        && expected.iter().zip(actual).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+fn storage_error(error: &store::StoreError) -> ApiError {
+    log::error!("база сервиса ссылок: {error}");
+    ApiError::RoomUnavailable(format!("база данных: {error}"))
 }
 
-async fn create_room(
+/// Комната сервера по идентификатору из пути.
+fn room_of<'a>(server: &'a StoredServer, id: &str) -> Result<&'a StoredRoom, ApiError> {
+    server
+        .rooms
+        .iter()
+        .find(|room| room.id == id)
+        .ok_or(ApiError::UnknownRoom)
+}
+
+/// Имя комнаты `LiveKit`: `<id сервера>-<id комнаты>`. Техническое: пользователь его не видит.
+fn livekit_room_name(server_id: &str, room_id: &str) -> String {
+    format!("{server_id}-{room_id}")
+}
+
+/// Имя участника или сервера: от 1 до 64 символов после отбрасывания пробелов.
+fn name_is_valid(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && name.chars().count() <= 64
+}
+
+/// Создание сервера: только администратор. Создатель сразу попадает в состав.
+async fn create_server(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<RoomResponse>, ApiError> {
-    authorize(&state.cfg, &headers)?;
-    let invite = new_invite(&state.cfg, now_unix());
-    let url = invite.to_url(&state.cfg.public_url).map_err(|_| ApiError::BadRequest)?;
-    let expires = SystemTime::UNIX_EPOCH + Duration::from_secs(invite.expires_at);
-    Ok(Json(RoomResponse { url, expires_at: format_rfc3339_seconds(expires).to_string() }))
+    body: Bytes,
+) -> Result<Json<ServerOverviewDto>, ApiError> {
+    let account = session_account(&state, &headers)?;
+    if !account.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    // Единый разбор тел маршрутов У1: кривое тело — bad_request, а не ошибка
+    // экстрактора (спека У3, раздел 4).
+    let request: CreateServerRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    if !name_is_valid(&request.name) {
+        return Err(ApiError::BadRequest);
+    }
+    let server = StoredServer {
+        id: random_id(),
+        name: request.name.trim().to_string(),
+        key: random_key(),
+        rooms: vec![StoredRoom {
+            id: DEFAULT_ROOM_ID.to_string(),
+            name: DEFAULT_ROOM_NAME.to_string(),
+        }],
+    };
+    state
+        .store
+        .create_server(&server, &account.id, store::now_unix())
+        .map_err(|error| storage_error(&error))?;
+    Ok(Json(ServerOverviewDto::from(&server)))
 }
 
+/// Серверы, где состоит учётка запросившего.
+async fn my_servers(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<MyServersResponse>, ApiError> {
+    let account = session_account(&state, &headers)?;
+    let servers = state
+        .store
+        .my_servers(&account.id)
+        .map_err(|error| storage_error(&error))?;
+    Ok(Json(MyServersResponse {
+        servers: servers.iter().map(ServerOverviewDto::from).collect(),
+    }))
+}
+
+/// Все учётные записи: только администратору; хеши паролей наружу не выходят.
+async fn list_accounts(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<AccountsResponse>, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let accounts = state.store.accounts().map_err(|error| storage_error(&error))?;
+    Ok(Json(AccountsResponse {
+        accounts: accounts.iter().map(AccountDto::from).collect(),
+    }))
+}
+
+/// Все серверы: только администратору; тот же вид, что у «моих серверов».
+async fn list_servers(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<ServersResponse>, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let servers = state.store.servers().map_err(|error| storage_error(&error))?;
+    Ok(Json(ServersResponse {
+        servers: servers.iter().map(ServerOverviewDto::from).collect(),
+    }))
+}
+
+/// «Покинуть сервер»: состав уменьшается, право на связь теряется; идущая встреча
+/// не обрывается — у `RoomGate` операции выкидывания нет.
+async fn leave_server(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let account = session_account(&state, &headers)?;
+    let removed = state
+        .store
+        .remove_member(&id, &account.id)
+        .map_err(|error| storage_error(&error))?;
+    if !removed {
+        return Err(ApiError::UnknownMembership);
+    }
+    Ok(StatusCode::OK)
+}
+
+/// Просмотр сервера: имя, комнаты и полный состав. Не-участник — 403, но
+/// администратору-не-участнику можно: он управляет любым сервером (спека, раздел 3).
+async fn server_view(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ServerResponse>, ApiError> {
+    let account = session_account(&state, &headers)?;
+    let stored = state
+        .store
+        .server_by_id(&id)
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::UnknownServer)?;
+    let member = state
+        .store
+        .is_member(&id, &account.id)
+        .map_err(|error| storage_error(&error))?;
+    if !member && !account.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let members = state.store.members_of(&id).map_err(|error| storage_error(&error))?;
+    Ok(Json(ServerResponse {
+        server: ServerDto {
+            id: stored.id.clone(),
+            name: stored.name.clone(),
+        },
+        rooms: stored.rooms.iter().cloned().map(RoomDto::from).collect(),
+        members: members.iter().map(MemberDto::from).collect(),
+    }))
+}
+
+/// Добавление участника по логину: только администратор.
+async fn add_member(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<MemberDto>, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    // Единый разбор тел маршрутов У1: кривое тело — bad_request, а не ошибка
+    // экстрактора (спека У3, раздел 4).
+    let request: AddMemberRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    let Some(username) = store::normalize_username(&request.username) else {
+        // Невалидный логин не совпадёт ни с одной учёткой — тот же отказ.
+        return Err(ApiError::UnknownAccount);
+    };
+    state
+        .store
+        .server_by_id(&id)
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::UnknownServer)?;
+    let account = state
+        .store
+        .account_by_username(&username)
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::UnknownAccount)?;
+    state
+        .store
+        .add_member(&id, &account.id, store::now_unix())
+        .map_err(|error| match error {
+            // «Уже в составе» — ожидаемый отказ операции, остальное — сбой базы
+            // (OW-17b: контракт на вариантах, не на строке).
+            store::StoreError::AlreadyMember => ApiError::BadRequest,
+            other @ store::StoreError::Storage(_) => storage_error(&other),
+        })?;
+    Ok(Json(MemberDto::from(&account)))
+}
+
+/// Убирание участника по логину: только администратор.
+async fn remove_member(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, username)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    state
+        .store
+        .server_by_id(&id)
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::UnknownServer)?;
+    let Some(username) = store::normalize_username(&username) else {
+        return Err(ApiError::UnknownAccount);
+    };
+    let account = state
+        .store
+        .account_by_username(&username)
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::UnknownAccount)?;
+    let removed = state
+        .store
+        .remove_member(&id, &account.id)
+        .map_err(|error| storage_error(&error))?;
+    if !removed {
+        return Err(ApiError::UnknownMembership);
+    }
+    Ok(StatusCode::OK)
+}
+
+/// Кто в комнате сейчас: список `LiveKit` — как сейчас, но авторизация сессией и составом.
+async fn participants(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, room)): Path<(String, String)>,
+) -> Result<Json<ParticipantsResponse>, ApiError> {
+    let account = session_account(&state, &headers)?;
+    let stored = state
+        .store
+        .server_by_id(&id)
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::UnknownServer)?;
+    room_of(&stored, &room)?;
+    let member = state
+        .store
+        .is_member(&id, &account.id)
+        .map_err(|error| storage_error(&error))?;
+    if !member {
+        return Err(ApiError::Forbidden);
+    }
+    let asked = livekit_room_name(&stored.id, &room);
+    let listed = state
+        .gate
+        .participants(asked)
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(error.0))?;
+    Ok(Json(ParticipantsResponse {
+        participants: listed.into_iter().map(ParticipantDto::from).collect(),
+    }))
+}
+
+/// Порядок проверок: сессия, сервер, комната, состав, затем комната `LiveKit` и токен.
+/// Тела нет: личность берётся из учётной записи.
 async fn token(
     State(state): State<AppState>,
-    TokenRequest(request): TokenRequest,
+    headers: HeaderMap,
+    Path((id, room)): Path<(String, String)>,
 ) -> Result<Json<TokenResponse>, ApiError> {
-    let invite =
-        Invite::from_parts(&request.room, request.exp, &request.sig).map_err(|_| ApiError::BadRequest)?;
+    let account = session_account(&state, &headers)?;
+    let stored = state
+        .store
+        .server_by_id(&id)
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::UnknownServer)?;
+    room_of(&stored, &room)?;
+    let member = state
+        .store
+        .is_member(&id, &account.id)
+        .map_err(|error| storage_error(&error))?;
+    if !member {
+        return Err(ApiError::Forbidden);
+    }
+    let livekit_room = livekit_room_name(&stored.id, &room);
+    state
+        .gate
+        .ensure(livekit_room.clone())
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(error.0))?;
     let tokens = TokenConfig {
         livekit_url: state.cfg.livekit_url.clone(),
         livekit_key: state.cfg.livekit_key.clone(),
         livekit_secret: state.cfg.livekit_secret.clone(),
         token_ttl_secs: state.cfg.token_ttl_secs,
     };
-    let response = issue_token(&tokens, &invite, &state.cfg.link_secret, &request.name, now_unix())
-        .map_err(|error| match error {
-            TokenError::InvalidInvite => ApiError::InvalidInvite,
-            TokenError::BadName => ApiError::BadRequest,
-            TokenError::TokenSigning => ApiError::RoomUnavailable("не удалось подписать токен".to_string()),
+    let response =
+        issue_token(&tokens, &livekit_room, &stored.key, &account.id, &account.display_name).map_err(|error| {
+            match error {
+                TokenError::TokenSigning => ApiError::RoomUnavailable("не удалось подписать токен".to_string()),
+            }
         })?;
-    state.gate.ensure(invite.room.clone()).await.map_err(|error| ApiError::RoomUnavailable(error.0))?;
     Ok(Json(response))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use base64::Engine;
-    use http_body_util::BodyExt;
-    use kiotalk_core::invite::parse;
-    use tower::ServiceExt;
-    use crate::links::now_unix;
-    use serde_json::{Value, json};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+/// Единый отказ входа: по телу и статусу нельзя отличить несуществующий логин
+/// от неверного пароля (спека У1, раздел 6).
+fn wrong_credentials() -> ApiError {
+    ApiError::Unauthorized
+}
 
-    const LINK_SECRET: &[u8] = b"link-secret-for-tests";
-
-    struct RecordingGate {
-        calls: Arc<AtomicUsize>,
+/// Вход: верные данные — токен сессии и учётная запись, иные — один и тот же 401.
+async fn login(State(state): State<AppState>, body: Bytes) -> Result<Json<LoginResponse>, ApiError> {
+    let request: LoginRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    let Some(username) = store::normalize_username(&request.username) else {
+        // Логин вне набора символов не совпадёт ни с одной учёткой — тот же отказ.
+        return Err(wrong_credentials());
+    };
+    // Пауза при переборе — по нормализованному логину, до проверки данных.
+    let delay = state.limiter.delay(&username);
+    if delay > Duration::ZERO {
+        tokio::time::sleep(delay).await;
     }
-
-    impl RoomGate for RecordingGate {
-        fn ensure(&self, room: String) -> BoxFut<'static, Result<(), RoomError>> {
-            assert_eq!(room, "room1");
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(()) })
-        }
-    }
-
-    fn test_state(calls: Arc<AtomicUsize>) -> AppState {
-        AppState {
-            cfg: Arc::new(Config {
-                listen: "127.0.0.1:8080".to_string(),
-                public_url: "https://voice.example.com".to_string(),
-                livekit_url: "wss://voice.example.com".to_string(),
-                livekit_api: "http://127.0.0.1:7880".to_string(),
-                livekit_key: "key".to_string(),
-                livekit_secret: "secret".to_string(),
-                link_secret: LINK_SECRET.to_vec(),
-                organizer_secret: "org-secret".to_string(),
-                link_ttl_secs: 3_600,
-                token_ttl_secs: 600,
-            }),
-            gate: Arc::new(RecordingGate { calls }),
-        }
-    }
-
-    async fn call(
-        app: &Router,
-        method: &str,
-        uri: &str,
-        body: Option<Value>,
-        auth: Option<&str>,
-    ) -> (StatusCode, Value) {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("content-type", "application/json");
-        if let Some(secret) = auth {
-            request = request.header("authorization", format!("Bearer {secret}"));
-        }
-        let body = match body {
-            Some(value) => Body::from(value.to_string()),
-            None => Body::empty(),
-        };
-        let response = app.clone().oneshot(request.body(body).unwrap()).await.unwrap();
-        let status = response.status();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, json)
-    }
-
-    fn jwt_payload(token: &str) -> Value {
-        let payload = token.split('.').nth(1).unwrap();
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    fn token_body(invite: &Invite) -> Value {
-        json!({ "room": invite.room, "exp": invite.expires_at, "sig": invite.sig_b64(), "name": "Анна" })
-    }
-
-    #[tokio::test]
-    async fn rooms_without_secret_is_401() {
-        let app = router(test_state(Arc::new(AtomicUsize::new(0))));
-        let (status, json) = call(&app, "POST", "/api/rooms", None, None).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(json["error"], "unauthorized");
-    }
-
-    #[tokio::test]
-    async fn rooms_with_wrong_secret_is_401() {
-        let app = router(test_state(Arc::new(AtomicUsize::new(0))));
-        let (status, _) = call(&app, "POST", "/api/rooms", None, Some("nope")).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn rooms_with_secret_returns_verifiable_link() {
-        let before = now_unix();
-        let app = router(test_state(Arc::new(AtomicUsize::new(0))));
-        let (status, json) = call(&app, "POST", "/api/rooms", None, Some("org-secret")).await;
-        assert_eq!(status, StatusCode::OK);
-        let url = json["url"].as_str().unwrap();
-        let invite = parse(url).unwrap();
-        assert_eq!(invite.verify(LINK_SECRET, before), Ok(()));
-        assert!(invite.expires_at >= before + 3_600);
-        assert_eq!(invite.key().unwrap().len(), 32);
-        assert!(url.starts_with("https://voice.example.com/j#"));
-        assert!(json["expires_at"].as_str().unwrap().ends_with('Z'));
-    }
-
-    #[tokio::test]
-    async fn token_with_broken_sig_is_400() {
-        let app = router(test_state(Arc::new(AtomicUsize::new(0))));
-        let body = json!({ "room": "room1", "exp": 1, "sig": "***", "name": "Анна" });
-        let (status, json) = call(&app, "POST", "/api/token", Some(body), None).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(json["error"], "bad_request");
-    }
-
-    #[tokio::test]
-    async fn token_with_tampered_room_is_403() {
-        let app = router(test_state(Arc::new(AtomicUsize::new(0))));
-        let mut body = token_body(&Invite::create("room1", now_unix() + 600, [9; 32], LINK_SECRET));
-        body["room"] = json!("room2");
-        let (status, json) = call(&app, "POST", "/api/token", Some(body), None).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(json["error"], "invalid_invite");
-    }
-
-    #[tokio::test]
-    async fn token_for_expired_link_is_403() {
-        let app = router(test_state(Arc::new(AtomicUsize::new(0))));
-        let body = token_body(&Invite::create("room1", now_unix(), [9; 32], LINK_SECRET));
-        let (status, _) = call(&app, "POST", "/api/token", Some(body), None).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn token_with_blank_name_is_400() {
-        let app = router(test_state(Arc::new(AtomicUsize::new(0))));
-        let mut body = token_body(&Invite::create("room1", now_unix() + 600, [9; 32], LINK_SECRET));
-        body["name"] = json!("  ");
-        let (status, _) = call(&app, "POST", "/api/token", Some(body), None).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn token_with_valid_link_returns_token_and_creates_room() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let app = router(test_state(Arc::clone(&calls)));
-        let invite = Invite::create("room1", now_unix() + 600, [9; 32], LINK_SECRET);
-        let (status, json) = call(&app, "POST", "/api/token", Some(token_body(&invite)), None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["url"], "wss://voice.example.com");
-        let payload = jwt_payload(json["token"].as_str().unwrap());
-        assert_eq!(payload["video"]["room"], "room1");
-        assert_eq!(payload["video"]["roomJoin"], true);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn token_with_invalid_json_is_400() {
-        let app = router(test_state(Arc::new(AtomicUsize::new(0))));
-        let request = Request::builder()
-            .method("POST")
-            .uri("/api/token")
-            .header("content-type", "application/json")
-            .body(Body::from("{это не json"))
-            .unwrap();
-        let response = app.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn token_with_missing_field_is_400() {
-        let app = router(test_state(Arc::new(AtomicUsize::new(0))));
-        let body = json!({ "room": "room1", "exp": 1, "sig": "x" });
-        let (status, json) = call(&app, "POST", "/api/token", Some(body), None).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(json["error"], "bad_request");
-    }
-
-    #[test]
-    fn secret_matches_only_identical_secrets() {
-        assert!(secret_matches("organizer", "organizer"));
-        assert!(!secret_matches("organizer", "organize"));
-        assert!(!secret_matches("organizer", "organizers"));
-        assert!(!secret_matches("organizer", "organizeS"));
+    let identity = Arc::clone(&state.identity);
+    let user = username.clone();
+    let password = request.password.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let account = tokio::task::spawn_blocking(move || identity.verify(&user, &password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("проверка входа: {error}")))?
+        .map_err(|error| storage_error(&error))?;
+    if let Some(account) = account {
+        state.limiter.reset(&username);
+        let token = random_session_token();
+        let now = store::now_unix();
+        state
+            .store
+            .create_session(&StoredSession {
+                token_hash: store::session_token_hash(&token),
+                account_id: account.id.clone(),
+                created_at: now,
+                last_used: now,
+            })
+            .map_err(|error| storage_error(&error))?;
+        Ok(Json(LoginResponse {
+            token,
+            account: AccountDto::from(&account),
+        }))
+    } else {
+        state.limiter.record_failure(&username);
+        Err(wrong_credentials())
     }
 }
+
+/// Учётка сессии из `Authorization: Bearer …`. Нет или просрочена — 401.
+fn session_account(state: &AppState, headers: &HeaderMap) -> Result<StoredAccount, ApiError> {
+    let token = bearer(headers).ok_or(ApiError::Unauthorized)?;
+    auth::account_by_session(state.store.as_ref(), token, store::now_unix())
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::Unauthorized)
+}
+
+async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<AccountDto>, ApiError> {
+    let account = session_account(&state, &headers)?;
+    Ok(Json(AccountDto::from(&account)))
+}
+
+/// Смена отображаемого имени: меняет только `display_name` — пароль отдельным
+/// маршрутом, сессии и составы не трогает (спека У6, Р6). Проверка имени та же,
+/// что при создании учётки.
+async fn update_me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<AccountDto>, ApiError> {
+    let mut account = session_account(&state, &headers)?;
+    let request: UpdateMeRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    if !store::display_name_is_valid(&request.display_name) {
+        return Err(ApiError::BadRequest);
+    }
+    account.display_name = request.display_name.trim().to_string();
+    state
+        .store
+        .update_display_name(&account.id, &account.display_name)
+        .map_err(|error| storage_error(&error))?;
+    Ok(Json(AccountDto::from(&account)))
+}
+
+/// Выход: токен отзывается на сервисе; клиент свой стирает.
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<StatusCode, ApiError> {
+    let token = bearer(&headers).ok_or(ApiError::Unauthorized)?;
+    auth::account_by_session(state.store.as_ref(), token, store::now_unix())
+        .map_err(|error| storage_error(&error))?
+        .ok_or(ApiError::Unauthorized)?;
+    state
+        .store
+        .revoke_session(&store::session_token_hash(token))
+        .map_err(|error| storage_error(&error))?;
+    Ok(StatusCode::OK)
+}
+
+/// Смена пароля: старый проверяется, новый валидируется; все сессии учётки
+/// отзываются — включая текущую (зонтик: клиент перелогинивается сам).
+async fn change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let account = session_account(&state, &headers)?;
+    let request: ChangePasswordRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    let password_hash = account.password_hash.clone();
+    let old = request.old.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let old_is_correct = tokio::task::spawn_blocking(move || auth::verify_password(&password_hash, &old))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("проверка пароля: {error}")))?;
+    if !old_is_correct || !store::password_is_valid(&request.new) {
+        return Err(ApiError::BadRequest);
+    }
+    let password = request.new.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("хеширование пароля: {error}")))?
+        .map_err(ApiError::RoomUnavailable)?;
+    state
+        .store
+        .set_password(&account.id, &hash)
+        .map_err(|error| storage_error(&error))?;
+    state
+        .store
+        .revoke_account_sessions(&account.id)
+        .map_err(|error| storage_error(&error))?;
+    Ok(StatusCode::OK)
+}
+
+/// Создание учётки администратором. API создаёт только участников (спека У1, раздел 6).
+async fn create_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<AccountDto>, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let request: CreateAccountRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    let Some(username) = store::normalize_username(&request.username) else {
+        return Err(ApiError::BadRequest);
+    };
+    if !store::display_name_is_valid(&request.display_name) || !store::password_is_valid(&request.password) {
+        return Err(ApiError::BadRequest);
+    }
+    if state
+        .store
+        .account_by_username(&username)
+        .map_err(|error| storage_error(&error))?
+        .is_some()
+    {
+        return Err(ApiError::BadRequest); // логин занят
+    }
+    let password = request.password.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("хеширование пароля: {error}")))?
+        .map_err(ApiError::RoomUnavailable)?;
+    let account = StoredAccount {
+        id: random_account_id(),
+        username,
+        display_name: request.display_name.trim().to_string(),
+        password_hash: hash,
+        is_admin: false,
+    };
+    state
+        .store
+        .create_account(&account, store::now_unix())
+        .map_err(|error| storage_error(&error))?;
+    Ok(Json(AccountDto::from(&account)))
+}
+
+/// Сброс потерянного пароля учётки. Почты нет — сам человек восстановиться не
+/// может, пароль задаёт администратор (зонтик, раздел 6).
+async fn admin_set_password(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let admin = session_account(&state, &headers)?;
+    if !admin.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let request: SetPasswordRequestDto = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest)?;
+    if !store::password_is_valid(&request.password) {
+        return Err(ApiError::BadRequest);
+    }
+    let Some(username) = store::normalize_username(&username) else {
+        return Err(ApiError::BadRequest);
+    };
+    let Some(target) = state
+        .store
+        .account_by_username(&username)
+        .map_err(|error| storage_error(&error))?
+    else {
+        return Err(ApiError::UnknownAccount);
+    };
+    let password = request.password.clone();
+    // Блокирующий аргон2 — вне тредов tokio (conventions.md, раздел 13).
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|error| ApiError::RoomUnavailable(format!("хеширование пароля: {error}")))?
+        .map_err(ApiError::RoomUnavailable)?;
+    state
+        .store
+        .set_password(&target.id, &hash)
+        .map_err(|error| storage_error(&error))?;
+    state
+        .store
+        .revoke_account_sessions(&target.id)
+        .map_err(|error| storage_error(&error))?;
+    Ok(StatusCode::OK)
+}
+
+pub mod dto;
+pub mod gate;
+
+#[cfg(test)]
+mod tests;
