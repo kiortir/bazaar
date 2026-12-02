@@ -1,6 +1,6 @@
 //! Стек приёмки: контейнер livekit + сервис на временной базе + заводка состояния
 //! настоящими командами CLI (спека У7, Р6 — «та же цепочка, что у человека»).
-//! Один сценарий — один стек; уборка — в `Drop` частей.
+//! Один сценарий — один стек; уборка — в `Drop` частей и файла базы.
 
 use std::{
     path::{Path, PathBuf},
@@ -39,13 +39,12 @@ pub struct Seeded {
 
 /// Поднятый стек: сервис и заводка готовы, участники входят через [`Stack::login`].
 pub struct Stack {
-    /// Порядок полей = порядок уборки (снизу вверх): сначала контейнер, потом сервис.
-    #[expect(
-        dead_code,
-        reason = "поле держит контейнер живым: остановка — в `Drop` при разборке стека"
-    )]
-    container: Container,
-    _service: Running,
+    /// Порядок разбора задаёт [`Drop`] для `Stack`: сервис и контейнер останавливаются
+    /// до удаления файла базы (`Option` — поля вынимаются внутри `drop`).
+    container: Option<Container>,
+    service: Option<Running>,
+    /// Временная база стека: путь — для уборки в `Drop` и проверок сценариев.
+    db: PathBuf,
     /// Адрес сервиса: база для логина участников.
     pub base: String,
     /// Сервер и его единственная комната: идентификаторы и имена из заводки.
@@ -53,6 +52,27 @@ pub struct Stack {
     pub room_id: String,
     pub room_name: String,
     pub server_name: String,
+}
+
+/// Столько ждём, пока остановленные сервис и контейнер отпустят файл базы.
+const DB_REMOVE_TIMEOUT: Duration = Duration::from_secs(2);
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        drop(self.service.take());
+        drop(self.container.take());
+        let deadline = Instant::now() + DB_REMOVE_TIMEOUT;
+        loop {
+            match std::fs::remove_file(&self.db) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                // Успех, нет файла или время вышло: уборка — гигиена, не условие сценария.
+                _ => break,
+            }
+        }
+    }
 }
 
 impl Stack {
@@ -85,14 +105,21 @@ impl Stack {
             .await
             .map_err(|error| format!("задача заводки: {error}"))??;
         Ok(Self {
-            container,
-            _service: service,
+            container: Some(container),
+            service: Some(service),
+            db,
             base,
             server_id: seeded.server_id,
             room_id: seeded.room_id,
             room_name: seeded.room_name,
             server_name: seeded.server_name,
         })
+    }
+
+    /// Путь временной базы стека: сценарии проверяют по нему уборку в `Drop`.
+    #[must_use]
+    pub fn db_path(&self) -> &Path {
+        &self.db
     }
 
     /// Цель входа для [`crate::room::Member::join`]: настоящий логин учётки заводки,
