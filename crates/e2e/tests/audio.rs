@@ -13,7 +13,7 @@
 
 use std::{path::Path, time::Duration};
 
-use kiotalk_client::audio::capture::pull_synthetic;
+use kiotalk_client::audio::pullable::pull_synthetic;
 use kiotalk_client::session::{ParticipantRow, RecordingState, SessionCommand, UiEvent};
 use kiotalk_e2e::{room::Member, stack::Stack, wav};
 
