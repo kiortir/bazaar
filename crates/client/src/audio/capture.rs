@@ -152,14 +152,11 @@ impl Synthetic {
                 return Self::start_killable(tone, frames, ended, &token);
             }
         };
-        // Прежние виды канал смерти не используют: роняем неиспользованным, поведение
-        // прежних видов не меняется.
-        drop(ended);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("synthetic-capture".to_string())
-            .spawn(move || synthetic_loop(tone, &frames, &stop_for_thread))
+            .spawn(move || synthetic_loop(tone, &stop_for_thread, &frames, &ended, None))
             .map_err(|error| format!("нить синтетического захвата: {error}"))?;
         Ok(Self {
             stop,
@@ -192,18 +189,20 @@ impl Synthetic {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop);
-        let token_for_thread = token.to_string();
+        let token_for_thread = token.to_owned();
         let thread = std::thread::Builder::new()
             .name("synthetic-capture".to_string())
             .spawn(move || {
-                killable_loop(
+                synthetic_loop(
                     tone,
-                    &frames,
                     &stop_for_thread,
-                    kill_for_thread,
-                    &own_kill,
+                    &frames,
                     &ended,
-                    &token_for_thread,
+                    Some(Kill {
+                        rx: kill_for_thread,
+                        own: own_kill,
+                        token: token_for_thread,
+                    }),
                 );
             })
             .map_err(|error| {
@@ -244,34 +243,28 @@ fn next_frame(tone: Option<f64>, per_sample: f64, phase: &mut f64) -> Vec<i16> {
     }
 }
 
-/// Нить генератора: кадр 480 отсчётов каждые 10 мс, тон или тишина. Фаза копится
-/// приращением шага — ошибки накопления за минуты приёмки пренебрежимы. Нить
-/// заканчивается флагом остановки (`Drop`) или смертью приёмника кадров (тракт брошен).
-fn synthetic_loop(tone: Option<f64>, frames: &UnboundedSender<Vec<i16>>, stop: &AtomicBool) {
-    let per_sample = std::f64::consts::TAU * tone.unwrap_or(0.0) / f64::from(RATE);
-    let mut phase = 0.0f64;
-    while !stop.load(Ordering::Relaxed) {
-        if frames.send(next_frame(tone, per_sample, &mut phase)).is_err() {
-            return;
-        }
-        std::thread::sleep(SYNTHETIC_TICK);
-    }
+/// Ручка убийства нити: канал причины, своя ручка в реестре и жетон — всё, что
+/// нити нужно, чтобы умереть громко и снять свою запись. У простых видов её нет.
+struct Kill {
+    rx: UnboundedReceiver<String>,
+    own: UnboundedSender<String>,
+    token: String,
 }
 
-/// Нить убиваемой синтетики: генерация как у `synthetic_loop`, но перед каждым тиком
-/// нить проверяет канал убийства — пришла причина, шлёт её в `ended` и гаснет.
-/// Убиваемая синтетика умирает только громко; тихий конец у неё один — штатный `Drop`
-/// вместе с трактом (флаг остановки или смерть приёмника кадров). Уходя, нить снимает
-/// свою запись из реестра — но только пока ею владеет: после «выдёргивания» жетон мог
-/// занять новый захват, чужую запись нить не трогает.
-fn killable_loop(
+/// Нить генератора: кадр 480 отсчётов каждые 10 мс, тон или тишина. Фаза копится
+/// приращением шага — ошибки накопления за минуты приёмки пренебрежимы. Порядок
+/// перед каждым тиком: стоп-флаг (`Drop`), затем канал убийства. Причина убийства —
+/// громкий конец: она уходит в `ended`, и нить гаснет. Убиваемая синтетика умирает
+/// только громко; тихий конец у неё один — штатный `Drop` вместе с трактом (флаг
+/// остановки или смерть приёмника кадров). Уходя, нить с ручкой убийства снимает
+/// свою запись из реестра — но только пока ею владеет: после «выдёргивания» жетон
+/// мог занять новый захват, чужую запись нить не трогает.
+fn synthetic_loop(
     tone: Option<f64>,
-    frames: &UnboundedSender<Vec<i16>>,
     stop: &AtomicBool,
-    mut kill: UnboundedReceiver<String>,
-    own: &UnboundedSender<String>,
+    frames: &UnboundedSender<Vec<i16>>,
     ended: &UnboundedSender<String>,
-    token: &str,
+    mut kill: Option<Kill>,
 ) {
     let per_sample = std::f64::consts::TAU * tone.unwrap_or(0.0) / f64::from(RATE);
     let mut phase = 0.0f64;
@@ -279,8 +272,9 @@ fn killable_loop(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        // Причина убийства: громкий конец — в канал смерти тракта, затем нить гаснет.
-        if let Ok(reason) = kill.try_recv() {
+        if let Some(kill) = kill.as_mut()
+            && let Ok(reason) = kill.rx.try_recv()
+        {
             let _ = ended.send(reason);
             break;
         }
@@ -291,7 +285,9 @@ fn killable_loop(
     }
     // Снимает свою запись и только свою: если жетон после «выдёргивания» занял новый
     // захват, его запись не тронута — ручка живого захвата не пропадает.
-    release_token(token, own);
+    if let Some(kill) = kill {
+        release_token(&kill.token, &kill.own);
+    }
 }
 
 /// Частота кадров записи, Гц — как у писателя (`kiotalk_core::recording::SAMPLE_RATE`).
