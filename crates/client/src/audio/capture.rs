@@ -3,13 +3,18 @@
 //! Тракт передачи микрофона (`tract.rs`) читает кадры отсюда. Раньше модуль обслуживал
 //! только параллельную запись своего микрофона (с 2026-11-24), шаг 9 сделал его источником
 //! всей передачи. Приёмка E2E (спека 2026-11-27-e2e) открывает вместо WASAPI
-//! синтетический захват — идентификатор устройства с префиксом `synthetic:`.
+//! синтетический захват — идентификатор устройства с префиксом `synthetic:`; вид
+//! `pullable-<жетон>:<вид>` — убиваемая приёмкой (`pull_synthetic`), причина смерти
+//! уходит в канал смерти тракта (`ended`).
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, LazyLock, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 /// Префикс идентификатора синтетического устройства приёмки. Безопасно для живого
 /// клиента: идентификаторы из перечисления WASAPI — GUID, префикса в них нет, а выбор
@@ -42,8 +47,10 @@ impl Capture {
     /// (он же идентификатор WASAPI), `None` — системный по умолчанию. Идентификатор
     /// с префиксом `synthetic:` (`SYNTHETIC_PREFIX`) открывает генератор кадров
     /// приёмки вместо WASAPI: `synthetic:sine-<Гц>` — тон, `synthetic:silence` —
-    /// тишина. Кадры — 48 кГц, моно, i16. Ошибка возникает до возврата: захват либо
-    /// пошёл, либо сообщено, что не смог.
+    /// тишина, `synthetic:pullable-<жетон>:<вид>` — убиваемая приёмкой: «выдёргивание»
+    /// (`pull_synthetic`) гасит нить громко, причина уходит в `ended`. Кадры — 48 кГц,
+    /// моно, i16. Ошибка возникает до возврата: захват либо пошёл, либо сообщено,
+    /// что не смог.
     ///
     /// # Errors
     ///
@@ -55,7 +62,7 @@ impl Capture {
         ended: UnboundedSender<String>,
     ) -> Result<Self, String> {
         if let Some(spec) = device.as_deref().and_then(|id| id.strip_prefix(SYNTHETIC_PREFIX)) {
-            return Synthetic::start(spec, frames).map(|synthetic| Self {
+            return Synthetic::start(spec, frames, ended).map(|synthetic| Self {
                 source: Source::Synthetic(synthetic),
             });
         }
@@ -73,6 +80,84 @@ const SYNTHETIC_FRAME: usize = 480;
 /// вдали от клиппинга.
 const SYNTHETIC_AMPLITUDE: f64 = 4_000.0;
 
+/// Вид синтетики без жетона: `None` — тишина, `Some(Гц)` — тон. Тексты ошибок —
+/// прежние: их держат и простые виды, и внутренний вид `pullable-…`.
+fn parse_kind(kind: &str) -> Result<Option<f64>, String> {
+    if kind == "silence" {
+        return Ok(None);
+    }
+    let Some(freq) = kind.strip_prefix("sine-").and_then(|hz| hz.parse::<f64>().ok()) else {
+        return Err(format!(
+            "неизвестный вид синтетического устройства: {SYNTHETIC_PREFIX}{kind}"
+        ));
+    };
+    // Границы слышимого диапазона: вне их тон бессмыслен, а выше Найквиста — вырожден.
+    if !(1.0..=20_000.0).contains(&freq) {
+        return Err(format!("частота синтетического тона вне 1…20000 Гц: {freq}"));
+    }
+    Ok(Some(freq))
+}
+
+/// Разобранный вид синтетики после префикса `synthetic:`.
+enum Spec {
+    Silence,
+    Tone(f64),
+    /// `pullable-<жетон>:<вид>`: причина из канала убийства уходит в `ended`.
+    Pullable {
+        token: String,
+        tone: Option<f64>,
+    },
+}
+
+/// Разбирает вид до старта нити: неизвестный вид, вид без `:`, пустой жетон — `Err`.
+fn parse_spec(spec: &str) -> Result<Spec, String> {
+    let Some(rest) = spec.strip_prefix("pullable-") else {
+        return parse_kind(spec).map(|tone| match tone {
+            None => Spec::Silence,
+            Some(hz) => Spec::Tone(hz),
+        });
+    };
+    let Some((token, kind)) = rest.split_once(':') else {
+        return Err(format!(
+            "неизвестный вид синтетического устройства: {SYNTHETIC_PREFIX}{spec}"
+        ));
+    };
+    if token.is_empty() {
+        return Err("пустой жетон убиваемой синтетики".to_string());
+    }
+    let tone = parse_kind(kind)?;
+    Ok(Spec::Pullable {
+        token: token.to_string(),
+        tone,
+    })
+}
+
+/// Реестр убиваемой синтетики: жетон → отправитель канала убийства. Запись ставит
+/// старт `pullable-…`, снимает нить при завершении (любой причиной). Инициализация
+/// ленивая: `HashMap::new` не const на нынешнем тулчейне (E0015), компилятор предлагает
+/// `LazyLock` — на поведение не влияет, карта и мьютекс те же.
+static PULLABLE: LazyLock<Mutex<HashMap<String, UnboundedSender<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Смотр реестра: отравленный мьютекс не беда — паника держателя не портит карту.
+fn registry() -> MutexGuard<'static, HashMap<String, UnboundedSender<String>>> {
+    PULLABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// «Выдёргивает» убиваемое синтетическое устройство: нить генератора получает `reason`,
+/// шлёт её в канал смерти тракта (`ended`) и гаснет — тот же громкий конец, что у
+/// WASAPI-захвата при исчезновении устройства. `true` — живое устройство на жетоне
+/// получило причину; `false` — жетона нет (не создавался или уже умер). Ручка приёмки
+/// (спека У8): из живого клиента недостижима — идентификаторы WASAPI (GUID) не содержат
+/// префикса `synthetic:`.
+#[must_use]
+pub fn pull_synthetic(token: &str, reason: &str) -> bool {
+    let Some(sender) = registry().remove(token) else {
+        return false;
+    };
+    sender.send(reason.to_string()).is_ok()
+}
+
 /// Синтетический захват приёмки: кадры генератором вместо WASAPI, железо не
 /// открывается. Остановка — при `Drop`.
 struct Synthetic {
@@ -82,28 +167,67 @@ struct Synthetic {
 
 impl Synthetic {
     /// Запускает нить генератора; вид задаёт `spec` после префикса. Неизвестный вид —
-    /// `Err` до старта нити.
-    fn start(spec: &str, frames: UnboundedSender<Vec<i16>>) -> Result<Self, String> {
-        let tone = if spec == "silence" {
-            None
-        } else {
-            let Some(freq) = spec.strip_prefix("sine-").and_then(|hz| hz.parse::<f64>().ok()) else {
-                return Err(format!(
-                    "неизвестный вид синтетического устройства: {SYNTHETIC_PREFIX}{spec}"
-                ));
-            };
-            // Границы слышимого диапазона: вне их тон бессмыслен, а выше Найквиста — вырожден.
-            if !(1.0..=20_000.0).contains(&freq) {
-                return Err(format!("частота синтетического тона вне 1…20000 Гц: {freq}"));
+    /// `Err` до старта нити. Убиваемая синтетика (`pullable-…`) занимает жетон в
+    /// реестре и получает канал убийства; прежним видам канал смерти тракта не нужен.
+    fn start(spec: &str, frames: UnboundedSender<Vec<i16>>, ended: UnboundedSender<String>) -> Result<Self, String> {
+        let tone = match parse_spec(spec)? {
+            Spec::Silence => None,
+            Spec::Tone(hz) => Some(hz),
+            Spec::Pullable { token, tone } => {
+                return Self::start_killable(tone, frames, ended, &token);
             }
-            Some(freq)
         };
+        // Прежние виды канал смерти не используют: роняем неиспользованным, поведение
+        // прежних видов не меняется.
+        drop(ended);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("synthetic-capture".to_string())
             .spawn(move || synthetic_loop(tone, &frames, &stop_for_thread))
             .map_err(|error| format!("нить синтетического захвата: {error}"))?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// Убиваемая синтетика: жетон занимает реестр до старта нити — занятый жетон даёт
+    /// `Err`, живую синтетику не трогая. Спавн не удался — своя запись снимается
+    /// (детерминизм владения жетоном: запись живёт ровно пока жива нить).
+    fn start_killable(
+        tone: Option<f64>,
+        frames: UnboundedSender<Vec<i16>>,
+        ended: UnboundedSender<String>,
+        token: &str,
+    ) -> Result<Self, String> {
+        let (kill, kill_for_thread) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut guard = registry();
+            if guard.contains_key(token) {
+                return Err(format!("жетон убиваемой синтетики уже занят: {token}"));
+            }
+            guard.insert(token.to_string(), kill);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop);
+        let token_for_thread = token.to_string();
+        let thread = std::thread::Builder::new()
+            .name("synthetic-capture".to_string())
+            .spawn(move || {
+                killable_loop(
+                    tone,
+                    &frames,
+                    &stop_for_thread,
+                    kill_for_thread,
+                    &ended,
+                    &token_for_thread,
+                );
+            })
+            .map_err(|error| {
+                registry().remove(token);
+                format!("нить синтетического захвата: {error}")
+            })?;
         Ok(Self {
             stop,
             thread: Some(thread),
@@ -120,6 +244,24 @@ impl Drop for Synthetic {
     }
 }
 
+/// Очередной кадр генератора: 480 отсчётов, тишина или тон с накопленной фазой.
+fn next_frame(tone: Option<f64>, per_sample: f64, phase: &mut f64) -> Vec<i16> {
+    match tone {
+        None => vec![0; SYNTHETIC_FRAME],
+        Some(_) => (0..SYNTHETIC_FRAME)
+            .map(|_| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "синтетика PCM: амплитуда 4000 и синус ≤ 1 дают |отсчёт| ≤ 4000 — в i16 заведомо, усечение по замыслу"
+                )]
+                let sample = (SYNTHETIC_AMPLITUDE * phase.sin()) as i16;
+                *phase += per_sample;
+                sample
+            })
+            .collect(),
+    }
+}
+
 /// Нить генератора: кадр 480 отсчётов каждые 10 мс, тон или тишина. Фаза копится
 /// приращением шага — ошибки накопления за минуты приёмки пренебрежимы. Нить
 /// заканчивается флагом остановки (`Drop`) или смертью приёмника кадров (тракт брошен).
@@ -127,25 +269,44 @@ fn synthetic_loop(tone: Option<f64>, frames: &UnboundedSender<Vec<i16>>, stop: &
     let per_sample = std::f64::consts::TAU * tone.unwrap_or(0.0) / f64::from(RATE);
     let mut phase = 0.0f64;
     while !stop.load(Ordering::Relaxed) {
-        let chunk: Vec<i16> = match tone {
-            None => vec![0; SYNTHETIC_FRAME],
-            Some(_) => (0..SYNTHETIC_FRAME)
-                .map(|_| {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "синтетика PCM: амплитуда 4000 и синус ≤ 1 дают |отсчёт| ≤ 4000 — в i16 заведомо, усечение по замыслу"
-                    )]
-                    let sample = (SYNTHETIC_AMPLITUDE * phase.sin()) as i16;
-                    phase += per_sample;
-                    sample
-                })
-                .collect(),
-        };
-        if frames.send(chunk).is_err() {
+        if frames.send(next_frame(tone, per_sample, &mut phase)).is_err() {
             return;
         }
         std::thread::sleep(SYNTHETIC_TICK);
     }
+}
+
+/// Нить убиваемой синтетики: генерация как у `synthetic_loop`, но перед каждым тиком
+/// нить проверяет канал убийства — пришла причина, шлёт её в `ended` и гаснет.
+/// Убиваемая синтетика умирает только громко; тихий конец у неё один — штатный `Drop`
+/// вместе с трактом (флаг остановки или смерть приёмника кадров). Уходя, нить снимает
+/// свой жетон из реестра.
+fn killable_loop(
+    tone: Option<f64>,
+    frames: &UnboundedSender<Vec<i16>>,
+    stop: &AtomicBool,
+    mut kill: UnboundedReceiver<String>,
+    ended: &UnboundedSender<String>,
+    token: &str,
+) {
+    let per_sample = std::f64::consts::TAU * tone.unwrap_or(0.0) / f64::from(RATE);
+    let mut phase = 0.0f64;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        // Причина убийства: громкий конец — в канал смерти тракта, затем нить гаснет.
+        if let Ok(reason) = kill.try_recv() {
+            let _ = ended.send(reason);
+            break;
+        }
+        if frames.send(next_frame(tone, per_sample, &mut phase)).is_err() {
+            break;
+        }
+        std::thread::sleep(SYNTHETIC_TICK);
+    }
+    // Уходя (любой причиной), нить освобождает жетон: «выдёргивать» его больше нечего.
+    registry().remove(token);
 }
 
 /// Частота кадров записи, Гц — как у писателя (`kiotalk_core::recording::SAMPLE_RATE`).
@@ -386,6 +547,100 @@ mod tests {
             panic!("синтетический тон 99000 Гц не должен открываться");
         };
         assert!(error.contains("1…20000"), "{error}");
+    }
+
+    #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "разбор пинит точное значение: «sine-440» в f64 даёт ровно 440.0"
+    )]
+    fn plain_kinds_parse_as_before() {
+        assert!(matches!(parse_spec("silence"), Ok(Spec::Silence)));
+        assert!(matches!(parse_spec("sine-440"), Ok(Spec::Tone(hz)) if hz == 440.0));
+    }
+
+    #[test]
+    fn pullable_parses_token_and_inner_kind() {
+        let Spec::Pullable { token, tone } = parse_spec("pullable-u8:sine-440").expect("вид разбирается")
+        else {
+            panic!("разобрался не в Pullable");
+        };
+        assert_eq!(token, "u8");
+        assert_eq!(tone, Some(440.0));
+        let Spec::Pullable { token, tone } = parse_spec("pullable-жетон:silence").expect("вид разбирается")
+        else {
+            panic!("разобрался не в Pullable");
+        };
+        assert_eq!(token, "жетон");
+        assert_eq!(tone, None);
+    }
+
+    #[test]
+    fn pullable_spec_errors_are_refused() {
+        // Нет ':' после жетона — прежнее «неизвестный вид».
+        let Err(error) = parse_spec("pullable-u8") else {
+            panic!("pullable-u8 не должен разбираться")
+        };
+        assert!(error.contains("pullable-u8"), "{error}");
+        // Пустой жетон.
+        let Err(error) = parse_spec("pullable-:sine-440") else {
+            panic!("пустой жетон не должен разбираться")
+        };
+        assert!(error.contains("жетон"), "{error}");
+        // Неизвестный внутренний вид.
+        let Err(error) = parse_spec("pullable-u8:gong") else {
+            panic!("неизвестный внутренний вид не должен разбираться")
+        };
+        assert!(error.contains("gong"), "{error}");
+        // Тон вне слышимого диапазона — та же граница, что у простого вида.
+        let Err(error) = parse_spec("pullable-u8:sine-99000") else {
+            panic!("тон вне 1…20000 Гц не должен разбираться")
+        };
+        assert!(error.contains("1…20000"), "{error}");
+    }
+
+    /// Живая нить синтетики: дефолтный прогон её не трогает, гоняет `cargo nt-e2e`.
+    #[test]
+    #[ignore = "живая нить синтетики: прогон — cargo nt-e2e"]
+    fn pullable_capture_dies_loudly_and_releases_the_token() {
+        let (frames, mut frames_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ended, mut ended_rx) = tokio::sync::mpsc::unbounded_channel();
+        let capture = Capture::start(Some("synthetic:pullable-cap:silence".to_string()), frames, ended)
+            .expect("убиваемая синтетика открывается");
+        // Занятый жетон второй старт отказывает, живую синтетику не трогая.
+        let (frames2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        let (ended2, _ended_rx2) = tokio::sync::mpsc::unbounded_channel();
+        let Err(error) = Capture::start(Some("synthetic:pullable-cap:silence".to_string()), frames2, ended2) else {
+            panic!("занятый жетон не должен открываться");
+        };
+        assert!(error.contains("занят"), "{error}");
+        // Кадры идут.
+        let mut got = 0;
+        while got < 3 {
+            if frames_rx.try_recv().is_ok() {
+                got += 1;
+            } else {
+                std::thread::sleep(SYNTHETIC_TICK);
+            }
+        }
+        // «Выдёргивание»: причина уходит в `ended`, нить гаснет, канал кадров закрывается.
+        assert!(pull_synthetic("cap", "устройство выдернуто"));
+        assert_eq!(
+            ended_rx.blocking_recv(),
+            Some("устройство выдернуто".to_string()),
+            "причина смерти дошла до канала смерти тракта"
+        );
+        loop {
+            match frames_rx.try_recv() {
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => std::thread::sleep(SYNTHETIC_TICK),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        // Жетон освобождён: повторное «выдёргивание» устройства не находит.
+        assert!(!pull_synthetic("cap", "уже мёртв"));
+        // Штатный тихий конец: нить уже умерла, `Drop` не виснет.
+        drop(capture);
     }
 }
 
