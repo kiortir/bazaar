@@ -126,6 +126,11 @@ fn parse_spec(spec: &str) -> Result<Spec, String> {
     if token.is_empty() {
         return Err("пустой жетон убиваемой синтетики".to_string());
     }
+    if kind.contains(':') {
+        return Err(format!(
+            "жетон убиваемой синтетики не должен содержать „:\" (вид: {kind})"
+        ));
+    }
     let tone = parse_kind(kind)?;
     Ok(Spec::Pullable {
         token: token.to_string(),
@@ -564,6 +569,11 @@ mod tests {
             panic!("pullable-u8 не должен разбираться")
         };
         assert!(error.contains("pullable-u8"), "{error}");
+        // Двоеточие внутри жетона — вид двоеточием отделяет жетон от вида.
+        let Err(error) = parse_spec("pullable-my:token:sine-440") else {
+            panic!("жетон с двоеточием не должен разбираться")
+        };
+        assert!(error.contains("не должен содержать"), "{error}");
         // Пустой жетон.
         let Err(error) = parse_spec("pullable-:sine-440") else {
             panic!("пустой жетон не должен разбираться")
