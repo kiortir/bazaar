@@ -110,7 +110,8 @@ enum Spec {
     },
 }
 
-/// Разбирает вид до старта нити: неизвестный вид, вид без `:`, пустой жетон — `Err`.
+/// Разбирает вид до старта нити: неизвестный вид, вид без `:`, пустой жетон,
+/// двоеточие в виде — `Err`.
 fn parse_spec(spec: &str) -> Result<Spec, String> {
     let Some(rest) = spec.strip_prefix("pullable-") else {
         return parse_kind(spec).map(|tone| match tone {
@@ -148,7 +149,10 @@ struct Synthetic {
 impl Synthetic {
     /// Запускает нить генератора; вид задаёт `spec` после префикса. Неизвестный вид —
     /// `Err` до старта нити. Убиваемая синтетика (`pullable-…`) занимает жетон в
-    /// реестре и получает канал убийства; прежним видам канал смерти тракта не нужен.
+    /// реестре и получает канал убийства; прежним видам канал смерти тракта не
+    /// нужен. Канал `ended` у прежних видов уходит в нить и живёт до её конца —
+    /// как у WASAPI: тракт держит собственный клон отправителя, поэтому канал
+    /// кадров не закроется, пока жив тракт.
     fn start(spec: &str, frames: UnboundedSender<Vec<i16>>, ended: UnboundedSender<String>) -> Result<Self, String> {
         let tone = match parse_spec(spec)? {
             Spec::Silence => None,
