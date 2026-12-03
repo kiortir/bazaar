@@ -1,6 +1,8 @@
 //! Участник приёмки: одна настоящая сессия клиента (`session::spawn`) со своим
 //! runtime, каналом команд и очередью событий. Без аудиоустройств: `audio: None`,
 //! микрофон — синтетическое устройство приёмки (`synthetic:…`, спека 2026-11-27-e2e).
+//! «Тёплый» вход (`join_warm`) поднимает настоящий лобби-тракт (`LobbyAudio`) на
+//! синтетике — путь проверки У8.
 
 use std::{
     sync::Arc,
@@ -8,8 +10,9 @@ use std::{
 };
 
 use egui::Context;
+use kiotalk_client::audio::devices::LobbyAudio;
 use kiotalk_client::session::{
-    self, ParticipantRow, RecordingState, SessionCommand, SessionSink, Sharing, Target, UiEvent,
+    self, ParticipantRow, RecordingState, SessionCommand, SessionSink, Sharing, Target, UiEvent, WarmMic,
 };
 use kiotalk_client::share::cursor::CursorState;
 use kiotalk_client::share::view::{LatestFrame, ScreenTarget};
@@ -33,6 +36,40 @@ impl Member {
     #[must_use]
     pub fn join(target: Target, microphone_on: bool) -> Self {
         let rt = tokio::runtime::Runtime::new().expect("runtime приёмки");
+        Self::start_session(target, microphone_on, None, rt)
+    }
+
+    /// Входит в комнату с тёплым трактом на заданном устройстве — путь проверки
+    /// «устройство выдернуто» (спека У8): тракт стартует в настоящем лобби
+    /// (`LobbyAudio`), сессия получает его живым тем же handover, что и окно
+    /// (`take_tract` → `WarmMic`); отказы перепривязываются с лобби на сессию
+    /// по-настоящему. Микрофон включён, улучшенное шумоподавление выключено,
+    /// платформенного аудио нет.
+    ///
+    /// # Panics
+    ///
+    /// Паникует, если тёплый тракт на `device` не стартовал: без тракта сценарий
+    /// не имеет смысла; причина — в журнале лобби.
+    #[must_use]
+    pub fn join_warm(target: Target, device: &str) -> Self {
+        let rt = tokio::runtime::Runtime::new().expect("runtime приёмки");
+        let mut lobby = LobbyAudio::start(false, false, None);
+        // Тракт и задача отказов спавнятся из контекста runtime — как в окне
+        // (`_guard = rt.handle().enter()` в `App`).
+        {
+            let _guard = rt.handle().enter();
+            lobby.start_tract_for_device(Some(device.to_string()), false);
+        }
+        let warm = lobby
+            .take_tract()
+            .expect("тёплый тракт приёмки стартовал (причина — в журнале)");
+        Self::start_session(target, true, Some(warm), rt)
+    }
+
+    /// Общий хвост входа: канал команд, приёмник событий и стартовая задача сессии.
+    /// Тёплый тракт приходит от `join_warm` (`Some`), обычный вход идёт без него
+    /// (`None`); улучшенное шумоподавление выключено, платформенного аудио нет.
+    fn start_session(target: Target, microphone_on: bool, warm: Option<WarmMic>, rt: tokio::runtime::Runtime) -> Self {
         let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
         let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let sink = SessionSink {
@@ -46,12 +83,11 @@ impl Member {
         };
         // Handle не держится — как в окне (`app/actions.rs`): конец приходит событием.
         // Номер встречи 0: у приёмки одна сессия на клиента, тег ни с чем не путается.
-        // Тёплого тракта и платформенного аудио нет (`None, None`): у приёмки нет лобби.
         drop(session::spawn(
             target,
             microphone_on,
             false,
-            None,
+            warm,
             None,
             sink,
             commands_rx,
