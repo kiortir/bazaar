@@ -133,9 +133,10 @@ fn parse_spec(spec: &str) -> Result<Spec, String> {
 }
 
 /// Реестр убиваемой синтетики: жетон → отправитель канала убийства. Запись ставит
-/// старт `pullable-…`, снимает нить при завершении (любой причиной). Инициализация
-/// ленивая: `HashMap::new` не const на нынешнем тулчейне (E0015), компилятор предлагает
-/// `LazyLock` — на поведение не влияет, карта и мьютекс те же.
+/// старт `pullable-…`; снимают её «выдёргивание» (`pull_synthetic`) или сама нить-
+/// владелец, уходя тихо. Нить снимает запись только свою — пока владеет ею.
+/// Инициализация ленивая: `HashMap::new` не const на нынешнем тулчейне (E0015),
+/// компилятор предлагает `LazyLock` — на поведение не влияет, карта и мьютекс те же.
 static PULLABLE: LazyLock<Mutex<HashMap<String, UnboundedSender<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -147,9 +148,9 @@ fn registry() -> MutexGuard<'static, HashMap<String, UnboundedSender<String>>> {
 /// «Выдёргивает» убиваемое синтетическое устройство: нить генератора получает `reason`,
 /// шлёт её в канал смерти тракта (`ended`) и гаснет — тот же громкий конец, что у
 /// WASAPI-захвата при исчезновении устройства. `true` — живое устройство на жетоне
-/// получило причину; `false` — жетона нет (не создавался или уже умер). Ручка приёмки
-/// (спека У8): из живого клиента недостижима — идентификаторы WASAPI (GUID) не содержат
-/// префикса `synthetic:`.
+/// получило причину; `false` — записи нет: не создавалась, снята прежним «выдёргиванием»
+/// или нить умерла тихо. Ручка приёмки (спека У8): из живого клиента недостижима —
+/// идентификаторы WASAPI (GUID) не содержат префикса `synthetic:`.
 #[must_use]
 pub fn pull_synthetic(token: &str, reason: &str) -> bool {
     let Some(sender) = registry().remove(token) else {
@@ -194,7 +195,7 @@ impl Synthetic {
 
     /// Убиваемая синтетика: жетон занимает реестр до старта нити — занятый жетон даёт
     /// `Err`, живую синтетику не трогая. Спавн не удался — своя запись снимается
-    /// (детерминизм владения жетоном: запись живёт ровно пока жива нить).
+    /// (детерминизм владения жетоном: нить снимает только свою запись).
     fn start_killable(
         tone: Option<f64>,
         frames: UnboundedSender<Vec<i16>>,
@@ -202,6 +203,8 @@ impl Synthetic {
         token: &str,
     ) -> Result<Self, String> {
         let (kill, kill_for_thread) = tokio::sync::mpsc::unbounded_channel();
+        // Своя ручка при нити: по ней нить при снятии узнаёт свою запись в реестре.
+        let own_kill = kill.clone();
         {
             let mut guard = registry();
             if guard.contains_key(token) {
@@ -220,6 +223,7 @@ impl Synthetic {
                     &frames,
                     &stop_for_thread,
                     kill_for_thread,
+                    &own_kill,
                     &ended,
                     &token_for_thread,
                 );
@@ -280,12 +284,14 @@ fn synthetic_loop(tone: Option<f64>, frames: &UnboundedSender<Vec<i16>>, stop: &
 /// нить проверяет канал убийства — пришла причина, шлёт её в `ended` и гаснет.
 /// Убиваемая синтетика умирает только громко; тихий конец у неё один — штатный `Drop`
 /// вместе с трактом (флаг остановки или смерть приёмника кадров). Уходя, нить снимает
-/// свой жетон из реестра.
+/// свою запись из реестра — но только пока ею владеет: после «выдёргивания» жетон мог
+/// занять новый захват, чужую запись нить не трогает.
 fn killable_loop(
     tone: Option<f64>,
     frames: &UnboundedSender<Vec<i16>>,
     stop: &AtomicBool,
     mut kill: UnboundedReceiver<String>,
+    own: &UnboundedSender<String>,
     ended: &UnboundedSender<String>,
     token: &str,
 ) {
@@ -305,8 +311,12 @@ fn killable_loop(
         }
         std::thread::sleep(SYNTHETIC_TICK);
     }
-    // Уходя (любой причиной), нить освобождает жетон: «выдёргивать» его больше нечего.
-    registry().remove(token);
+    // Снимает свою запись и только свою: если жетон после «выдёргивания» занял новый
+    // захват, его запись не тронута — ручка живого захвата не пропадает.
+    let mut guard = registry();
+    if guard.get(token).is_some_and(|sender| sender.same_channel(own)) {
+        guard.remove(token);
+    }
 }
 
 /// Частота кадров записи, Гц — как у писателя (`kiotalk_core::recording::SAMPLE_RATE`).
@@ -641,6 +651,51 @@ mod tests {
         assert!(!pull_synthetic("cap", "уже мёртв"));
         // Штатный тихий конец: нить уже умерла, `Drop` не виснет.
         drop(capture);
+    }
+
+    /// Живая гонка замены жетона: после «выдёргивания» A на его жетон встаёт B, нить A
+    /// досматривает выход — и не трогает запись B. Дефолтный прогон её не трогает,
+    /// гоняет `cargo nt-e2e`.
+    #[test]
+    #[ignore = "живая нить синтетики: прогон — cargo nt-e2e"]
+    fn pullable_replacement_keeps_its_handle() {
+        let (frames_a, _frames_a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ended_a, mut ended_a_rx) = tokio::sync::mpsc::unbounded_channel();
+        let capture_a = Capture::start(Some("synthetic:pullable-race:silence".to_string()), frames_a, ended_a)
+            .expect("первый захват на жетоне открывается");
+        // «Выдёргиваем» A: его запись снята, но нить ещё досматривает свой выход.
+        assert!(pull_synthetic("race", "A выдернут"));
+        // Замена B встаёт на тот же жетон, пока нить A жива.
+        let (frames_b, mut frames_b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ended_b, mut ended_b_rx) = tokio::sync::mpsc::unbounded_channel();
+        let capture_b = Capture::start(Some("synthetic:pullable-race:silence".to_string()), frames_b, ended_b)
+            .expect("замена на том же жетоне открывается");
+        // Смерть A громкая: причина доходит до её канала смерти.
+        assert_eq!(
+            ended_a_rx.blocking_recv(),
+            Some("A выдернут".to_string()),
+            "причина смерти A дошла до канала смерти тракта"
+        );
+        // Нить A заведомо доходит до снятия своей записи: ждём больше тика.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Ручка замены жива: нить A чужую запись не украла.
+        assert!(pull_synthetic("race", "B выдернут"), "нить A украла запись замены");
+        // Замена умирает громко: причина в её канал смерти, канал кадров закрыт.
+        assert_eq!(
+            ended_b_rx.blocking_recv(),
+            Some("B выдернут".to_string()),
+            "причина смерти B дошла до канала смерти тракта"
+        );
+        loop {
+            match frames_b_rx.try_recv() {
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => std::thread::sleep(SYNTHETIC_TICK),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        // Штатный тихий конец обоих трактов: нити уже умерли, `Drop` не виснет.
+        drop(capture_a);
+        drop(capture_b);
     }
 }
 
