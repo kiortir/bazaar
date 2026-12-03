@@ -11,7 +11,8 @@
 
 use std::{path::Path, time::Duration};
 
-use kiotalk_client::session::{RecordingState, SessionCommand};
+use kiotalk_client::audio::capture::pull_synthetic;
+use kiotalk_client::session::{ParticipantRow, RecordingState, SessionCommand, UiEvent};
 use kiotalk_e2e::{room::Member, stack::Stack, wav};
 
 /// Синтетический тон сценария: 440 Гц — цель content-check по частоте.
@@ -28,6 +29,11 @@ const INDICATOR_LEVEL: f32 = 0.04;
 const TONE_FILL: Duration = Duration::from_secs(4);
 /// Столько ждём флаг участника у слушающего: событие приходит сразу, запас — на сеть.
 const FLAG_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Строка «Борис» в списке участников с флагом микрофона `on`.
+fn boris_microphone(on: bool) -> impl Fn(&[ParticipantRow]) -> bool {
+    move |rows| rows.iter().any(|row| row.name == "Борис" && row.microphone_on == on)
+}
 
 /// В папке записи есть дорожка с тоном 440 Гц достаточной длины и уровня.
 fn assert_tone_in(folder: &Path, what: &str) {
@@ -95,11 +101,7 @@ fn microphone_tone_reaches_remote_recording() {
     speaker.cmd(SessionCommand::SetMicrophone(true));
 
     // Слушающий видит публикацию микрофона.
-    listener.participants_where(
-        "микрофон говорящего виден",
-        FLAG_TIMEOUT,
-        |rows| rows.iter().any(|row| row.name == "Борис" && row.microphone_on),
-    );
+    listener.participants_where("микрофон говорящего виден", FLAG_TIMEOUT, boris_microphone(true));
     // Тон доходит до индикатора говорящего: тракт живой.
     speaker.mic_level_above(INDICATOR_LEVEL);
 
@@ -129,18 +131,83 @@ fn mute_unmute_microphone() {
     speaker.connected();
     speaker.cmd(SessionCommand::SelectMicrophone(TONE.to_string()));
     speaker.cmd(SessionCommand::SetMicrophone(true));
-    let microphone_visible = |on: bool| {
-        move |rows: &[kiotalk_client::session::ParticipantRow]| {
-            rows.iter().any(|row| row.name == "Борис" && row.microphone_on == on)
-        }
-    };
-    listener.participants_where("микрофон включён", FLAG_TIMEOUT, microphone_visible(true));
+    listener.participants_where("микрофон включён", FLAG_TIMEOUT, boris_microphone(true));
 
     speaker.cmd(SessionCommand::SetMicrophone(false));
-    listener.participants_where("микрофон выключен", FLAG_TIMEOUT, microphone_visible(false));
+    listener.participants_where("микрофон выключен", FLAG_TIMEOUT, boris_microphone(false));
 
     // Повторное включение: тап записи переприсоединяется, индикатор снова живой.
     speaker.cmd(SessionCommand::SetMicrophone(true));
-    listener.participants_where("микрофон снова включён", FLAG_TIMEOUT, microphone_visible(true));
+    listener.participants_where("микрофон снова включён", FLAG_TIMEOUT, boris_microphone(true));
     speaker.mic_level_above(INDICATOR_LEVEL);
+}
+
+/// Устройство и жетон убиваемой синтетики сценария.
+const PULL_DEVICE: &str = "synthetic:pullable-u8:sine-440";
+const PULL_TOKEN: &str = "u8";
+
+#[test]
+#[ignore = "нужен Docker с livekit-server: прогон — cargo nt-e2e"]
+fn warm_tract_recovers_after_device_pull() {
+    env_logger::try_init().ok();
+    let runtime = tokio::runtime::Runtime::new().expect("runtime сценария");
+    let stack = runtime.block_on(Stack::start()).expect("стек поднялся");
+
+    // Слушающий входит первым (`anna`); говорящий — `boris` с тёплым трактом на
+    // убиваемой синтетике: handover лобби → сессия, как у окна.
+    let mut listener = Member::join(stack.login("anna"), false);
+    listener.connected();
+    listener.participants();
+    let mut speaker = Member::join_warm(stack.login("boris"), PULL_DEVICE);
+    speaker.connected();
+
+    // Подтверждение handover: тон идёт в эфир ПОСЛЕ перепривязки отказов на сессию.
+    listener.participants_where("тёплый микрофон говорящего виден", FLAG_TIMEOUT, boris_microphone(true));
+    speaker.mic_level_above(INDICATOR_LEVEL);
+
+    // «Выдёргивание» строго после подтверждённого handover: раньше причина ушла бы
+    // лоббовскому логгеру, а не сессии.
+    assert!(
+        pull_synthetic(PULL_TOKEN, "устройство выдернуто"),
+        "синтетика на жетоне жива"
+    );
+
+    // Машина восстановления говорящего: тост и кнопка в факте «выключено».
+    speaker.expect(
+        "тост о недоступном микрофоне",
+        FLAG_TIMEOUT,
+        |event| match event {
+            UiEvent::Notice(text) if text.contains("Микрофон недоступен") => Some(text.clone()),
+            _ => None,
+        },
+    );
+    speaker.expect(
+        "кнопка микрофона выключена и не «в процессе»",
+        FLAG_TIMEOUT,
+        |event| match event {
+            UiEvent::Microphone {
+                on: false,
+                pending: false,
+            } => Some(()),
+            _ => None,
+        },
+    );
+    // Дорожка снята с публикации — факт протокола у слушающего.
+    listener.participants_where("микрофон говорящего пропал", FLAG_TIMEOUT, boris_microphone(false));
+
+    // Восстановление по включению: новый тракт через MicJob::StartAndPublish на той же
+    // синтетике — жетон освободился при смерти нити.
+    speaker.cmd(SessionCommand::SetMicrophone(true));
+    listener.participants_where(
+        "микрофон говорящего снова включён",
+        FLAG_TIMEOUT,
+        boris_microphone(true),
+    );
+    speaker.mic_level_above(INDICATOR_LEVEL);
+
+    // Выход без зависания — регресс-класс handover (инцидент 2026-11-27).
+    speaker.cmd(SessionCommand::Leave);
+    assert_eq!(speaker.left(), "");
+    listener.cmd(SessionCommand::Leave);
+    assert_eq!(listener.left(), "");
 }
