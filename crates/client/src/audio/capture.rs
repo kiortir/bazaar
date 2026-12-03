@@ -622,9 +622,9 @@ mod tests {
         waited.unwrap_or_else(|_| panic!("событие не пришло за 5 с: {what}"))
     }
 
-    /// Живая нить синтетики: дефолтный прогон её не трогает, гоняет `cargo nt-e2e`.
+    /// Герметичный тест жизненного цикла жетона — громкая смерть: «выдёргивание»
+    /// доходит до канала смерти, канал кадров закрывается, жетон освобождается.
     #[test]
-    #[ignore = "живая нить синтетики: прогон — cargo nt-e2e"]
     fn pullable_capture_dies_loudly_and_releases_the_token() {
         let (frames, mut frames_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ended, mut ended_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -662,11 +662,10 @@ mod tests {
         drop(capture);
     }
 
-    /// Живая гонка замены жетона: после «выдёргивания» A на его жетон встаёт B, нить A
-    /// досматривает выход — и не трогает запись B. Дефолтный прогон её не трогает,
-    /// гоняет `cargo nt-e2e`.
+    /// Герметичный тест жизненного цикла жетона — замена с сохранением ручки:
+    /// после «выдёргивания» A на его жетон встаёт B, нить A досматривает выход
+    /// и чужую запись не трогает.
     #[test]
-    #[ignore = "живая нить синтетики: прогон — cargo nt-e2e"]
     fn pullable_replacement_keeps_its_handle() {
         let (frames_a, _frames_a_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ended_a, mut ended_a_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -701,11 +700,10 @@ mod tests {
         drop(capture_b);
     }
 
-    /// Живой тихий выход: `Drop` без «выдёргивания» — нить гаснет по флагу остановки
-    /// и снимает свою запись, жетон свободен для повторного старта. Дефолтный прогон
-    /// её не трогает, гоняет `cargo nt-e2e`.
+    /// Герметичный тест жизненного цикла жетона — тихая смерть: `Drop` гасит нить
+    /// по флагу остановки и снимает свою запись, жетон свободен для повторного
+    /// старта.
     #[test]
-    #[ignore = "живая нить синтетики: прогон — cargo nt-e2e"]
     fn pullable_quiet_drop_releases_the_token() {
         let (frames, _frames_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ended, _ended_rx) = tokio::sync::mpsc::unbounded_channel();
