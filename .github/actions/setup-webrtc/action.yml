@@ -24,10 +24,23 @@ runs:
         $stamp = (Get-Content -Raw .webrtc-prebuilt-version).Trim()
         $url = "https://github.com/livekit/rust-sdks/releases/download/$stamp/webrtc-win-x64-release.zip"
         $zip = Join-Path $env:RUNNER_TEMP 'webrtc-win-x64-release.zip'
-        Invoke-WebRequest -Uri $url -OutFile $zip
+        # Загрузка с простым ретраем: до трёх попыток, пауза 5 секунд между
+        # ними; неудача последней попытки уронит шаг с исходной ошибкой.
+        foreach ($attempt in 1..3) {
+          try {
+            Invoke-WebRequest -Uri $url -OutFile $zip
+            break
+          } catch {
+            if ($attempt -eq 3) { throw }
+            Start-Sleep -Seconds 5
+          }
+        }
         $unpacked = Join-Path $env:RUNNER_TEMP 'webrtc-win-x64-release'
         Expand-Archive -Path $zip -DestinationPath $unpacked
         # Корень архива — каталог win-x64-release; кладём его на место,
-        # которое ждёт webrtc-sys-build через LK_CUSTOM_WEBRTC.
+        # которое ждёт webrtc-sys-build через LK_CUSTOM_WEBRTC. Если цель
+        # уже существует (след прерванного шага) — убираем её, чтобы
+        # Move-Item не упал на существующем пути.
         New-Item -ItemType Directory -Force -Path webrtc-prebuilt | Out-Null
+        Remove-Item -Path 'webrtc-prebuilt/win-x64-release' -Recurse -Force -ErrorAction SilentlyContinue
         Move-Item -Path (Join-Path $unpacked 'win-x64-release') -Destination 'webrtc-prebuilt/win-x64-release'
