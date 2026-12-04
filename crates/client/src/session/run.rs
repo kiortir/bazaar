@@ -648,8 +648,13 @@ pub(crate) async fn run(
                     RoomEvent::TrackMuted { publication, participant } => {
                         let identity = participant.identity().to_string();
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), false);
-                        // Эхо собственного мьюта: заглушка — факт SDK, цикл держит флаг при нём.
-                        if identity == local_identity && publication.source() == TrackSource::Microphone {
+                        // Эхо подтверждает, а не командует: факт заглушки читаем из публикации
+                        // (образец — ветвь републикации). Позднее эхо уже снятого мьюта не
+                        // двигает флаг, и строка участников не листает «выключен» до `TrackUnmuted`.
+                        if identity == local_identity
+                            && publication.source() == TrackSource::Microphone
+                            && local.get_track_publication(&publication.sid()).is_some_and(|p| p.is_muted())
+                        {
                             mic_muted = true;
                             // Эфир кончился и по эху сервера (мьют мог прийти не по кнопке):
                             // запись и уровень показывают то, что уходит в комнату.
@@ -664,7 +669,13 @@ pub(crate) async fn run(
                         let active = !publication.is_muted();
                         let identity = participant.identity().to_string();
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
-                        if identity == local_identity && publication.source() == TrackSource::Microphone {
+                        // Эхо обрабатывается, только если публикация на месте: после её снятия
+                        // запоздалое «Unmuted» заново открывало бы тап записи — микрофон
+                        // «в эфире» без эфира.
+                        if identity == local_identity
+                            && publication.source() == TrackSource::Microphone
+                            && published.is_some()
+                        {
                             mic_muted = false;
                             // Эфир вернулся: запись своего микрофона продолжается тем же
                             // тапом. По кнопке она уже началась в `Unmute` — замена безопасна.
@@ -724,6 +735,10 @@ pub(crate) async fn run(
                                     log::warn!("запись своего микрофона: {error}");
                                 }
                             }
+                            // Тап уровня — и здесь: пара «событие SDK / исход работника» может
+                            // смениться, а `level_tap_follows` идемпотентен (переоткрывает тап
+                            // только при его отсутствии).
+                            sync_level_tap(Some(tract), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
                         }
                     }
                     RoomEvent::LocalTrackUnpublished { publication, .. }
@@ -742,6 +757,9 @@ pub(crate) async fn run(
                         if let Some(recording) = &mut recording {
                             recording.detach(&local_identity);
                         }
+                        // Тап уровня следует за эфиром: при полном переподключении SDK снимает
+                        // публикацию сам — без вызова тап оставался бы открытым на мёртвом эфире.
+                        sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
                     }
                     RoomEvent::TrackSubscribed { track, publication, participant, .. } => {
                         let identity = participant.identity().to_string();
