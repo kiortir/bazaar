@@ -15,7 +15,11 @@ jobs:
   licenses:
     runs-on: ubuntu-latest
     steps:
+      # Полная история: fetch по сырому sha256-хэшу GitHub не отдаёт,
+      # с fetch-depth: 0 checkout идёт по ссылке ветки.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
@@ -26,7 +30,11 @@ jobs:
     needs: licenses
     runs-on: ubuntu-latest
     steps:
+      # Полная история: fetch по сырому sha256-хэшу GitHub не отдаёт,
+      # с fetch-depth: 0 checkout идёт по ссылке ветки.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:

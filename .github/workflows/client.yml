@@ -16,7 +16,11 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
+      # Полная история: fetch по сырому sha256-хэшу GitHub не отдаёт,
+      # с fetch-depth: 0 checkout идёт по ссылке ветки.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Пребилд libwebrtc
         uses: ./.github/actions/setup-webrtc
       - uses: dtolnay/rust-toolchain@stable
