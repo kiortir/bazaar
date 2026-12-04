@@ -8,5 +8,8 @@ pub mod capture;
 pub mod devices;
 /// На фасаде: бенчи кадра DFN (`audio::enhance::engine::DfEngine`, OW-2).
 pub mod enhance;
+/// На фасаде: потребители — каркас E2E (`kiotalk_client::audio::pullable::pull_synthetic`)
+/// и `capture` (реестр и снятие жетона).
+pub mod pullable;
 /// На фасаде: бенчи кадра RNNoise (`process_frame`, OW-2).
 pub mod tract;

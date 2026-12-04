@@ -706,19 +706,27 @@ pub(crate) async fn run(
                     RoomEvent::LocalTrackPublished { publication, .. }
                     | RoomEvent::LocalTrackRepublished { publication, .. }
                         if publication.source() == TrackSource::Microphone => {
-                        let sid = publication.sid();
-                        // Републикация SDK сохраняет заглушку: сверяем факт с комнатой, чтобы
-                        // цикл не считал микрофон включённым после полного переподключения.
-                        mic_muted = local.get_track_publication(&sid).is_some_and(|p| p.is_muted());
-                        published = Some(sid);
-                        // Свой микрофон в запись идёт подпиской на обработанные кадры тракта:
-                        // там то, что ушло в эфир. Заглушенный при публикации трек эфир не
-                        // получает — чтение начинается, только когда микрофон «в эфире».
-                        if !mic_muted
-                            && let (Some(recording), Some(tract)) = (&mut recording, &tract)
-                        {
-                            if let Err(error) = recording.attach_local(tract.add_tap()) {
-                                log::warn!("запись своего микрофона: {error}");
+                        // Инвариант «публикация ⇒ тракт жив»: сверку и отметку — только
+                        // при живом тракте (отметка без тракта роняет сверку тапа).
+                        // Тракта нет ⇒ событие осиротевшее: либо тракт ещё у работника
+                        // и всё оформит его исход (ветвь успеха `MicOutcome`), либо
+                        // захват умер и публикацию снимет аварийная ветвь исхода
+                        // («источник прервался во время публикации») — не этот guard.
+                        if let Some(tract) = &tract {
+                            let sid = publication.sid();
+                            // Републикация SDK сохраняет заглушку: сверяем факт с комнатой, чтобы
+                            // цикл не считал микрофон включённым после полного переподключения.
+                            mic_muted = local.get_track_publication(&sid).is_some_and(|p| p.is_muted());
+                            published = Some(sid);
+                            // Свой микрофон в запись идёт подпиской на обработанные кадры тракта:
+                            // там то, что ушло в эфир. Заглушенный при публикации трек эфир не
+                            // получает — чтение начинается, только когда микрофон «в эфире».
+                            if !mic_muted
+                                && let Some(recording) = &mut recording
+                            {
+                                if let Err(error) = recording.attach_local(tract.add_tap()) {
+                                    log::warn!("запись своего микрофона: {error}");
+                                }
                             }
                         }
                     }
