@@ -2,4 +2,4 @@ target
 .git
 .superpowers
 webrtc-prebuilt
-deploy/*/data
+docker/data

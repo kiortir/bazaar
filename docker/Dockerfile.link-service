@@ -1,0 +1,19 @@
+FROM rust:1-bookworm AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+# CARGO_NET_RETRY — DNS внутри Docker Desktop флапает; повторы переживают окна без резолва.
+RUN CARGO_NET_RETRY=100 CARGO_HTTP_TIMEOUT=120 cargo build --release -p kiotalk-link-service -p kiotalk-admin
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 kiotalk
+COPY --from=build /src/target/release/kiotalk-link-service /usr/local/bin/kiotalk-link-service
+COPY --from=build /src/target/release/kiotalk-admin /usr/local/bin/kiotalk-admin
+USER kiotalk
+EXPOSE 8080
+ENTRYPOINT ["kiotalk-link-service"]

@@ -1,0 +1,27 @@
+services:
+  livekit:
+    image: livekit/livekit-server:v1.13.11
+    command: ["--config", "/etc/livekit.yaml"]
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./livekit.dev.yaml:/etc/livekit.yaml:ro
+
+  link:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.link-service
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      RUST_LOG: info
+      KIOTALK_LISTEN: 0.0.0.0:8080
+      KIOTALK_LIVEKIT_URL: ${KIOTALK_LIVEKIT_URL:-ws://127.0.0.1:7880}
+      KIOTALK_LIVEKIT_API: http://127.0.0.1:7880
+      KIOTALK_LIVEKIT_KEY: devkey
+      KIOTALK_LIVEKIT_SECRET: devsecret
+      # База серверов: SQLite одним файлом.
+      KIOTALK_DB: /data/link/kiotalk.db
+    volumes:
+      # Каталог создаётся заранее с владельцем-пользователем контейнера (uid 10001), см. README.
+      - ./data/link:/data/link

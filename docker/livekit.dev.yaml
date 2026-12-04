@@ -1,0 +1,15 @@
+port: 7880
+log_level: info
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 60000
+  use_external_ip: false
+  # Смягчённый дроссель PLI (дефолт 500мс/1с/1с): запрос ключевого кадра при
+  # присоединении зрителя к уже идущему показу должен проходить сразу.
+  pli_throttle:
+    low_quality: 100ms
+    mid_quality: 200ms
+    high_quality: 200ms
+keys:
+  devkey: devsecret
