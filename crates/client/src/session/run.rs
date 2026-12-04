@@ -744,7 +744,12 @@ pub(crate) async fn run(
                             // Тап уровня — и здесь: пара «событие SDK / исход работника» может
                             // смениться, а `level_tap_follows` идемпотентен (переоткрывает тап
                             // только при его отсутствии).
-                            sync_level_tap(Some(tract), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
+                            sync_level_tap(
+                                Some(tract),
+                                published.is_some() && !mic_muted,
+                                &mut level_tap,
+                                &mut level_meter,
+                            );
                         }
                     }
                     RoomEvent::LocalTrackUnpublished { publication, .. }
@@ -765,7 +770,12 @@ pub(crate) async fn run(
                         }
                         // Тап уровня следует за эфиром: при полном переподключении SDK снимает
                         // публикацию сам — без вызова тап оставался бы открытым на мёртвом эфире.
-                        sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
+                        sync_level_tap(
+                            tract.as_ref(),
+                            published.is_some() && !mic_muted,
+                            &mut level_tap,
+                            &mut level_meter,
+                        );
                     }
                     RoomEvent::TrackSubscribed { track, publication, participant, .. } => {
                         let identity = participant.identity().to_string();
@@ -968,11 +978,17 @@ pub(crate) async fn run(
                     SessionCommand::StartScreenShare { target } => {
                         if let Some(active) = &share {
                             // Показ уже идёт: окно получает ответ и не остаётся в «запускается».
-                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Active(active.label.clone()), generation: share_generation });
+                            let _ = tx.send(UiEvent::Sharing {
+                                state: Sharing::Active(active.label.clone()),
+                                generation: share_generation,
+                            });
                         } else if share_starting.is_some() {
                             // Запуск уже идёт: новое нажатие его не отменяет и второй не начинает.
                             stop_share_when_started = false;
-                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Starting, generation: share_generation });
+                            let _ = tx.send(UiEvent::Sharing {
+                                state: Sharing::Starting,
+                                generation: share_generation,
+                            });
                         } else if room.connection_state() != ConnectionState::Connected {
                             // Показ нельзя начать во время переподключения: трек ушёл бы в мёртвую комнату.
                             let _ = tx.send(UiEvent::Sharing { state: Sharing::Idle, generation: share_generation });
@@ -989,7 +1005,10 @@ pub(crate) async fn run(
                             share_starting = Some(tokio::spawn(async move {
                                 let _ = started_tx.send(ScreenShare::start(&local, target, failed, preview).await);
                             }));
-                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Starting, generation: share_generation });
+                            let _ = tx.send(UiEvent::Sharing {
+                                state: Sharing::Starting,
+                                generation: share_generation,
+                            });
                         }
                     }
                     SessionCommand::StopScreenShare => {
@@ -1076,7 +1095,6 @@ pub(crate) async fn run(
                     send_microphone!();
                     // Форс-откат оптимистичной строки: дифф увидел бы «без изменений»
                     // и не вернул бы её к истине.
-                    // Форс-откат оптимистичной строки — как в ветке ошибки.
                     send_participants!(force);
                 } else if !tract_came_back
                     && tract.is_none()
@@ -1208,7 +1226,10 @@ pub(crate) async fn run(
                         tokio::spawn(async move { stop_share(&lp, started, share_generation, &tx).await });
                     }
                     Some(Ok(started)) => {
-                        let _ = tx.send(UiEvent::Sharing { state: Sharing::Active(started.label.clone()), generation: share_generation });
+                        let _ = tx.send(UiEvent::Sharing {
+                            state: Sharing::Active(started.label.clone()),
+                            generation: share_generation,
+                        });
                         share = Some(started);
                     }
                     Some(Err(text)) => {

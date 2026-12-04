@@ -1056,30 +1056,54 @@ fn late_left_of_a_previous_session_is_dropped() {
 #[test]
 fn a_stale_sharing_event_from_the_previous_share_is_dropped() {
     let mut app = app_in_room();
+    let generation = app.media.preview.generation();
+    app.media.preview.replace(
+        generation,
+        (8, 8),
+        egui::ColorImage::filled([8, 8], egui::Color32::WHITE),
+    );
     let _ = app.tx.send(UiEvent::Sharing {
         state: Sharing::Starting,
         generation: 2,
     });
     app.pump_events();
     // Поздний Idle показа прежнего поколения: окно остаётся в «запускается»,
-    // превью не чистится (событие отбрасывается целиком).
+    // событие отбрасывается целиком — превью не чистится.
     let _ = app.tx.send(UiEvent::Sharing {
         state: Sharing::Idle,
         generation: 1,
     });
     app.pump_events();
     assert_eq!(app.room_view().expect("встреча открыта").sharing, Sharing::Starting);
+    assert!(
+        !app.media.preview.is_empty(),
+        "превью при отброшенном событии не чистится"
+    );
 }
 
 #[test]
 fn a_sharing_event_of_the_current_generation_applies() {
     let mut app = app_in_room();
+    let generation = app.media.preview.generation();
+    app.media.preview.replace(
+        generation,
+        (8, 8),
+        egui::ColorImage::filled([8, 8], egui::Color32::WHITE),
+    );
+    let _ = app.tx.send(UiEvent::Sharing {
+        state: Sharing::Starting,
+        generation: 1,
+    });
+    app.pump_events();
+    assert_eq!(app.room_view().expect("встреча открыта").sharing, Sharing::Starting);
+    // Завершение текущего поколения: состояние возвращается к покою, превью чистится.
     let _ = app.tx.send(UiEvent::Sharing {
         state: Sharing::Idle,
-        generation: 0,
+        generation: 1,
     });
     app.pump_events();
     assert_eq!(app.room_view().expect("встреча открыта").sharing, Sharing::Idle);
+    assert!(app.media.preview.is_empty(), "Idle текущего поколения чистит превью");
 }
 
 #[test]

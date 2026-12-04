@@ -51,12 +51,15 @@ pub(super) async fn supervise(
     work: impl Future<Output = ()> + Send + 'static,
     result: UnboundedSender<MicOutcome>,
 ) {
-    if tokio::spawn(work).await.is_err() {
+    if let Err(error) = tokio::spawn(work).await {
+        // Причина — в журнал (текст паники из `JoinError`), пользователю — человеческий
+        // текст: слово «паника» ему ничего не говорит.
+        log::error!("микрофон: работник прерван паникой: {error}");
         let _ = result.send(MicOutcome {
             on,
             tract: None,
             sid: None,
-            error: Some("работник микрофона прерван: паника".to_string()),
+            error: Some("внутренний сбой работника микрофона".to_string()),
         });
     }
 }

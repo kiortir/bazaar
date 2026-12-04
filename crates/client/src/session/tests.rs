@@ -460,7 +460,8 @@ async fn a_panic_of_the_worker_reaches_the_loop_as_a_failure() {
     let (result, mut rx) = mpsc::unbounded_channel();
     supervise(true, async { panic!("работник упал") }, result).await;
     let outcome = rx.try_recv().expect("исход синтезирован");
-    assert!(outcome.error.expect("причина есть").contains("паника"));
+    // Пользователю — человеческий текст (точная причина паники уходит в журнал).
+    assert!(outcome.error.expect("причина есть").contains("внутренний сбой"));
     assert!(outcome.on && outcome.tract.is_none() && outcome.sid.is_none());
 }
 
