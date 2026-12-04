@@ -4,6 +4,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
+# sccache-обёртка — машина-локальная; в контейнере её нет.
+RUN sed -i '/rustc-wrapper/d' .cargo/config.toml
 # CARGO_NET_RETRY — DNS внутри Docker Desktop флапает; повторы переживают окна без резолва.
 RUN CARGO_NET_RETRY=100 CARGO_HTTP_TIMEOUT=120 cargo build --release -p kiotalk-link-service -p kiotalk-admin
 

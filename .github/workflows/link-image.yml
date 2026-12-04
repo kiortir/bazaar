@@ -29,6 +29,11 @@ jobs:
           git checkout --detach "$GITHUB_SHA"
           # Зачистить токен из .git/config раннера.
           git remote set-url origin "https://github.com/$GITHUB_REPOSITORY"
+      # rustc-wrapper=sccache — машина-локальная оптимизация; в CI sccache нет,
+      # cargo падает на попытке его вызвать.
+      - name: Убрать локальный sccache-обёртку
+        shell: bash
+        run: sed -i '/rustc-wrapper/d' .cargo/config.toml
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
