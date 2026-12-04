@@ -32,6 +32,9 @@ pub struct Settings {
     /// Улучшенное шумоподавление микрофона (`DeepFilterNet` 3, шаг 12). Запоминается при
     /// переключении во время встречи.
     pub enhanced_noise_suppression_on: bool,
+    /// Проверять обновления при старте. Отключается пользователем; старый файл без ключа
+    /// читается как включённая проверка — новый релиз должен находиться без действий.
+    pub update_check_on: bool,
     /// Порядок серверов в «Ваших серверах» — идентификаторы; первый — последний открытый.
     /// Имена и состав приходят с сервиса, в файле только привычный порядок (Р10).
     #[serde(deserialize_with = "deserialize_servers")]
@@ -49,6 +52,8 @@ impl Default for Settings {
             // Улучшенное шумоподавление выключено: стоит 4,5 % ядра и 30 мс задержки
             // (спека A9); старый файл без ключа тоже читается как выключенное.
             enhanced_noise_suppression_on: false,
+            // Проверка обновлений включена; старый файл без ключа — тоже.
+            update_check_on: true,
             servers: Vec::new(),
         }
     }
@@ -213,6 +218,7 @@ mod tests {
             session_token: "s3ss10n-t0ken".into(),
             microphone_on: false,
             enhanced_noise_suppression_on: true,
+            update_check_on: true,
             servers: vec!["b".into(), "a".into(), "c".into()],
         };
         settings.save(&path).unwrap();
@@ -404,6 +410,28 @@ mod tests {
             !Settings::parse("service_url = \"https://x\"\n")
                 .unwrap()
                 .enhanced_noise_suppression_on
+        );
+    }
+
+    #[test]
+    fn update_check_is_on_by_default_and_survives_round_trip() {
+        assert!(
+            Settings::default().update_check_on,
+            "по умолчанию проверка обновлений включена"
+        );
+        let settings = Settings {
+            update_check_on: false,
+            ..Default::default()
+        };
+        assert_eq!(Settings::parse(&settings.to_toml().unwrap()).unwrap(), settings);
+    }
+
+    #[test]
+    fn update_check_in_old_file_without_the_key_is_on() {
+        assert!(
+            Settings::parse("service_url = \"https://x\"\n")
+                .unwrap()
+                .update_check_on
         );
     }
 

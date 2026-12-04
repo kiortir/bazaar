@@ -52,6 +52,20 @@ pub struct UpdateOffer {
     pub notes: Option<String>,
 }
 
+/// Состояние обновления в окне: машина от тихой проверки до перезапуска. Живёт в
+/// `App` все жизнью приложения; диалог рисуется для всех состояний, кроме `Idle`.
+#[derive(Clone, Debug)]
+pub enum UpdateUi {
+    /// Обновлений нет: окно ничего не рисует.
+    Idle,
+    /// Нашёлся более новый релиз: диалог предлагает «Обновить» и «Позже».
+    Offer(UpdateOffer),
+    /// Скачивание и установка идут: диалог без кнопок, исход придёт событием.
+    Installing(UpdateOffer),
+    /// Новый exe на месте прежнего: диалог предлагает перезапуск.
+    Installed,
+}
+
 /// Манифест релиза (`manifest.json`), подписанный ключом релизов.
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
@@ -175,10 +189,7 @@ pub fn offer(manifest: &Manifest, current: &str) -> Option<UpdateOffer> {
 /// тихий `None`: проверка обновлений не должна шуметь из-за сети или ключей.
 #[must_use]
 pub fn offer_from_release(manifest_bytes: &[u8], signature_text: &str) -> Option<UpdateOffer> {
-    if !verify_signature(manifest_bytes, signature_text) {
-        return None;
-    }
-    parse_manifest(manifest_bytes)
+    verified_manifest(manifest_bytes, signature_text)
         .ok()
         .and_then(|manifest| offer(&manifest, CLIENT_VERSION))
 }
@@ -270,7 +281,11 @@ pub fn cleanup_old(exe: &Path) {
 pub fn restart() {
     if let Ok(exe) = std::env::current_exe() {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
-        let _ = std::process::Command::new(&exe).args(args).spawn();
+        // Диагностика на случай, когда новый экземпляр не поднялся: процесс всё
+        // равно завершится, и без записи в журнал причины не останется.
+        if let Err(error) = std::process::Command::new(&exe).args(args).spawn() {
+            log::warn!("новый экземпляр клиента не запустился: {error}");
+        }
     }
     std::process::exit(0);
 }
@@ -281,8 +296,8 @@ pub fn restart() {
 /// `None`: обновление не критичный путь, промолчать лучше, чем мешать работе.
 #[must_use]
 pub fn run_check(api_url: &str) -> Option<UpdateOffer> {
-    let manifest = fetch_verified_manifest(api_url).ok()?;
-    offer(&manifest, CLIENT_VERSION)
+    let (manifest_bytes, signature_text) = fetch_manifest_pair(api_url).ok()?;
+    offer_from_release(&manifest_bytes, &signature_text)
 }
 
 /// Скачать и установить обновление. Блокирующая сеть (ureq) — вызывать под
@@ -301,7 +316,8 @@ pub fn run_check(api_url: &str) -> Option<UpdateOffer> {
 pub fn download_and_install(api_url: &str, _offer: &UpdateOffer) -> Result<(), UpdateError> {
     let assets = fetch_release_assets(api_url)?;
     let dir = update_dir().map_err(|error| UpdateError::Io(error.to_string()))?;
-    let manifest = verified_manifest(&dir, &assets)?;
+    let (manifest_bytes, signature_text) = download_manifest_pair(&dir, &assets)?;
+    let manifest = verified_manifest(&manifest_bytes, &signature_text)?;
     let exe_path = std::env::current_exe().map_err(|error| UpdateError::Io(error.to_string()))?;
     let chosen = plan(&manifest, CLIENT_VERSION).ok_or(UpdateError::NoRelease)?;
     match install_asset(&dir, &assets, chosen, &exe_path) {
@@ -325,7 +341,8 @@ pub fn download_and_install(api_url: &str, _offer: &UpdateOffer) -> Result<(), U
 /// Для патча: развернуть поверх текущего exe и сверить `target_sha256`.
 fn install_asset(dir: &Path, assets: &[ReleaseAsset], asset: &Asset, exe_path: &Path) -> Result<(), UpdateError> {
     let bytes = download_asset(dir, assets, &asset.name)?;
-    if sha256_hex(&bytes) != asset.sha256 {
+    // Сумма в манифесте пишет CI; hex сравнивается без учёта регистра.
+    if !sha256_hex(&bytes).eq_ignore_ascii_case(&asset.sha256) {
         return Err(UpdateError::BadSha256);
     }
     match asset.kind {
@@ -336,7 +353,7 @@ fn install_asset(dir: &Path, assets: &[ReleaseAsset], asset: &Asset, exe_path: &
             if asset
                 .target_sha256
                 .as_ref()
-                .is_some_and(|expected| sha256_hex(&new_exe) != *expected)
+                .is_some_and(|expected| !sha256_hex(&new_exe).eq_ignore_ascii_case(expected))
             {
                 return Err(UpdateError::BadSha256);
             }
@@ -394,35 +411,55 @@ fn update_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Скачать актив по имени в каталог загрузок, вернуть его байты.
+/// Скачать актив по имени в каталог загрузок, вернуть его байты. Прежние загрузки
+/// каталога убираются перед скачиванием, чтобы он не копил устаревшие файлы.
 fn download_asset(dir: &Path, assets: &[ReleaseAsset], name: &str) -> Result<Vec<u8>, UpdateError> {
     let url = assets
         .iter()
         .find(|asset| asset.name == name)
         .map(|asset| asset.browser_download_url.as_str())
         .ok_or_else(|| UpdateError::Http(format!("в релизе нет актива {name}")))?;
+    cleanup_download_dir(dir);
     let bytes = http_get_bytes(url, DOWNLOAD_TIMEOUT)?;
     fs::write(dir.join(name), &bytes).map_err(|error| UpdateError::Io(error.to_string()))?;
     Ok(bytes)
 }
 
-/// Манифест текущего релиза: скачать манифест и подпись, проверить, разобрать.
-fn fetch_verified_manifest(api_url: &str) -> Result<Manifest, UpdateError> {
-    let assets = fetch_release_assets(api_url)?;
-    let dir = update_dir().map_err(|error| UpdateError::Io(error.to_string()))?;
-    verified_manifest(&dir, &assets)
+/// Убирает устаревшие файлы каталога загрузок. Best-effort: не снявшийся файл
+/// загрузке не мешает, а каталог — не мусорка скачанных когда-то активов.
+fn cleanup_download_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let _ = fs::remove_file(entry.path());
+    }
 }
 
-/// Манифест из уже скачанных активов релиза.
-fn verified_manifest(dir: &Path, assets: &[ReleaseAsset]) -> Result<Manifest, UpdateError> {
+/// Манифест и подпись релиза из сети: список активов, каталог загрузок, оба файла.
+fn fetch_manifest_pair(api_url: &str) -> Result<(Vec<u8>, String), UpdateError> {
+    let assets = fetch_release_assets(api_url)?;
+    let dir = update_dir().map_err(|error| UpdateError::Io(error.to_string()))?;
+    download_manifest_pair(&dir, &assets)
+}
+
+/// Манифест и подпись из уже известных активов релиза; подпись — текстом
+/// (не UTF-8 — `BadManifest`).
+fn download_manifest_pair(dir: &Path, assets: &[ReleaseAsset]) -> Result<(Vec<u8>, String), UpdateError> {
     let manifest_bytes = download_asset(dir, assets, MANIFEST_ASSET)?;
     let signature_bytes = download_asset(dir, assets, SIGNATURE_ASSET)?;
     let signature_text = std::str::from_utf8(&signature_bytes)
-        .map_err(|error| UpdateError::BadManifest(format!("manifest.minisig не текст: {error}")))?;
-    if !verify_signature(&manifest_bytes, signature_text) {
+        .map_err(|error| UpdateError::BadManifest(format!("manifest.minisig не текст: {error}")))?
+        .to_owned();
+    Ok((manifest_bytes, signature_text))
+}
+
+/// Манифест из скачанных байтов: подпись + разбор.
+fn verified_manifest(manifest_bytes: &[u8], signature_text: &str) -> Result<Manifest, UpdateError> {
+    if !verify_signature(manifest_bytes, signature_text) {
         return Err(UpdateError::BadSignature);
     }
-    parse_manifest(&manifest_bytes)
+    parse_manifest(manifest_bytes)
 }
 
 #[cfg(test)]

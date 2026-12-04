@@ -7,14 +7,23 @@ use std::time::Instant;
 use kiotalk_core::APP_NAME;
 
 use crate::api::Account;
-use crate::session::SessionCommand;
+use crate::session::{SessionCommand, UiEvent};
 use crate::ui::screens::leave_ask::{self, LeaveAskAction};
 use crate::ui::screens::room::RoomAction;
 use crate::ui::screens::room::dialogs::{self, ExitQuestion};
 use crate::ui::screens::room::pickers;
-use crate::ui::toasts;
+use crate::ui::{theme, toasts, widgets};
+use crate::update::{self, UpdateOffer, UpdateUi};
 
 use super::{App, DesiredWindow, Screen, ServerView};
+
+/// Тексты диалога обновления (§6).
+const UPDATE_TITLE: &str = "Обновление";
+const UPDATE_NOW: &str = "Обновить";
+const UPDATE_LATER: &str = "Позже";
+const UPDATING: &str = "Идёт обновление…";
+const INSTALLED: &str = "Обновление установлено";
+const RESTART_NOW: &str = "Перезапустить сейчас";
 
 impl App {
     /// Пользователь закрыл окно. Возвращает `true`, когда закрытие надо отменить: идёт
@@ -78,6 +87,92 @@ impl App {
         }
         account
     }
+
+    /// «Обновить» (§6): скачивание и установка идут в блокирующем потоке (ureq), диалог
+    /// переводится в «Идёт обновление…», исход придёт событием `UiEvent`.
+    fn start_update_install(&mut self, offer: UpdateOffer) {
+        let api_url = update::UPDATE_API_URL;
+        let tx = self.tx.clone();
+        self.update = UpdateUi::Installing(offer.clone());
+        self.rt().spawn(async move {
+            let result = tokio::task::spawn_blocking(move || update::download_and_install(api_url, &offer))
+                .await
+                .unwrap_or_else(|error| Err(update::UpdateError::Io(error.to_string())));
+            match result {
+                Ok(()) => {
+                    let _ = tx.send(UiEvent::UpdateInstalled);
+                }
+                Err(error) => {
+                    let _ = tx.send(UiEvent::UpdateFailed(format!(
+                        "Не удалось установить обновление: {error:?}"
+                    )));
+                }
+            }
+        });
+    }
+}
+
+/// Действие пользователя в диалоге обновления за этот кадр.
+enum UpdateAction {
+    /// «Обновить»: предложенную версию скачать и установить.
+    Install(UpdateOffer),
+    /// «Позже»: диалог закрывается.
+    Later,
+    /// «Перезапустить сейчас».
+    Restart,
+}
+
+/// Рисует диалог обновления (§6) поверх экрана; `None` — решения в этом кадре нет.
+/// Предложение — версия, заметки в прокрутке и кнопки; установка — надпись без кнопок;
+/// установлено — предложение перезапуска. Idle здесь не бывает: диалог не рисуется.
+#[must_use]
+fn show_update_dialog(ctx: &egui::Context, state: &UpdateUi) -> Option<UpdateAction> {
+    if matches!(state, UpdateUi::Idle) {
+        return None;
+    }
+    let mut action = None;
+    egui::Window::new(egui::RichText::new(UPDATE_TITLE).font(egui::FontId::new(18.0, theme::heavy_family())))
+        .id(egui::Id::unique("update-dialog"))
+        .resizable(false)
+        .collapsible(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(460.0);
+            match state {
+                UpdateUi::Idle => {}
+                UpdateUi::Offer(offer) => {
+                    ui.label(egui::RichText::new(format!("Доступна версия {}", offer.version)));
+                    ui.add_space(10.0);
+                    if let Some(notes) = &offer.notes {
+                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            ui.label(notes);
+                        });
+                        ui.add_space(10.0);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::button(ui, UPDATE_NOW).clicked() {
+                            action = Some(UpdateAction::Install(offer.clone()));
+                        }
+                        if widgets::button(ui, UPDATE_LATER).clicked() {
+                            action = Some(UpdateAction::Later);
+                        }
+                    });
+                }
+                UpdateUi::Installing(_) => {
+                    ui.label(egui::RichText::new(UPDATING));
+                }
+                UpdateUi::Installed => {
+                    ui.label(egui::RichText::new(INSTALLED));
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::button(ui, RESTART_NOW).clicked() {
+                            action = Some(UpdateAction::Restart);
+                        }
+                    });
+                }
+            }
+        });
+    action
 }
 
 /// Системный выбор папки для записи: записи кладутся в её подпапку. По умолчанию — `Документы\Kiotalk`.
@@ -189,6 +284,14 @@ impl eframe::App for App {
         }
         for action in profile_actions {
             self.handle_profile_action(action);
+        }
+        // Диалог обновления (§6) — поверх экрана, под тостами; «Обновить» уходит
+        // в блокирующий поток, «Перезапустить сейчас» заменяет процесс.
+        match show_update_dialog(&ctx, &self.update) {
+            Some(UpdateAction::Install(offer)) => self.start_update_install(offer),
+            Some(UpdateAction::Later) => self.update = UpdateUi::Idle,
+            Some(UpdateAction::Restart) => update::restart(),
+            None => {}
         }
         // Тосты — последними: поверх всего нарисованного; в комнате — над панелью управления (6.4).
         let bottom = if self.in_room() {

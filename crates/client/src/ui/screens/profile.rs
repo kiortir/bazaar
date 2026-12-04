@@ -99,7 +99,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut Profile) -> Vec<ProfileAction> {
     let response = egui::Modal::new(egui::Id::unique("profile-dialog")).show(ui.ctx(), |ui| {
         ui.set_min_width(460.0);
         ui.label(egui::RichText::new(PROFILE).font(egui::FontId::new(18.0, theme::heavy_family())));
-        ui.add_space(14.0);
+        ui.add_space(8.0);
 
         // Секция имени: подпись — доступное имя поля (как на «Входе»).
         let name = field(ui, NAME_SECTION, None, "profile-name", &mut state.name, false);
@@ -126,7 +126,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut Profile) -> Vec<ProfileAction> {
             actions.push(ProfileAction::SaveName);
         }
 
-        ui.add_space(14.0);
+        ui.add_space(10.0);
         // Секция пароля: два поля с подписями, ошибки — под секцией (У5 5.5).
         ui.label(
             egui::RichText::new(PASSWORD_SECTION)
@@ -170,7 +170,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut Profile) -> Vec<ProfileAction> {
             actions.push(ProfileAction::ChangePassword);
         }
 
-        ui.add_space(14.0);
+        ui.add_space(8.0);
         // «Закрыть» — справа внизу (У5 5.5); доступна и при запросе в полёте:
         // поздний ответ применяется машиной и без открытого диалога.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -178,6 +178,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut Profile) -> Vec<ProfileAction> {
                 actions.push(ProfileAction::Close);
             }
         });
+        // Версия клиента — в самом низу диалога (§6); мелкая, чтобы диалог и на
+        // узком окне (800×600) оставался в пределах вьюпорта.
+        ui.separator();
+        ui.label(
+            egui::RichText::new(concat!("Версия ", env!("CARGO_PKG_VERSION")))
+                .small()
+                .weak(),
+        );
     });
     // Фон или Esc — то же, что «Закрыть».
     if response.should_close() {

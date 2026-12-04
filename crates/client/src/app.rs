@@ -19,6 +19,7 @@ use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::{Room, RoomMedia};
 use crate::ui::screens::servers::Servers;
 use crate::ui::toasts::Toasts;
+use crate::update::{self, UpdateUi};
 
 pub(crate) mod actions;
 pub(crate) mod events;
@@ -263,6 +264,9 @@ pub struct App {
     session_seq: u64,
     /// Последнее применённое поколение показа: события старее отбрасываются (OW-13).
     sharing_generation: u64,
+    /// Обновление (§6): тихая проверка при старте, диалог предложения, установки и
+    /// перезапуска. Живёт все жизнью приложения, события приходят через `UiEvent`.
+    update: UpdateUi,
 }
 
 impl App {
@@ -325,12 +329,14 @@ impl App {
             closing: false,
             session_seq: 0,
             sharing_generation: 0,
+            update: UpdateUi::Idle,
         };
         // Файл настроек не читается: пользователь узнаёт об этом тостом, дальше — пустой список.
         if let Some(error) = settings_error {
             log::warn!("{error}");
             app.toasts.push(error);
         }
+        app.spawn_update_check();
         app.launch();
         app
     }
@@ -358,6 +364,32 @@ impl App {
         }
         self.screen = Screen::Servers(Servers::default());
         self.request_me();
+    }
+
+    /// Тихая проверка обновлений при старте (§6): мусор прежней установки (`<exe>.old`)
+    /// убирается best-effort, запрос уходит в блокирующем потоке; положительный ответ —
+    /// событие `UpdateFound`. Одна проверка на всю жизнью приложения; выключенная
+    /// настройкой `update_check_on` проверка не запускается вовсе.
+    fn spawn_update_check(&self) {
+        if let Ok(exe) = std::env::current_exe() {
+            update::cleanup_old(&exe);
+        }
+        if !self.settings.update_check_on {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.rt().spawn(async move {
+            let offer = tokio::task::spawn_blocking(move || update::run_check(update::UPDATE_API_URL))
+                .await
+                .ok()
+                .flatten();
+            if let Some(offer) = offer {
+                let _ = tx.send(UiEvent::UpdateFound {
+                    version: offer.version,
+                    notes: offer.notes,
+                });
+            }
+        });
     }
 
     /// Идёт ли запись прямо сейчас: её нельзя оборвать закрытием окна без вопроса.

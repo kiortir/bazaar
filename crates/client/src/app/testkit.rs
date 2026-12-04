@@ -131,6 +131,7 @@ pub(super) fn app() -> App {
         closing: false,
         session_seq: 0,
         sharing_generation: 0,
+        update: UpdateUi::Idle,
     }
 }
 

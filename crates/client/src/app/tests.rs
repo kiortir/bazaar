@@ -25,6 +25,7 @@ use crate::ui::screens::room::dialogs::ExitQuestion;
 use crate::ui::screens::room::pickers::Picker;
 use crate::ui::screens::servers::{ServersAction, ServersStatus};
 use crate::ui::screens::shell::UserLineAction;
+use crate::update::UpdateOffer;
 
 /// Приложение в комнате: вход из лобби доведён до события `Connected`.
 fn app_in_room() -> App {
@@ -3111,5 +3112,73 @@ fn unauthorized_join_token_signs_out_instead_of_join_error() {
             .iter()
             .any(|text| text.contains("Не удалось войти")),
         "это не отказ входа — принудительный выход"
+    );
+}
+
+/// Найденный релиз (§6): диалог открывается из Idle; повторный Found при идущей
+/// установке диалог не подменяет.
+#[test]
+fn update_found_opens_dialog() {
+    let mut app = app();
+    assert!(matches!(app.update, UpdateUi::Idle), "старт — без диалога");
+    let _ = app.tx.send(UiEvent::UpdateFound {
+        version: "0.2.0".to_string(),
+        notes: Some("Что нового: патчи и подписи.".to_string()),
+    });
+    app.pump_events();
+    let UpdateUi::Offer(offer) = &app.update else {
+        panic!("найденный релиз открывает диалог с предложением");
+    };
+    assert_eq!(offer.version, "0.2.0");
+    assert_eq!(offer.notes.as_deref(), Some("Что нового: патчи и подписи."));
+
+    // Повторный Found при идущей установке игнорируется: диалог не подменяется.
+    app.update = UpdateUi::Installing(UpdateOffer {
+        version: "0.2.0".to_string(),
+        notes: None,
+    });
+    let _ = app.tx.send(UiEvent::UpdateFound {
+        version: "0.3.0".to_string(),
+        notes: None,
+    });
+    app.pump_events();
+    assert!(
+        matches!(&app.update, UpdateUi::Installing(offer) if offer.version == "0.2.0"),
+        "Found при Installing игнорируется"
+    );
+}
+
+/// Исход установки (§6): Installed применяется только из Installing; отказ —
+/// тост с причиной и возврат в Idle.
+#[test]
+fn update_installed_and_failed() {
+    let mut app = app();
+    // Installed без установки — позднее событие: диалог не открывается.
+    let _ = app.tx.send(UiEvent::UpdateInstalled);
+    app.pump_events();
+    assert!(
+        matches!(app.update, UpdateUi::Idle),
+        "Installed вне Installing игнорируется"
+    );
+
+    // Отказ установки: причина тостом, диалог закрыт.
+    let _ = app.tx.send(UiEvent::UpdateFailed("сеть оборвалась".to_string()));
+    app.pump_events();
+    assert!(matches!(app.update, UpdateUi::Idle), "после отказа — без диалога");
+    assert!(
+        app.toasts.texts(Instant::now()).contains(&"сеть оборвалась"),
+        "причина отказа — тостом"
+    );
+
+    // Успех из «Идёт обновление…»: диалог переходит к предложению перезапуска.
+    app.update = UpdateUi::Installing(UpdateOffer {
+        version: "0.2.0".to_string(),
+        notes: None,
+    });
+    let _ = app.tx.send(UiEvent::UpdateInstalled);
+    app.pump_events();
+    assert!(
+        matches!(app.update, UpdateUi::Installed),
+        "успех применяется из Installing"
     );
 }

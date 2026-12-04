@@ -11,6 +11,7 @@ use crate::ui::screens::login::{Login, LoginStatus};
 use crate::ui::screens::profile::{NAME_NOT_SAVED, PASSWORD_CHANGED, WRONG_OLD_PASSWORD};
 use crate::ui::screens::room::Room;
 use crate::ui::screens::servers::{Servers, ServersStatus};
+use crate::update::{UpdateOffer, UpdateUi};
 
 use super::{ApiOutcome, App, LoginAttempt, PasswordWindow, PendingLeave, Screen, ServerState, ServerView};
 
@@ -553,6 +554,24 @@ impl App {
                 if let Some(view) = self.room_view() {
                     view.microphone_changed(on, pending);
                 }
+            }
+            // Обновление (§6): события модуля обновлений поверх любого экрана.
+            UiEvent::UpdateFound { version, notes } => {
+                // Только из Idle: повторная проверка диалог идущей установки не подменяет.
+                if matches!(self.update, UpdateUi::Idle) {
+                    self.update = UpdateUi::Offer(UpdateOffer { version, notes });
+                }
+            }
+            UiEvent::UpdateInstalled => {
+                // Только из Installing: позднее событие без установки диалог не открывает.
+                if matches!(self.update, UpdateUi::Installing(_)) {
+                    self.update = UpdateUi::Installed;
+                }
+            }
+            UiEvent::UpdateFailed(reason) => {
+                // Причина — тостом, диалог закрывается: состояние снова тихое.
+                self.toasts.push(reason);
+                self.update = UpdateUi::Idle;
             }
         }
     }
