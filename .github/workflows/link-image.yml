@@ -15,7 +15,15 @@ jobs:
   licenses:
     runs-on: ubuntu-latest
     steps:
-      - uses: ./.github/actions/checkout-sha256
+      # actions/checkout@v4 не умеет sha256-репозитории (init sha1) — клонируем сами.
+      # Локальный composite action здесь невозможен: он сам пришёл бы из checkout.
+      - name: Клон репозитория (sha256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          git clone --object-format=sha256 "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" .
+          git checkout --detach "$GITHUB_SHA"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
@@ -26,7 +34,13 @@ jobs:
     needs: licenses
     runs-on: ubuntu-latest
     steps:
-      - uses: ./.github/actions/checkout-sha256
+      - name: Клон репозитория (sha256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          git clone --object-format=sha256 "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" .
+          git checkout --detach "$GITHUB_SHA"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:

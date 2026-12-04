@@ -16,7 +16,15 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: ./.github/actions/checkout-sha256
+      # actions/checkout@v4 не умеет sha256-репозитории (init sha1) — клонируем сами.
+      # Локальный composite action здесь невозможен: он сам пришёл бы из checkout.
+      - name: Клон репозитория (sha256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          git clone --object-format=sha256 "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" .
+          git checkout --detach "$GITHUB_SHA"
       - name: Пребилд libwebrtc
         uses: ./.github/actions/setup-webrtc
       - uses: dtolnay/rust-toolchain@stable
@@ -39,9 +47,14 @@ jobs:
     steps:
       # Полный клон: все теги нужны для git tag --list — поиска предыдущего
       # релиза. На тег-пуше github.sha — коммит, на который указывает тег.
-      - uses: ./.github/actions/checkout-sha256
-        with:
-          ref: ${{ github.sha }}
+      # actions/checkout@v4 не умеет sha256-репозитории (init sha1) — клонируем сами.
+      - name: Клон репозитория (sha256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          git clone --object-format=sha256 "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" .
+          git checkout --detach "$GITHUB_SHA"
       - name: Пребилд libwebrtc
         uses: ./.github/actions/setup-webrtc
       - uses: dtolnay/rust-toolchain@stable
