@@ -130,6 +130,7 @@ pub(super) fn app() -> App {
         exit_by: None,
         closing: false,
         session_seq: 0,
+        sharing_generation: 0,
     }
 }
 

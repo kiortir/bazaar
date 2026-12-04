@@ -213,6 +213,9 @@ pub(crate) async fn run(
     // подтверждение сервера. Здесь ждёт его результат.
     let (share_started_tx, mut share_started_rx) = mpsc::unbounded_channel();
     let mut share_starting: Option<tokio::task::JoinHandle<()>> = None;
+    // Поколение показа: растёт при каждом принятом старте — stale-события прежнего
+    // показа окно отбрасывает по метке.
+    let mut share_generation: u64 = 0;
     // «Прекратить», нажатое во время запуска: свежий показ останавливается, как только запустится.
     let mut stop_share_when_started = false;
     let mut viewer: Option<Viewer> = None;
@@ -493,7 +496,10 @@ pub(crate) async fn run(
     macro_rules! end_share {
         () => {
             share = None;
-            let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+            let _ = tx.send(UiEvent::Sharing {
+                state: Sharing::Idle,
+                generation: share_generation,
+            });
         };
     }
     // Сверка списка с комнатой: ряды приводятся к снимку, ушедшие получают те же эффекты
@@ -962,16 +968,19 @@ pub(crate) async fn run(
                     SessionCommand::StartScreenShare { target } => {
                         if let Some(active) = &share {
                             // Показ уже идёт: окно получает ответ и не остаётся в «запускается».
-                            let _ = tx.send(UiEvent::Sharing(Sharing::Active(active.label.clone())));
+                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Active(active.label.clone()), generation: share_generation });
                         } else if share_starting.is_some() {
                             // Запуск уже идёт: новое нажатие его не отменяет и второй не начинает.
                             stop_share_when_started = false;
-                            let _ = tx.send(UiEvent::Sharing(Sharing::Starting));
+                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Starting, generation: share_generation });
                         } else if room.connection_state() != ConnectionState::Connected {
                             // Показ нельзя начать во время переподключения: трек ушёл бы в мёртвую комнату.
-                            let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Idle, generation: share_generation });
                             let _ = tx.send(UiEvent::Notice(format!("Не удалось начать показ экрана: {NOT_CONNECTED}")));
                         } else {
+                            // Новый показ — новое поколение: поздние события прежнего показа
+                            // (например, Idle от его снятия в стороне) окно отбрасывает.
+                            share_generation += 1;
                             stop_share_when_started = false;
                             let local = local.clone();
                             let failed = capture_failed_tx.clone();
@@ -980,7 +989,7 @@ pub(crate) async fn run(
                             share_starting = Some(tokio::spawn(async move {
                                 let _ = started_tx.send(ScreenShare::start(&local, target, failed, preview).await);
                             }));
-                            let _ = tx.send(UiEvent::Sharing(Sharing::Starting));
+                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Starting, generation: share_generation });
                         }
                     }
                     SessionCommand::StopScreenShare => {
@@ -988,11 +997,11 @@ pub(crate) async fn run(
                             // Снятие публикации уходит в сторону: цикл событий не ждёт сеть.
                             let lp = room.local_participant();
                             let tx = tx.clone();
-                            tokio::spawn(async move { stop_share(&lp, started, &tx).await });
+                            tokio::spawn(async move { stop_share(&lp, started, share_generation, &tx).await });
                         } else if share_starting.is_some() {
                             // Запуск ещё идёт: когда он закончится, свежий показ сразу остановится.
                             stop_share_when_started = true;
-                            let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Idle, generation: share_generation });
                         }
                     }
                     SessionCommand::Watch(choice) => {
@@ -1183,7 +1192,7 @@ pub(crate) async fn run(
                     // Снятие уходит в сторону — цикл событий не ждёт сеть.
                     let lp = room.local_participant();
                     let tx = tx.clone();
-                    tokio::spawn(async move { stop_share(&lp, started, &tx).await });
+                    tokio::spawn(async move { stop_share(&lp, started, share_generation, &tx).await });
                 }
             }
             // Запуск показа закончился в стороне: трек опубликован или захватчик отказал.
@@ -1196,15 +1205,15 @@ pub(crate) async fn run(
                         // Снятие уходит в сторону — цикл событий не ждёт сеть.
                         let lp = room.local_participant();
                         let tx = tx.clone();
-                        tokio::spawn(async move { stop_share(&lp, started, &tx).await });
+                        tokio::spawn(async move { stop_share(&lp, started, share_generation, &tx).await });
                     }
                     Some(Ok(started)) => {
-                        let _ = tx.send(UiEvent::Sharing(Sharing::Active(started.label.clone())));
+                        let _ = tx.send(UiEvent::Sharing { state: Sharing::Active(started.label.clone()), generation: share_generation });
                         share = Some(started);
                     }
                     Some(Err(text)) => {
                         log::warn!("показ экрана не начался: {text}");
-                        let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+                        let _ = tx.send(UiEvent::Sharing { state: Sharing::Idle, generation: share_generation });
                         let _ = tx.send(UiEvent::ShareFailed { reason: text });
                     }
                     None => {}

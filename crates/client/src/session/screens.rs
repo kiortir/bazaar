@@ -66,10 +66,19 @@ pub(crate) fn local_shares_screen(local: &LocalParticipant) -> bool {
         .any(|publication| publication.source() == TrackSource::Screenshare)
 }
 
-/// Заканчивает показ и сообщает окну.
-pub(crate) async fn stop_share(local: &LocalParticipant, share: ScreenShare, tx: &mpsc::UnboundedSender<UiEvent>) {
+/// Заканчивает показ и сообщает окну. Поколение — то, под которым показ
+/// останавливался: поздний Idle не перезапишет новый старт (OW-13).
+pub(crate) async fn stop_share(
+    local: &LocalParticipant,
+    share: ScreenShare,
+    generation: u64,
+    tx: &mpsc::UnboundedSender<UiEvent>,
+) {
     if let Err(error) = share.stop(local).await {
         log::warn!("показ экрана: {error}");
     }
-    let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+    let _ = tx.send(UiEvent::Sharing {
+        state: Sharing::Idle,
+        generation,
+    });
 }

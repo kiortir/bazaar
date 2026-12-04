@@ -502,13 +502,18 @@ impl App {
                     view.picker.thumbnail(kind, id, image);
                 }
             }
-            UiEvent::Sharing(sharing) => {
-                // Показа нет: кадры своего превью больше не нужны.
-                if !matches!(sharing, Sharing::Active(_) | Sharing::Starting) {
-                    self.media.preview.clear();
-                }
-                if let Some(view) = self.room_view() {
-                    view.sharing = sharing;
+            UiEvent::Sharing { state, generation } => {
+                // Событие прежнего поколения применяться не должно целиком — включая очистку
+                // превью: это состояние показа, которого уже нет.
+                if generation >= self.sharing_generation {
+                    self.sharing_generation = generation;
+                    // Показа нет: кадры своего превью больше не нужны.
+                    if !matches!(state, Sharing::Active(_) | Sharing::Starting) {
+                        self.media.preview.clear();
+                    }
+                    if let Some(view) = self.room_view() {
+                        view.sharing = state;
+                    }
                 }
             }
             UiEvent::Watching(identity) => {
@@ -555,6 +560,9 @@ impl App {
     /// Сессия подключилась: комната сменяет лобби; выбранные в приложении устройства
     /// применяются сразу, не дожидаясь списков (решение 10).
     fn room_connected(&mut self) {
+        // Новая сессия — счётчик поколения заново: события новой встречи с малыми
+        // номерами применяются.
+        self.sharing_generation = 0;
         // Имя комнаты сессия берёт из цели входа, а цель — из лобби; комнате нужен `RoomInfo`
         // лобби — с идентификатором.
         let (server_name, info) = match &self.screen {

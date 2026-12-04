@@ -263,7 +263,13 @@ fn screen_share_starts_stops_and_survives_failure() {
     );
 
     // Сессия опубликовала захват: окно показывает «идёт показ» с названием источника.
-    feed(&mut app, UiEvent::Sharing(Sharing::Active("Монитор 1".to_string())));
+    feed(
+        &mut app,
+        UiEvent::Sharing {
+            state: Sharing::Active("Монитор 1".to_string()),
+            generation: 1,
+        },
+    );
     assert_eq!(
         app.room_view().unwrap().sharing,
         Sharing::Active("Монитор 1".to_string())
@@ -272,7 +278,13 @@ fn screen_share_starts_stops_and_survives_failure() {
     // «Остановить»: команда уходит, сессия снимает состояние.
     app.handle_room_action(RoomAction::StopScreenShare);
     assert_eq!(drain(&mut rx), vec![SessionCommand::StopScreenShare]);
-    feed(&mut app, UiEvent::Sharing(Sharing::Idle));
+    feed(
+        &mut app,
+        UiEvent::Sharing {
+            state: Sharing::Idle,
+            generation: 1,
+        },
+    );
     assert_eq!(app.room_view().unwrap().sharing, Sharing::Idle);
 
     // Повторная попытка: список снова собирается, показ снова запускается.
@@ -294,7 +306,13 @@ fn screen_share_starts_stops_and_survives_failure() {
 
     // Захват не начался: сессия сначала снимает «запускается», потом называет
     // причину — диалог открывается снова с прежним выбором и причиной.
-    feed(&mut app, UiEvent::Sharing(Sharing::Idle));
+    feed(
+        &mut app,
+        UiEvent::Sharing {
+            state: Sharing::Idle,
+            generation: 1,
+        },
+    );
     feed(
         &mut app,
         UiEvent::ShareFailed {
