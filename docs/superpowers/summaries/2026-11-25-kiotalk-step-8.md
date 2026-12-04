@@ -1,7 +1,7 @@
 # kiotalk, шаг 8 «Чёткость показа» — сводка по итогам
 
 Дата: 2026-11-25. Ветка `feat/step-8`, слита в `dev` fast-forward `aff87ba..5284a9d`.
-План: `docs/superpowers/plans/2026-11-25-kiotalk-step-8.md`. Исполнение —
+План: `docs/superpowers/plans/2026-11-25-kiotalk-step-8.md` (из git удалён при чистке истории). Исполнение —
 subagent-driven-development (кодер на задачи, ревьюер на каждую задачу, финальное ревью
 на модели сессии).
 

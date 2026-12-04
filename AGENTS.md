@@ -77,7 +77,7 @@ worktree; это защищает кэш основной копии):
   `UPDATE_SNAPSHOTS=1` перед ней — перезаписать эталоны (bless, осознанно);
   `cargo nt visual_gallery` — HTML-альбом сцен (conventions.md, §5).
 - `cargo nt-e2e` — интеграционная приёмка E2E (спека
-  `docs/superpowers/specs/2026-11-27-kiotalk-e2e-scenarios-design.md`): сценарии
+  `2026-11-27-kiotalk-e2e-scenarios-design` — вне git, удалена из истории): сценарии
   «войти → комната → микрофон → показ → запись → выход» против контейнера
   livekit-server и настоящего сервиса ссылок. Нужен поднятый Docker Desktop;
   дефолтный `cargo nt` герметичен и сценарии не запускает. Зелёный прогон —
@@ -98,7 +98,8 @@ worktree; это защищает кэш основной копии):
   тяжёлых зависимостей; `crates/link-service` — сервис ссылок (axum + sqlite).
 - `webrtc-prebuilt/` — локальный пребилд libwebrtc; путь задаёт `.cargo/config.toml`
   (LK_CUSTOM_WEBRTC), привязки к абсолютным путям нет.
-- `docs/superpowers/` — specs, plans, summaries по датам; `OPEN_WORK.md` — отложенная
+- `docs/superpowers/` — summaries по датам (планы и спеки из git удалены при чистке
+  истории и в репозитории не хранятся); `OPEN_WORK.md` — отложенная
   работа; `conventions.md` — соглашения по коду (обязательны).
 
 ## Настройка машины

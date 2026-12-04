@@ -1,7 +1,7 @@
 # kiotalk, шаг 7 «Звук: быстрые пробы» — сводка по итогам
 
 Дата: 2026-11-25. Ветка `feat/step-7`, слита в `dev` fast-forward `fb11484..6c44a9b`.
-План: `docs/superpowers/plans/2026-11-25-kiotalk-step-7.md`. Исполнение —
+План: `docs/superpowers/plans/2026-11-25-kiotalk-step-7.md` (из git удалён при чистке истории). Исполнение —
 subagent-driven-development (кодер на задачи, ревьюер на каждую задачу, финальное ревью в
 главной сессии).
 
