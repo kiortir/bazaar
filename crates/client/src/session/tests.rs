@@ -4,7 +4,7 @@ use std::{collections::HashSet, path::Path};
 use livekit::prelude::{DisconnectReason, TrackSource};
 
 use super::devices::devices_event;
-use super::mic_worker::{MicJob, MicOutcome, tract_failed};
+use super::mic_worker::{MicJob, MicOutcome, supervise, tract_failed};
 use super::microphone::{MicAction, drain_level, level_tap_follows, mic_action, microphone_publish_options};
 use super::participants::{
     codec_name, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
@@ -453,6 +453,22 @@ fn a_tract_start_failure_reports_only_to_the_outcome() {
     let outcome = result_rx.try_recv().expect("исход доставлен");
     assert_eq!(outcome.error.as_deref(), Some("устройство не открылось"));
     assert!(outcome.on);
+}
+
+#[tokio::test]
+async fn a_panic_of_the_worker_reaches_the_loop_as_a_failure() {
+    let (result, mut rx) = mpsc::unbounded_channel();
+    supervise(true, async { panic!("работник упал") }, result).await;
+    let outcome = rx.try_recv().expect("исход синтезирован");
+    assert!(outcome.error.expect("причина есть").contains("паника"));
+    assert!(outcome.on && outcome.tract.is_none() && outcome.sid.is_none());
+}
+
+#[tokio::test]
+async fn a_success_of_the_worker_passes_through() {
+    let (result, mut rx) = mpsc::unbounded_channel();
+    supervise(false, async {}, result).await;
+    assert!(rx.try_recv().is_err(), "успешная работа исхода не создаёт");
 }
 
 #[test]
