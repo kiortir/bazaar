@@ -17,14 +17,19 @@ jobs:
     runs-on: windows-latest
     steps:
       # actions/checkout@v4 не умеет sha256-репозитории (init sha1) — клонируем сами.
+      # У git clone опции --object-format нет (она есть только у git init) — init + fetch.
       # Локальный composite action здесь невозможен: он сам пришёл бы из checkout.
       - name: Клон репозитория (sha256)
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          git clone --object-format=sha256 "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" .
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY"
+          git fetch -q origin
           git checkout --detach "$GITHUB_SHA"
+          # Зачистить токен из .git/config раннера.
+          git remote set-url origin "https://github.com/$GITHUB_REPOSITORY"
       - name: Пребилд libwebrtc
         uses: ./.github/actions/setup-webrtc
       - uses: dtolnay/rust-toolchain@stable
@@ -47,14 +52,19 @@ jobs:
     steps:
       # Полный клон: все теги нужны для git tag --list — поиска предыдущего
       # релиза. На тег-пуше github.sha — коммит, на который указывает тег.
-      # actions/checkout@v4 не умеет sha256-репозитории (init sha1) — клонируем сами.
+      # actions/checkout@v4 не умеет sha256-репозитории (init sha1) — клонируем сами:
+      # у git clone опции --object-format нет (она есть только у git init).
       - name: Клон репозитория (sha256)
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          git clone --object-format=sha256 "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" .
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY"
+          git fetch -q origin
           git checkout --detach "$GITHUB_SHA"
+          # Зачистить токен из .git/config раннера.
+          git remote set-url origin "https://github.com/$GITHUB_REPOSITORY"
       - name: Пребилд libwebrtc
         uses: ./.github/actions/setup-webrtc
       - uses: dtolnay/rust-toolchain@stable
