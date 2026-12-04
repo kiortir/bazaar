@@ -1,10 +1,12 @@
 [package]
 name = "kiotalk-e2e"
+description = "Интеграционная приёмка E2E kiotalk"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-# Частный проект; cargo-deny требует лицензию и на собственные крейты (deny.toml).
-license = "LicenseRef-Proprietary"
+# Двойная лицензия; cargo-deny гейтит совместимость (deny.toml)
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kiortir/bazaar"
 
 # Приёмка E2E (спека 2026-11-27-e2e, переписана шагом У7 на вход по учёткам):
 # сценарии против настоящего livekit-server (контейнер через docker CLI) и
