@@ -16,11 +16,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      # Полная история: fetch по сырому sha256-хэшу GitHub не отдаёт,
-      # с fetch-depth: 0 checkout идёт по ссылке ветки.
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: ./.github/actions/checkout-sha256
       - name: Пребилд libwebrtc
         uses: ./.github/actions/setup-webrtc
       - uses: dtolnay/rust-toolchain@stable
@@ -41,10 +37,11 @@ jobs:
       # gh (скачивание прошлого релиза и создание релиза) и rsign — от токена.
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      # Полный клон: все теги нужны для git tag --list — поиска предыдущего
+      # релиза. На тег-пуше github.sha — коммит, на который указывает тег.
+      - uses: ./.github/actions/checkout-sha256
         with:
-          # Полная история: нужен список тегов для поиска предыдущего релиза.
-          fetch-depth: 0
+          ref: ${{ github.sha }}
       - name: Пребилд libwebrtc
         uses: ./.github/actions/setup-webrtc
       - uses: dtolnay/rust-toolchain@stable
