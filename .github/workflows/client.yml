@@ -1,0 +1,133 @@
+# Сборка клиента Windows: артефакт exe на каждый пуш, а на тег v* — релиз
+# с дельта-патчем от предыдущей версии, подписанным манифестом и заметками
+# из CHANGELOG.md.
+name: client
+
+on:
+  push:
+    branches: [master, dev]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Пребилд libwebrtc
+        uses: ./.github/actions/setup-webrtc
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Сборка клиента
+        run: cargo build --release -p kiotalk-client
+      - name: Артефакт exe
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiotalk-windows
+          path: target/release/kiotalk.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    env:
+      # gh (скачивание прошлого релиза и создание релиза) и rsign — от токена.
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Полная история: нужен список тегов для поиска предыдущего релиза.
+          fetch-depth: 0
+      - name: Пребилд libwebrtc
+        uses: ./.github/actions/setup-webrtc
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Сборка клиента и генератора патчей
+        run: cargo build --release -p kiotalk-client -p patchgen
+
+      - name: Версии — текущая и предыдущая
+        shell: pwsh
+        run: |
+          $tagv = $env:GITHUB_REF_NAME.Substring(1)
+          "TAGV=$tagv" | Add-Content -Encoding utf8 $env:GITHUB_ENV
+          # Свежий тег — первый в списке; предыдущий релиз — второй.
+          $tags = @(git tag --list 'v*' --sort=-v:refname)
+          $prev = ''
+          if ($tags.Count -ge 2) { $prev = $tags[1] }
+          "PREV=$prev" | Add-Content -Encoding utf8 $env:GITHUB_ENV
+          $prevb = ''
+          if ($prev) { $prevb = $prev.Substring(1) }
+          "PREVB=$prevb" | Add-Content -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Скачать exe предыдущего релиза
+        if: env.PREV != ''
+        shell: pwsh
+        run: gh release download $env:PREV --pattern "kiotalk-*win-x64.exe"
+
+      - name: Дельта-патч от предыдущего релиза
+        if: env.PREV != ''
+        shell: pwsh
+        run: cargo run -p patchgen -- "kiotalk-$($env:PREVB)-win-x64.exe" "target/release/kiotalk.exe" "kiotalk-$($env:PREVB)-to-$($env:TAGV)-win-x64.zpatch"
+
+      - name: Полный exe под именем релиза
+        shell: pwsh
+        run: Copy-Item "target/release/kiotalk.exe" "kiotalk-$($env:TAGV)-win-x64.exe"
+
+      - name: Собрать manifest.json
+        shell: pwsh
+        run: |
+          $tagv = $env:TAGV
+          $full = "kiotalk-$tagv-win-x64.exe"
+          $notes = @(pwsh scripts/release-notes.ps1 "v$tagv")
+          $fullHash = (Get-FileHash -Algorithm SHA256 $full).Hash.ToLowerInvariant()
+          $fullSize = (Get-Item $full).Length
+          $assets = @(
+            @{
+              kind = 'full'
+              name = $full
+              sha256 = $fullHash
+              size = $fullSize
+            }
+          )
+          if ($env:PREV) {
+            $patch = "kiotalk-$($env:PREVB)-to-$tagv-win-x64.zpatch"
+            $assets += @{
+              kind = 'patch'
+              name = $patch
+              from = $env:PREVB
+              sha256 = (Get-FileHash -Algorithm SHA256 $patch).Hash.ToLowerInvariant()
+              size = (Get-Item $patch).Length
+              # Патч разворачивается в полный exe нового релиза.
+              target_sha256 = $fullHash
+              target_size = $fullSize
+            }
+          }
+          $manifest = @{
+            version = $tagv
+            timestamp = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+            notes = ($notes -join "`n")
+            assets = $assets
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 manifest.json
+
+      - name: Подписать манифест rsign
+        shell: pwsh
+        env:
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+        run: |
+          cargo install rsign2 --locked
+          $keyFile = Join-Path $env:RUNNER_TEMP 'release.key'
+          $env:RELEASE_SIGNING_PRIVATE_KEY | Set-Content -NoNewline -Encoding utf8 $keyFile
+          # -W: ключ релизов без пароля; -x: файл подписи сразу с нужным именем.
+          rsign sign -s $keyFile -x manifest.minisig -W manifest.json
+
+      - name: Создать GitHub-релиз
+        shell: pwsh
+        run: |
+          pwsh scripts/release-notes.ps1 "v$($env:TAGV)" | Out-File -Encoding utf8 notes.md
+          $assets = @("kiotalk-$($env:TAGV)-win-x64.exe", 'manifest.json', 'manifest.minisig')
+          if ($env:PREV) { $assets += "kiotalk-$($env:PREVB)-to-$($env:TAGV)-win-x64.zpatch" }
+          gh release create "$env:GITHUB_REF_NAME" --title "$env:GITHUB_REF_NAME" --notes-file notes.md @assets
