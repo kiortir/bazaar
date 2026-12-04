@@ -1,0 +1,33 @@
+name: Setup webrtc-prebuilt
+description: >-
+  Кэш и распаковка локального пребилда libwebrtc для сборки kiotalk-client:
+  при промахе кэша архив webrtc-win-x64-release.zip скачивается с релиза
+  livekit/rust-sdks по штампу из .webrtc-prebuilt-version и распаковывается
+  в webrtc-prebuilt/win-x64-release (путь читает LK_CUSTOM_WEBRTC в
+  .cargo/config.toml).
+
+runs:
+  using: composite
+  steps:
+    # Post-шаг actions/cache сам сохранит каталог, если ключ промахнулся.
+    - name: Кэш пребилда libwebrtc
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: webrtc-prebuilt
+        key: webrtc-prebuilt-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('.webrtc-prebuilt-version') }}
+
+    - name: Скачать и распаковать пребилд libwebrtc при промахе кэша
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $stamp = (Get-Content -Raw .webrtc-prebuilt-version).Trim()
+        $url = "https://github.com/livekit/rust-sdks/releases/download/$stamp/webrtc-win-x64-release.zip"
+        $zip = Join-Path $env:RUNNER_TEMP 'webrtc-win-x64-release.zip'
+        Invoke-WebRequest -Uri $url -OutFile $zip
+        $unpacked = Join-Path $env:RUNNER_TEMP 'webrtc-win-x64-release'
+        Expand-Archive -Path $zip -DestinationPath $unpacked
+        # Корень архива — каталог win-x64-release; кладём его на место,
+        # которое ждёт webrtc-sys-build через LK_CUSTOM_WEBRTC.
+        New-Item -ItemType Directory -Force -Path webrtc-prebuilt | Out-Null
+        Move-Item -Path (Join-Path $unpacked 'win-x64-release') -Destination 'webrtc-prebuilt/win-x64-release'

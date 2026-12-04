@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/client", "crates/admin", "crates/link-service", "crates/e2e"]
+members = ["crates/core", "crates/client", "crates/admin", "crates/link-service", "crates/e2e", "crates/patchgen"]
 
 [workspace.dependencies]
 kiotalk-core = { path = "crates/core" }
