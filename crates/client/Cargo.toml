@@ -34,7 +34,12 @@ egui = "0.37"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde.workspace = true
 serde_json.workspace = true
+# SHA-256 скачанных активов обновлений (update.rs).
+sha2.workspace = true
 ureq = { version = "2", features = ["json"] }
+# Ядро обновлений (update.rs): minisign-подписи манифеста и zstd-патчи бинарника.
+minisign-verify.workspace = true
+zstd.workspace = true
 tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]

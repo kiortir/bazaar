@@ -16,6 +16,8 @@ env_logger = "0.11"
 futures-util = "0.3"
 humantime = "2"
 log = "0.4"
+# Проверка minisign-подписей манифеста обновлений (update.rs).
+minisign-verify = "0.2"
 proptest = "1"
 rand = "0.8"
 # Скрытый ввод пароля в терминале (зонтик, раздел 8).
@@ -28,6 +30,8 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 # Идентификаторы учётных записей: UUIDv7 упорядочен по времени заводки (У1).
 uuid = { version = "1", features = ["std", "v7", "rng"] }
+# zstd-патчи бинарника обновлений (patch-from: словарь — текущий exe).
+zstd = "0.13"
 
 # Линты воркспейса (conventions.md, раздел 19). Всё — предупреждения, чтобы долг
 # был виден при разработке; гейт «ноль предупреждений» включается командой
