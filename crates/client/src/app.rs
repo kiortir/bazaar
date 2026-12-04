@@ -261,6 +261,8 @@ pub struct App {
     /// Номер текущей встречи: конечные события (`Left`, `JoinFailed`) несут его, и поздний
     /// конец прежней встречи отбрасывается, а не выкидывает из новой.
     session_seq: u64,
+    /// Последнее применённое поколение показа: события старее отбрасываются (OW-13).
+    sharing_generation: u64,
 }
 
 impl App {
@@ -322,6 +324,7 @@ impl App {
             exit_by: None,
             closing: false,
             session_seq: 0,
+            sharing_generation: 0,
         };
         // Файл настроек не читается: пользователь узнаёт об этом тостом, дальше — пустой список.
         if let Some(error) = settings_error {

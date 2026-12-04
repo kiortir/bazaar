@@ -1054,6 +1054,87 @@ fn late_left_of_a_previous_session_is_dropped() {
 }
 
 #[test]
+fn a_stale_sharing_event_from_the_previous_share_is_dropped() {
+    let mut app = app_in_room();
+    let generation = app.media.preview.generation();
+    app.media.preview.replace(
+        generation,
+        (8, 8),
+        egui::ColorImage::filled([8, 8], egui::Color32::WHITE),
+    );
+    let _ = app.tx.send(UiEvent::Sharing {
+        state: Sharing::Starting,
+        generation: 2,
+    });
+    app.pump_events();
+    // Поздний Idle показа прежнего поколения: окно остаётся в «запускается»,
+    // событие отбрасывается целиком — превью не чистится.
+    let _ = app.tx.send(UiEvent::Sharing {
+        state: Sharing::Idle,
+        generation: 1,
+    });
+    app.pump_events();
+    assert_eq!(app.room_view().expect("встреча открыта").sharing, Sharing::Starting);
+    assert!(
+        !app.media.preview.is_empty(),
+        "превью при отброшенном событии не чистится"
+    );
+}
+
+#[test]
+fn a_sharing_event_of_the_current_generation_applies() {
+    let mut app = app_in_room();
+    let generation = app.media.preview.generation();
+    app.media.preview.replace(
+        generation,
+        (8, 8),
+        egui::ColorImage::filled([8, 8], egui::Color32::WHITE),
+    );
+    let _ = app.tx.send(UiEvent::Sharing {
+        state: Sharing::Starting,
+        generation: 1,
+    });
+    app.pump_events();
+    assert_eq!(app.room_view().expect("встреча открыта").sharing, Sharing::Starting);
+    // Завершение текущего поколения: состояние возвращается к покою, превью чистится.
+    let _ = app.tx.send(UiEvent::Sharing {
+        state: Sharing::Idle,
+        generation: 1,
+    });
+    app.pump_events();
+    assert_eq!(app.room_view().expect("встреча открыта").sharing, Sharing::Idle);
+    assert!(app.media.preview.is_empty(), "Idle текущего поколения чистит превью");
+}
+
+#[test]
+fn a_new_meeting_resets_the_sharing_generation() {
+    let mut app = app_in_room();
+    let _ = app.tx.send(UiEvent::Sharing {
+        state: Sharing::Active("Монитор 1".to_string()),
+        generation: 5,
+    });
+    app.pump_events();
+    // Выход в лобби и новая встреча: счётчик приложения сброшен — события новой
+    // сессии с малыми поколениями применяются.
+    let _ = app.tx.send(UiEvent::Left {
+        notice: String::new(),
+        session: app.session_seq,
+    });
+    app.pump_events();
+    app.join_room();
+    let _ = app.tx.send(UiEvent::Connected {
+        room: "Default".to_string(),
+    });
+    app.pump_events();
+    let _ = app.tx.send(UiEvent::Sharing {
+        state: Sharing::Starting,
+        generation: 0,
+    });
+    app.pump_events();
+    assert_eq!(app.room_view().expect("встреча открыта").sharing, Sharing::Starting);
+}
+
+#[test]
 fn late_join_failure_of_a_previous_attempt_is_dropped() {
     // Отказ прежней попытки входа не ставит ошибку в лобби новой попытки.
     let mut app = app_in_lobby();
@@ -1295,7 +1376,10 @@ fn share_failure_reopens_the_picker_with_the_reason() {
     app.start_share(confirmed.expect("источник выбран"));
     assert_eq!(app.room_view().unwrap().sharing, Sharing::Starting);
     // Сессия сначала снимает «запускается», потом называет причину.
-    let _ = app.tx.send(UiEvent::Sharing(Sharing::Idle));
+    let _ = app.tx.send(UiEvent::Sharing {
+        state: Sharing::Idle,
+        generation: 0,
+    });
     let _ = app.tx.send(UiEvent::ShareFailed {
         reason: "захватчик не смог начать захват".to_string(),
     });
@@ -2114,7 +2198,10 @@ fn screen_events_update_the_room_view() {
         let view = app.room_view().expect("встреча открыта");
         view.picker.open();
     }
-    let _ = app.tx.send(UiEvent::Sharing(Sharing::Active("Монитор 1".to_string())));
+    let _ = app.tx.send(UiEvent::Sharing {
+        state: Sharing::Active("Монитор 1".to_string()),
+        generation: 1,
+    });
     let _ = app.tx.send(UiEvent::Watching(Some("a".to_string())));
     let _ = app.tx.send(UiEvent::CaptureSources(Ok(vec![target.clone()])));
     app.pump_events();
@@ -2141,8 +2228,14 @@ fn source_list_opens_only_a_picker_that_is_waiting() {
     };
     // Пользователь уже передумал: список не открывает окно заново.
     let _ = app.tx.send(UiEvent::CaptureSources(Ok(vec![target])));
-    let _ = app.tx.send(UiEvent::Sharing(Sharing::Starting));
-    let _ = app.tx.send(UiEvent::Sharing(Sharing::Idle));
+    let _ = app.tx.send(UiEvent::Sharing {
+        state: Sharing::Starting,
+        generation: 1,
+    });
+    let _ = app.tx.send(UiEvent::Sharing {
+        state: Sharing::Idle,
+        generation: 1,
+    });
     app.pump_events();
     let view = app.room_view().expect("встреча открыта");
     assert!(

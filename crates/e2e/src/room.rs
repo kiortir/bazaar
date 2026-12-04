@@ -219,7 +219,10 @@ impl Member {
     /// Ждёт `Sharing::Active`; в значении — подпись показа.
     pub fn sharing_active(&mut self) -> String {
         self.expect("Sharing::Active", Duration::from_secs(25), |event| match event {
-            UiEvent::Sharing(Sharing::Active(label)) => Some(label.clone()),
+            UiEvent::Sharing {
+                state: Sharing::Active(label),
+                ..
+            } => Some(label.clone()),
             _ => None,
         })
     }
@@ -227,7 +230,9 @@ impl Member {
     /// Ждёт `Sharing::Idle`.
     pub fn sharing_idle(&mut self) {
         self.expect("Sharing::Idle", Duration::from_secs(15), |event| match event {
-            UiEvent::Sharing(Sharing::Idle) => Some(()),
+            UiEvent::Sharing {
+                state: Sharing::Idle, ..
+            } => Some(()),
             _ => None,
         });
     }

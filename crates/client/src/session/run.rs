@@ -213,6 +213,9 @@ pub(crate) async fn run(
     // подтверждение сервера. Здесь ждёт его результат.
     let (share_started_tx, mut share_started_rx) = mpsc::unbounded_channel();
     let mut share_starting: Option<tokio::task::JoinHandle<()>> = None;
+    // Поколение показа: растёт при каждом принятом старте — stale-события прежнего
+    // показа окно отбрасывает по метке.
+    let mut share_generation: u64 = 0;
     // «Прекратить», нажатое во время запуска: свежий показ останавливается, как только запустится.
     let mut stop_share_when_started = false;
     let mut viewer: Option<Viewer> = None;
@@ -315,11 +318,17 @@ pub(crate) async fn run(
     request_devices!();
 
     // Список участников уходит в UI диффом: `last_sent` — то, что окно уже видело.
-    // `send_participants!` шлёт событие, только если список изменился; `send_participants_now!`
-    // — безусловно, когда окну нужен весь список заново; оба запоминают отправленное.
+    // `send_participants!` шлёт событие, только если список изменился; `force` —
+    // форс-откат оптимистичной строки, дифф его не видит; оба запоминают отправленное.
     let mut last_sent: Option<Vec<ParticipantRow>> = None;
     macro_rules! send_participants {
         () => {
+            send_participants!(false)
+        };
+        (force) => {
+            send_participants!(true)
+        };
+        ($force:expr) => {
             let next = participants_list(
                 &local_identity,
                 &local_name,
@@ -327,23 +336,13 @@ pub(crate) async fn run(
                 &speaking,
                 &remote_rows,
             );
-            if let Some(rows) = participants_diff(last_sent.as_deref(), &next) {
+            if $force {
+                let _ = tx.send(UiEvent::Participants(next.clone()));
+                last_sent = Some(next);
+            } else if let Some(rows) = participants_diff(last_sent.as_deref(), &next) {
                 let _ = tx.send(UiEvent::Participants(rows));
                 last_sent = Some(next);
             }
-        };
-    }
-    macro_rules! send_participants_now {
-        () => {
-            let next = participants_list(
-                &local_identity,
-                &local_name,
-                published.is_some() && !mic_muted,
-                &speaking,
-                &remote_rows,
-            );
-            let _ = tx.send(UiEvent::Participants(next.clone()));
-            last_sent = Some(next);
         };
     }
     macro_rules! send_recorders {
@@ -497,7 +496,10 @@ pub(crate) async fn run(
     macro_rules! end_share {
         () => {
             share = None;
-            let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+            let _ = tx.send(UiEvent::Sharing {
+                state: Sharing::Idle,
+                generation: share_generation,
+            });
         };
     }
     // Сверка списка с комнатой: ряды приводятся к снимку, ушедшие получают те же эффекты
@@ -652,8 +654,13 @@ pub(crate) async fn run(
                     RoomEvent::TrackMuted { publication, participant } => {
                         let identity = participant.identity().to_string();
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), false);
-                        // Эхо собственного мьюта: заглушка — факт SDK, цикл держит флаг при нём.
-                        if identity == local_identity && publication.source() == TrackSource::Microphone {
+                        // Эхо подтверждает, а не командует: факт заглушки читаем из публикации
+                        // (образец — ветвь републикации). Позднее эхо уже снятого мьюта не
+                        // двигает флаг, и строка участников не листает «выключен» до `TrackUnmuted`.
+                        if identity == local_identity
+                            && publication.source() == TrackSource::Microphone
+                            && local.get_track_publication(&publication.sid()).is_some_and(|p| p.is_muted())
+                        {
                             mic_muted = true;
                             // Эфир кончился и по эху сервера (мьют мог прийти не по кнопке):
                             // запись и уровень показывают то, что уходит в комнату.
@@ -668,7 +675,13 @@ pub(crate) async fn run(
                         let active = !publication.is_muted();
                         let identity = participant.identity().to_string();
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
-                        if identity == local_identity && publication.source() == TrackSource::Microphone {
+                        // Эхо обрабатывается, только если публикация на месте: после её снятия
+                        // запоздалое «Unmuted» заново открывало бы тап записи — микрофон
+                        // «в эфире» без эфира.
+                        if identity == local_identity
+                            && publication.source() == TrackSource::Microphone
+                            && published.is_some()
+                        {
                             mic_muted = false;
                             // Эфир вернулся: запись своего микрофона продолжается тем же
                             // тапом. По кнопке она уже началась в `Unmute` — замена безопасна.
@@ -728,6 +741,15 @@ pub(crate) async fn run(
                                     log::warn!("запись своего микрофона: {error}");
                                 }
                             }
+                            // Тап уровня — и здесь: пара «событие SDK / исход работника» может
+                            // смениться, а `level_tap_follows` идемпотентен (переоткрывает тап
+                            // только при его отсутствии).
+                            sync_level_tap(
+                                Some(tract),
+                                published.is_some() && !mic_muted,
+                                &mut level_tap,
+                                &mut level_meter,
+                            );
                         }
                     }
                     RoomEvent::LocalTrackUnpublished { publication, .. }
@@ -746,6 +768,14 @@ pub(crate) async fn run(
                         if let Some(recording) = &mut recording {
                             recording.detach(&local_identity);
                         }
+                        // Тап уровня следует за эфиром: при полном переподключении SDK снимает
+                        // публикацию сам — без вызова тап оставался бы открытым на мёртвом эфире.
+                        sync_level_tap(
+                            tract.as_ref(),
+                            published.is_some() && !mic_muted,
+                            &mut level_tap,
+                            &mut level_meter,
+                        );
                     }
                     RoomEvent::TrackSubscribed { track, publication, participant, .. } => {
                         let identity = participant.identity().to_string();
@@ -948,16 +978,25 @@ pub(crate) async fn run(
                     SessionCommand::StartScreenShare { target } => {
                         if let Some(active) = &share {
                             // Показ уже идёт: окно получает ответ и не остаётся в «запускается».
-                            let _ = tx.send(UiEvent::Sharing(Sharing::Active(active.label.clone())));
+                            let _ = tx.send(UiEvent::Sharing {
+                                state: Sharing::Active(active.label.clone()),
+                                generation: share_generation,
+                            });
                         } else if share_starting.is_some() {
                             // Запуск уже идёт: новое нажатие его не отменяет и второй не начинает.
                             stop_share_when_started = false;
-                            let _ = tx.send(UiEvent::Sharing(Sharing::Starting));
+                            let _ = tx.send(UiEvent::Sharing {
+                                state: Sharing::Starting,
+                                generation: share_generation,
+                            });
                         } else if room.connection_state() != ConnectionState::Connected {
                             // Показ нельзя начать во время переподключения: трек ушёл бы в мёртвую комнату.
-                            let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Idle, generation: share_generation });
                             let _ = tx.send(UiEvent::Notice(format!("Не удалось начать показ экрана: {NOT_CONNECTED}")));
                         } else {
+                            // Новый показ — новое поколение: поздние события прежнего показа
+                            // (например, Idle от его снятия в стороне) окно отбрасывает.
+                            share_generation += 1;
                             stop_share_when_started = false;
                             let local = local.clone();
                             let failed = capture_failed_tx.clone();
@@ -966,7 +1005,10 @@ pub(crate) async fn run(
                             share_starting = Some(tokio::spawn(async move {
                                 let _ = started_tx.send(ScreenShare::start(&local, target, failed, preview).await);
                             }));
-                            let _ = tx.send(UiEvent::Sharing(Sharing::Starting));
+                            let _ = tx.send(UiEvent::Sharing {
+                                state: Sharing::Starting,
+                                generation: share_generation,
+                            });
                         }
                     }
                     SessionCommand::StopScreenShare => {
@@ -974,11 +1016,11 @@ pub(crate) async fn run(
                             // Снятие публикации уходит в сторону: цикл событий не ждёт сеть.
                             let lp = room.local_participant();
                             let tx = tx.clone();
-                            tokio::spawn(async move { stop_share(&lp, started, &tx).await });
+                            tokio::spawn(async move { stop_share(&lp, started, share_generation, &tx).await });
                         } else if share_starting.is_some() {
                             // Запуск ещё идёт: когда он закончится, свежий показ сразу остановится.
                             stop_share_when_started = true;
-                            let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Idle, generation: share_generation });
                         }
                     }
                     SessionCommand::Watch(choice) => {
@@ -1053,7 +1095,7 @@ pub(crate) async fn run(
                     send_microphone!();
                     // Форс-откат оптимистичной строки: дифф увидел бы «без изменений»
                     // и не вернул бы её к истине.
-                    send_participants_now!();
+                    send_participants!(force);
                 } else if !tract_came_back
                     && tract.is_none()
                     && let Some(sid) = sid
@@ -1075,7 +1117,7 @@ pub(crate) async fn run(
                     // Кнопке — факт «выключено»: живого опубликованного микрофона нет.
                     let _ = tx.send(UiEvent::Microphone { on: false, pending: false });
                     // Форс-откат оптимистичной строки — как в ветке ошибки.
-                    send_participants_now!();
+                    send_participants!(force);
                 } else if let Some(sid) = sid {
                     // Факт заглушки читаем из публикации: работник ставил её по приказу.
                     mic_muted = local.get_track_publication(&sid).is_some_and(|p| p.is_muted());
@@ -1168,7 +1210,7 @@ pub(crate) async fn run(
                     // Снятие уходит в сторону — цикл событий не ждёт сеть.
                     let lp = room.local_participant();
                     let tx = tx.clone();
-                    tokio::spawn(async move { stop_share(&lp, started, &tx).await });
+                    tokio::spawn(async move { stop_share(&lp, started, share_generation, &tx).await });
                 }
             }
             // Запуск показа закончился в стороне: трек опубликован или захватчик отказал.
@@ -1181,15 +1223,18 @@ pub(crate) async fn run(
                         // Снятие уходит в сторону — цикл событий не ждёт сеть.
                         let lp = room.local_participant();
                         let tx = tx.clone();
-                        tokio::spawn(async move { stop_share(&lp, started, &tx).await });
+                        tokio::spawn(async move { stop_share(&lp, started, share_generation, &tx).await });
                     }
                     Some(Ok(started)) => {
-                        let _ = tx.send(UiEvent::Sharing(Sharing::Active(started.label.clone())));
+                        let _ = tx.send(UiEvent::Sharing {
+                            state: Sharing::Active(started.label.clone()),
+                            generation: share_generation,
+                        });
                         share = Some(started);
                     }
                     Some(Err(text)) => {
                         log::warn!("показ экрана не начался: {text}");
-                        let _ = tx.send(UiEvent::Sharing(Sharing::Idle));
+                        let _ = tx.send(UiEvent::Sharing { state: Sharing::Idle, generation: share_generation });
                         let _ = tx.send(UiEvent::ShareFailed { reason: text });
                     }
                     None => {}
