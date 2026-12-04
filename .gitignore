@@ -3,5 +3,7 @@
 /webrtc-prebuilt/
 /docker/data/
 /.superpowers/
+docs/superpowers/plans/
+docs/superpowers/specs/
 /crates/link-service/admin-ui/node_modules/
 /crates/link-service/admin-ui/tsconfig.tsbuildinfo
