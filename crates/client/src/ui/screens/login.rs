@@ -194,7 +194,7 @@ mod tests {
     /// Заполненная форма: адрес запомнен, логин и пароль введены.
     fn filled() -> Login {
         Login {
-            service_url: "https://<service-domain>".into(),
+            service_url: "https://service.example".into(),
             username: "dima".into(),
             password: "пароль".into(),
             ..Login::default()

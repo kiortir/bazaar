@@ -187,19 +187,19 @@ mod tests {
 
     /// Файл мира ссылок: ключи, которых больше нет, и таблицы `[[servers]]`.
     const OLD_FILE: &str = "name = \"Борис\"\n\
-        server_url = \"https://<service-domain>\"\n\
+        server_url = \"https://service.example\"\n\
         organizer_secret = \"s3cret\"\n\
         microphone_on = false\n\
         \n\
         [[servers]]\n\
         id = \"a\"\n\
         name = \"Штаб\"\n\
-        url = \"https://<service-domain>/j#s=Ab3xYzQwEr12Cd5LmNo9Pq\"\n\
+        url = \"https://service.example/j#s=Ab3xYzQwEr12Cd5LmNo9Pq\"\n\
         \n\
         [[servers]]\n\
         id = \"b\"\n\
         name = \"Кладовка\"\n\
-        url = \"https://<service-domain>/j#s=Kl9mNopQrSt8Uv7Wx6Yz5Q\"\n";
+        url = \"https://service.example/j#s=Kl9mNopQrSt8Uv7Wx6Yz5Q\"\n";
 
     fn ids(settings: &Settings) -> Vec<&str> {
         settings.servers.iter().map(String::as_str).collect()

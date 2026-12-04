@@ -14,7 +14,7 @@ use crate::ui::screens::servers::{Servers, ServersAction};
 
 pub(super) static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) const SERVICE: &str = "https://<service-domain>";
+pub(super) const SERVICE: &str = "https://service.example";
 /// Токен сессии-образца: как будто вошли и токен сохранили в конфиг.
 pub(super) const TOKEN: &str = "s3ss10n-t0ken-0k";
 pub(super) const SERVER_ID: &str = "Ab3xYzQwEr12";
