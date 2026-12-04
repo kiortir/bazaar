@@ -63,16 +63,11 @@ pub(crate) fn spawn_mic_job(
                         let track = LocalAudioTrack::create_audio_track("microphone", new_tract.rtc_source());
                         publish_and_report(lp, track, on, Some(new_tract), &result).await;
                     }
-                    // Устройство не открылось: отказ и в канал отказов — цикл приводит
-                    // тракт и список в порядок, как при смерти тракта.
-                    Ok(Err(error)) => tract_failed(on, error, &failures, &result),
+                    // Устройство не открылось: отказ уходит только в исход работника —
+                    // тракта нет, машину смерти трогать нечем (один нотис, OW-13).
+                    Ok(Err(error)) => tract_failed(on, error, &result),
                     Err(error) => {
-                        tract_failed(
-                            on,
-                            format!("старт тракта микрофона прерван: {error}"),
-                            &failures,
-                            &result,
-                        );
+                        tract_failed(on, format!("старт тракта микрофона прерван: {error}"), &result);
                     }
                 }
             }
@@ -122,11 +117,12 @@ async fn publish_and_report(
     }
 }
 
-/// Неисправность тракта или устройства: причина уходит и в канал отказов — цикл
-/// обрабатывает её как смерть тракта, — и в исход работника: кнопке и очереди
-/// приказов нужен факт.
-fn tract_failed(on: bool, error: String, failures: &UnboundedSender<String>, result: &UnboundedSender<MicOutcome>) {
-    let _ = failures.send(error.clone());
+/// Неисправность тракта или устройства при старте: причина уходит только в исход
+/// работника — тракта ещё нет, машине смерти ловить нечего, двойной нотис («Не
+/// удалось включить…» + «Микрофон недоступен…») не нужен; кнопку и список
+/// участников восстанавливает ветвь исхода в цикле.
+/// (виден тестам сессии: sibling-модуль `tests` проверяет «один нотис»).
+pub(super) fn tract_failed(on: bool, error: String, result: &UnboundedSender<MicOutcome>) {
     let _ = result.send(MicOutcome {
         on,
         tract: None,

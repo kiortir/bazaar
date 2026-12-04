@@ -4,7 +4,7 @@ use std::{collections::HashSet, path::Path};
 use livekit::prelude::{DisconnectReason, TrackSource};
 
 use super::devices::devices_event;
-use super::mic_worker::{MicJob, MicOutcome};
+use super::mic_worker::{MicJob, MicOutcome, tract_failed};
 use super::microphone::{MicAction, drain_level, level_tap_follows, mic_action, microphone_publish_options};
 use super::participants::{
     codec_name, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
@@ -441,6 +441,18 @@ fn mic_worker_job_and_outcome_carry_the_order_and_the_result() {
     assert!(outcome.on);
     assert!(outcome.tract.is_none() && outcome.sid.is_none());
     assert_eq!(outcome.error.as_deref(), Some("нет тракта"));
+}
+
+#[test]
+fn a_tract_start_failure_reports_only_to_the_outcome() {
+    // Sender держится: канал отказов должен быть пустым, а не закрытым.
+    let (_failures, mut failures_rx) = mpsc::unbounded_channel::<String>();
+    let (result, mut result_rx) = mpsc::unbounded_channel();
+    tract_failed(true, "устройство не открылось".to_string(), &result);
+    assert!(failures_rx.try_recv().is_err(), "канал отказов пуст: нотис один");
+    let outcome = result_rx.try_recv().expect("исход доставлен");
+    assert_eq!(outcome.error.as_deref(), Some("устройство не открылось"));
+    assert!(outcome.on);
 }
 
 #[test]
