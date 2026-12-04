@@ -120,6 +120,19 @@ fn room_mic_muted_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     Box::new(move |ui| draw_room(ui, &mut state, &mut warmup))
 }
 
+/// Микрофон включён и «в процессе»: приказ у сессии в работе — иконка и фон
+/// приглушены (`GhostPending`), клики кнопка принимает (OW-13).
+// «почему»: состояние и флаг прогревочного кадра вынесены из замыкания — как
+// у `room_mic_muted`.
+fn room_mic_pending_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
+    let mut state = room_state();
+    state.participants = vec![me(), row("a", "Анна")];
+    state.mic_on = true;
+    state.mic_pending = true;
+    let mut warmup = true;
+    Box::new(move |ui| draw_room(ui, &mut state, &mut warmup))
+}
+
 /// Смотрю экран Анны: кадр в основной области, «Экран Анна» и размер в шапке,
 /// «Смотрю» у показывающего (5.4) — как в тесте `watching_shows_…`.
 // «почему»: состояние и флаг прогревочного кадра вынесены из замыкания — как
@@ -255,6 +268,12 @@ pub fn inventory() -> Vec<Scene> {
         Scene {
             name: "room_mic_muted",
             ui: room_mic_muted_ui,
+            settle: Settle::Run,
+            allowed_overlaps: &[],
+        },
+        Scene {
+            name: "room_mic_pending",
+            ui: room_mic_pending_ui,
             settle: Settle::Run,
             allowed_overlaps: &[],
         },
