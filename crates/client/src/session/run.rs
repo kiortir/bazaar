@@ -315,11 +315,17 @@ pub(crate) async fn run(
     request_devices!();
 
     // Список участников уходит в UI диффом: `last_sent` — то, что окно уже видело.
-    // `send_participants!` шлёт событие, только если список изменился; `send_participants_now!`
-    // — безусловно, когда окну нужен весь список заново; оба запоминают отправленное.
+    // `send_participants!` шлёт событие, только если список изменился; `force` —
+    // форс-откат оптимистичной строки, дифф его не видит; оба запоминают отправленное.
     let mut last_sent: Option<Vec<ParticipantRow>> = None;
     macro_rules! send_participants {
         () => {
+            send_participants!(false)
+        };
+        (force) => {
+            send_participants!(true)
+        };
+        ($force:expr) => {
             let next = participants_list(
                 &local_identity,
                 &local_name,
@@ -327,23 +333,13 @@ pub(crate) async fn run(
                 &speaking,
                 &remote_rows,
             );
-            if let Some(rows) = participants_diff(last_sent.as_deref(), &next) {
+            if $force {
+                let _ = tx.send(UiEvent::Participants(next.clone()));
+                last_sent = Some(next);
+            } else if let Some(rows) = participants_diff(last_sent.as_deref(), &next) {
                 let _ = tx.send(UiEvent::Participants(rows));
                 last_sent = Some(next);
             }
-        };
-    }
-    macro_rules! send_participants_now {
-        () => {
-            let next = participants_list(
-                &local_identity,
-                &local_name,
-                published.is_some() && !mic_muted,
-                &speaking,
-                &remote_rows,
-            );
-            let _ = tx.send(UiEvent::Participants(next.clone()));
-            last_sent = Some(next);
         };
     }
     macro_rules! send_recorders {
@@ -1053,7 +1049,8 @@ pub(crate) async fn run(
                     send_microphone!();
                     // Форс-откат оптимистичной строки: дифф увидел бы «без изменений»
                     // и не вернул бы её к истине.
-                    send_participants_now!();
+                    // Форс-откат оптимистичной строки — как в ветке ошибки.
+                    send_participants!(force);
                 } else if !tract_came_back
                     && tract.is_none()
                     && let Some(sid) = sid
@@ -1075,7 +1072,7 @@ pub(crate) async fn run(
                     // Кнопке — факт «выключено»: живого опубликованного микрофона нет.
                     let _ = tx.send(UiEvent::Microphone { on: false, pending: false });
                     // Форс-откат оптимистичной строки — как в ветке ошибки.
-                    send_participants_now!();
+                    send_participants!(force);
                 } else if let Some(sid) = sid {
                     // Факт заглушки читаем из публикации: работник ставил её по приказу.
                     mic_muted = local.get_track_publication(&sid).is_some_and(|p| p.is_muted());
