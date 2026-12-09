@@ -3,7 +3,7 @@ use std::{collections::HashSet, path::Path};
 
 use livekit::prelude::{DisconnectReason, TrackSource};
 
-use super::devices::devices_event;
+use super::devices::{DevicesReport, devices_event};
 use super::mic_worker::{MicJob, MicOutcome, supervise, tract_failed};
 use super::microphone::{MicAction, drain_level, level_tap_follows, mic_action, microphone_publish_options};
 use super::participants::{
@@ -330,6 +330,31 @@ fn selected_device_missing_from_list_is_reset_to_default() {
     };
     assert_eq!(microphone, None);
     assert_eq!(output, Some("s2".to_string()));
+}
+
+#[test]
+fn selection_change_with_same_lists_is_reported() {
+    let lists = (vec![device("m1", "Микрофон")], vec![device("s1", "Динамики")]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut report = DevicesReport::default();
+
+    // Первый отчёт уходит всегда: до него окно ничего не знает.
+    report.send_if_changed(&tx, &lists, None, None);
+    assert!(rx.try_recv().is_ok(), "первый отчёт уходит");
+
+    // Плановый опрос с тем же результатом молчит: спама событий нет.
+    report.send_if_changed(&tx, &lists, None, None);
+    assert!(rx.try_recv().is_err(), "без изменений повторного отчёта нет");
+
+    // Смена микрофона при прежнем составе списков доходит до окна: раньше отчёт
+    // сравнивался только по составу, и галочка выбранного устройства в поповере
+    // не двигалась, а текущий выбор после входа не показывался.
+    report.send_if_changed(&tx, &lists, Some("m1"), None);
+    assert!(rx.try_recv().is_ok(), "смена микрофона доходит до окна");
+
+    // То же для вывода: переключение де-факто происходит, состав списков не меняется.
+    report.send_if_changed(&tx, &lists, Some("m1"), Some("s1"));
+    assert!(rx.try_recv().is_ok(), "смена вывода доходит до окна");
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! описание для окна.
 
 use livekit::prelude::*;
+use tokio::sync::mpsc::UnboundedSender;
 
 use super::{Device, UiEvent};
 
@@ -43,5 +44,36 @@ pub(crate) fn devices_event(
         outputs: outputs.clone(),
         microphone: present(microphones, microphone),
         output: present(outputs, output),
+    }
+}
+
+/// Последний отправленный отчёт об устройствах: состав списков и выбор. Отчёт уходит
+/// окну, когда изменился хоть один из компонентов: сравнение только по составу теряло
+/// смену выбора — устройство де-факто переключалось, но галочка в поповере не двигалась,
+/// а после входа в комнату текущий выбор не показывался.
+#[derive(Default)]
+pub(crate) struct DevicesReport {
+    lists: (Vec<Device>, Vec<Device>),
+    microphone: Option<String>,
+    output: Option<String>,
+}
+
+impl DevicesReport {
+    /// Отправляет `UiEvent::Devices`, если полный отчёт (состав списков и выбор) изменился
+    /// с прошлой отправки; плановые опросы с тем же результатом молчат.
+    pub(crate) fn send_if_changed(
+        &mut self,
+        tx: &UnboundedSender<UiEvent>,
+        lists: &(Vec<Device>, Vec<Device>),
+        microphone: Option<&str>,
+        output: Option<&str>,
+    ) {
+        if self.lists == *lists && self.microphone.as_deref() == microphone && self.output.as_deref() == output {
+            return;
+        }
+        self.lists = lists.clone();
+        self.microphone = microphone.map(str::to_string);
+        self.output = output.map(str::to_string);
+        let _ = tx.send(devices_event(lists, microphone, output));
     }
 }
