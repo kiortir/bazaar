@@ -742,17 +742,20 @@ mod imp {
             Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
             Media::Audio::{
                 AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WAVEFORMATEX,
-                WAVEFORMATEXTENSIBLE, eCapture, eConsole,
+                WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
             },
             System::{
-                Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree},
+                Com::{
+                    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+                    CoUninitialize,
+                },
                 Threading::{CreateEventW, WaitForSingleObject},
             },
         },
         core::{GUID, HRESULT, PCWSTR, PWSTR},
     };
 
-    use super::{Resampler, packet_samples};
+    use super::{EndpointFlow, Resampler, packet_samples};
 
     // Роль устройства: захват, консольная роль.
     const DEVICE_FLOW: i32 = eCapture;
@@ -976,6 +979,86 @@ mod imp {
         if hr < 0 { Err(failed(context, hr)) } else { Ok(()) }
     }
 
+    /// Идентификатор системного устройства по умолчанию для потока: та же строка, что в
+    /// списках устройств (идентификатор WASAPI-конечной точки), — селекты отмечают ею
+    /// устройство, с которым де-факто работает звук, пока явный выбор не сделан.
+    /// `None` — зонд не удался. Вызывается из фоновых нитей: COM инициализируется
+    /// локально, успешная инициализация балансируется `CoUninitialize`.
+    pub(super) fn default_endpoint_id(flow: EndpointFlow) -> Option<String> {
+        // SAFETY: `CoInitializeEx` допускает нулевой reserved-указатель; при отказе
+        // (включая «запущено в другом режиме») COM этой нитью не инициализирован —
+        // зонд завершается, ничем не владея.
+        unsafe {
+            let com = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED as u32);
+            if com < 0 {
+                return None;
+            }
+            let outcome = default_endpoint_probed(flow);
+            if com == 0 {
+                CoUninitialize();
+            }
+            outcome
+        }
+    }
+
+    /// Зонд дефолта при рабочем COM: перечислитель, конечная точка по роли, её
+    /// идентификатор. Всё созданное освобождается на обоих путях.
+    unsafe fn default_endpoint_probed(flow: EndpointFlow) -> Option<String> {
+        // SAFETY: перечислитель и устройство получены от `CoCreateInstance`/WASAPI
+        // с проверкой кода возврата; `release` вызывается сразу после последнего
+        // использования каждого указателя, память строки — `CoTaskMemFree`.
+        unsafe {
+            let mut enumerator: *mut IMMDeviceEnumerator = ptr::null_mut();
+            if try_hr(
+                CoCreateInstance(
+                    &CLSID_MM_DEVICE_ENUMERATOR,
+                    ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_MM_DEVICE_ENUMERATOR,
+                    (&raw mut enumerator).cast::<*mut c_void>(),
+                ),
+                "перечислитель устройств (зонд дефолта)",
+            )
+            .is_err()
+            {
+                return None;
+            }
+
+            let device_flow = match flow {
+                EndpointFlow::Capture => eCapture,
+                EndpointFlow::Render => eRender,
+            };
+            let mut endpoint: *mut IMMDevice = ptr::null_mut();
+            let opened = ((*enumerator).vtable.read().get_default_audio_endpoint)(
+                enumerator,
+                device_flow,
+                DEVICE_ROLE,
+                &raw mut endpoint,
+            );
+            let _ = ((*enumerator).vtable.read().release)(enumerator);
+            if try_hr(opened, "устройство по умолчанию").is_err() {
+                return None;
+            }
+
+            let mut id: PWSTR = ptr::null_mut();
+            let read = ((*endpoint).vtable.read().get_id)(endpoint, &raw mut id);
+            let identifier = if try_hr(read, "идентификатор устройства").is_ok() {
+                // SAFETY: `get_id` вернул NUL-терминируемую строку в памяти COM;
+                // длина ищется до терминатора, память освобождается `CoTaskMemFree`.
+                let mut len = 0usize;
+                while *id.add(len) != 0 {
+                    len += 1;
+                }
+                Some(String::from_utf16_lossy(std::slice::from_raw_parts(id, len)))
+            } else {
+                None
+            };
+            CoTaskMemFree(id.cast());
+            let _ = ((*endpoint).vtable.read().release)(endpoint);
+            identifier
+        }
+    }
+
     /// Нить захвата: COM, устройство, клиент WASAPI; результат старта уходит в `ready`,
     /// дальше нить читает кадры до флага остановки.
     fn capture_loop(
@@ -999,7 +1082,7 @@ mod imp {
             let outcome = capture_setup(device, frames, ended, stop, ready);
 
             if com == 0 {
-                windows_sys::Win32::System::Com::CoUninitialize();
+                CoUninitialize();
             }
             let _ = ready.send(match outcome {
                 Ok(()) => Outcome::Started,
@@ -1354,6 +1437,28 @@ mod imp {
             Err("запись своего микрофона работает только на Windows".to_string())
         }
     }
+
+    /// Зонда дефолта без WASAPI нет: селекты не отмечают ничего сверх явного выбора.
+    pub(super) fn default_endpoint_id(_flow: super::EndpointFlow) -> Option<String> {
+        None
+    }
+}
+
+/// Поток конечной точки для зонда системного устройства по умолчанию.
+#[derive(Clone, Copy)]
+pub(crate) enum EndpointFlow {
+    /// Захват (микрофон).
+    Capture,
+    /// Вывод (громкоговоритель).
+    Render,
+}
+
+/// Идентификатор системного устройства по умолчанию для потока — та же строка, что в
+/// списках устройств: селекты лобби и отчёт комнаты отмечают ею устройство, с которым
+/// де-факто работает звук, пока явный выбор не сделан. `None` — зонд не удался.
+#[must_use]
+pub(crate) fn default_endpoint_id(flow: EndpointFlow) -> Option<String> {
+    imp::default_endpoint_id(flow)
 }
 
 use imp::Imp;

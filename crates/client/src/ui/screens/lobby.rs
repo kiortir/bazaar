@@ -433,11 +433,9 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
         .and_then(|audio| audio.output_error().map(str::to_string));
     let level = state.audio.as_mut().map_or(0.0, LobbyAudio::poll_level);
     let microphone_on = state.audio.as_ref().is_some_and(LobbyAudio::microphone_on);
-    let choice = state
-        .audio
-        .as_ref()
-        .map(|audio| (audio.choice.microphone.clone(), audio.choice.output.clone()))
-        .unwrap_or_default();
+    // Отметка в селектах: явный выбор, а где его нет — системное устройство по умолчанию,
+    // с которым де-факто работает звук.
+    let choice = state.audio.as_ref().map_or((None, None), LobbyAudio::effective_choice);
 
     ui.horizontal(|ui| {
         // Микрофон сохранён выключенным (решение 6): вместо селекта — строка-признак.

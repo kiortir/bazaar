@@ -246,7 +246,8 @@ pub(crate) async fn run(
     // обслуживается навсегда (инцидент 2026-11-27, два дампа). Петля встречи не может
     // стоять в нём: в ней живут участники, команды и выход — иначе зависший запрос
     // оставляет в комнате «призрака» и делает неработающими команды окна.
-    let (devices_tx, mut devices_rx) = mpsc::unbounded_channel::<(Vec<Device>, Vec<Device>)>();
+    let (devices_tx, mut devices_rx) =
+        mpsc::unbounded_channel::<(Vec<Device>, Vec<Device>, Option<String>, Option<String>)>();
     let mut devices_pending = false;
     // Последний отправленный отчёт: состав списков и выбор. Отчёт уходит при изменении
     // любого из них: состав сам по себе — недостаточное условие, смена выбора при прежнем
@@ -272,13 +273,13 @@ pub(crate) async fn run(
                         let audio = std::sync::Arc::clone(audio);
                         let devices_tx = devices_tx.clone();
                         tokio::spawn(async move {
-                            let lists = tokio::task::spawn_blocking(move || device_lists(Some(&audio)))
+                            let arrival = tokio::task::spawn_blocking(move || device_lists(Some(&audio)))
                                 .await
                                 .unwrap_or_else(|error| {
                                     log::warn!("перечисление устройств прервано: {error}");
-                                    (Vec::new(), Vec::new())
+                                    (Vec::new(), Vec::new(), None, None)
                                 });
-                            let _ = devices_tx.send(lists);
+                            let _ = devices_tx.send(arrival);
                         });
                     }
                 }
@@ -1033,9 +1034,13 @@ pub(crate) async fn run(
             // Ответ фоновой задачи со списками устройств: окну уходит отчёт, если изменился
             // состав списков или выбор (плановые опросы с тем же результатом молчат).
             lists = devices_rx.recv() => {
-                let Some(lists) = lists else { continue };
+                let Some((microphones, outputs, default_microphone, default_output)) = lists else { continue };
+                // Дефолт подставляется там, где явного выбора нет: поповер отмечает
+                // устройство, с которым де-факто работает звук.
+                let microphone = microphone.as_deref().or(default_microphone.as_deref());
+                let output = output.as_deref().or(default_output.as_deref());
                 devices_pending = false;
-                devices_report.send_if_changed(&tx, &lists, microphone.as_deref(), output.as_deref());
+                devices_report.send_if_changed(&tx, &(microphones, outputs), microphone, output);
             }
             // Ответ переключения устройства вывода; следом применяется отложенный выбор.
             switched = output_rx.recv() => {
