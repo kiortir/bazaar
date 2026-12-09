@@ -1,14 +1,19 @@
 //! Устройства во встрече: списки микрофонов и вывода из платформенного аудио,
 //! описание для окна.
 
+use crate::audio::capture::{EndpointFlow, default_endpoint_id};
 use livekit::prelude::*;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{Device, UiEvent};
 
-pub(crate) fn device_lists(audio: Option<&PlatformAudio>) -> (Vec<Device>, Vec<Device>) {
+/// Списки устройств и системные дефолты. Дефолты — идентификаторы устройств, с которыми
+/// де-факто работает звук, пока явный выбор не сделан; отчёт отмечает их в комнате.
+pub(crate) fn device_lists(
+    audio: Option<&PlatformAudio>,
+) -> (Vec<Device>, Vec<Device>, Option<String>, Option<String>) {
     let Some(audio) = audio else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), None, None);
     };
     let microphones = audio
         .recording_devices()
@@ -24,7 +29,11 @@ pub(crate) fn device_lists(audio: Option<&PlatformAudio>) -> (Vec<Device>, Vec<D
             name: device.name,
         })
         .collect();
-    (microphones, outputs)
+    let defaults = (
+        default_endpoint_id(EndpointFlow::Capture),
+        default_endpoint_id(EndpointFlow::Render),
+    );
+    (microphones, outputs, defaults.0, defaults.1)
 }
 
 /// Описывает устройства окну: список и идентификаторы выбранных. Выбранное устройство,

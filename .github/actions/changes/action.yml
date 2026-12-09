@@ -1,0 +1,56 @@
+name: Changes
+description: >-
+  Определяет, затронуты ли пути клиента и сервиса ссылок. База для сравнения:
+  для ветки — родительский коммит пуша (github.event.before), для тега —
+  предыдущий тег v*. База недоступна (новая ветка, force-push,
+  workflow_dispatch, первый тег) — безопасный дефолт «менялось всё»: сборка
+  выполняется.
+
+outputs:
+  client:
+    description: 'true — менять клиент (сборка артефакта, релиз)'
+    value: ${{ steps.diff.outputs.client }}
+  link:
+    description: 'true — менять сервис ссылок (лицензии, образ)'
+    value: ${{ steps.diff.outputs.link }}
+
+runs:
+  using: composite
+  steps:
+    - id: diff
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        EVENT_BEFORE: ${{ github.event.before }}
+        REF_TYPE: ${{ github.ref_type }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        base=''
+        if [ "$EVENT_NAME" = 'push' ] && [ "$REF_TYPE" = 'tag' ]; then
+          # Свежий тег — первый в списке, предыдущий — второй (как PREV в релизе).
+          base="$(git tag --list 'v*' --sort=-v:refname | sed -n '2p')"
+        elif [ "$EVENT_NAME" = 'push' ]; then
+          # 40 нулей — новая ветка или force-push; SHA может не доехать в shallow.
+          if [ -n "$EVENT_BEFORE" ] \
+             && [ "$EVENT_BEFORE" != '0000000000000000000000000000000000000000' ] \
+             && git cat-file -e "$EVENT_BEFORE^{commit}" 2>/dev/null; then
+            base="$EVENT_BEFORE"
+          fi
+        fi
+        if [ -z "$base" ]; then
+          echo "База недоступна ($EVENT_NAME, $REF_TYPE) — считаем, что менялось всё"
+          printf 'client=true\nlink=true\n' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        # Cargo.lock — не триггер: изменения зависимостей всегда трогают Cargo.toml.
+        files="$(git diff --name-only "$base" "$GITHUB_SHA" | grep -Ev '^Cargo\.lock$' || true)"
+        client='false'
+        link='false'
+        if grep -Eq '^(crates/client/|crates/core/|crates/patchgen/|Cargo\.toml$|\.cargo/|\.github/actions/|\.github/workflows/client\.yml$)' <<<"$files"; then
+          client='true'
+        fi
+        if grep -Eq '^(crates/link-service/|docker/|Cargo\.toml$|\.cargo/|\.github/workflows/link-image\.yml$)' <<<"$files"; then
+          link='true'
+        fi
+        echo "Изменённых файлов с базы $base: $(wc -l <<<"$files"); client=$client link=$link"
+        printf 'client=%s\nlink=%s\n' "$client" "$link" >> "$GITHUB_OUTPUT"

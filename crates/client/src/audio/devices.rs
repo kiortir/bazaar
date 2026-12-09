@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use livekit::prelude::{PlatformAudio, PlayoutDeviceId};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::audio::capture::{EndpointFlow, default_endpoint_id};
 use crate::audio::tract::MicTract;
 use crate::session::{Device, WarmMic};
 use crate::ui::widgets::frame_level;
@@ -29,6 +30,9 @@ pub(crate) struct DeviceChoice {
     pub microphone: Option<String>,
     pub output: Option<String>,
 }
+
+/// Ответ фонового запроса устройств: списки микрофонов и вывода, системные дефолты.
+type DeviceArrival = (Vec<Device>, Vec<Device>, Option<String>, Option<String>);
 
 impl DeviceChoice {
     /// Оставляет в выборе только устройства из списков: выбранного, которого в списках
@@ -109,8 +113,11 @@ pub struct LobbyAudio {
     audio: Option<Arc<PlatformAudio>>,
     /// Кэш списков устройств — последний ответ фонового запроса.
     devices: (Vec<Device>, Vec<Device>),
+    /// Системные устройства по умолчанию из последнего ответа запроса: селекты
+    /// отмечают их, пока явный выбор не сделан.
+    defaults: (Option<String>, Option<String>),
     /// Приёмник выполняющегося запроса; `None` — запроса в полёте нет.
-    devices_rx: Option<std::sync::mpsc::Receiver<(Vec<Device>, Vec<Device>)>>,
+    devices_rx: Option<std::sync::mpsc::Receiver<DeviceArrival>>,
     /// Момент ухода запроса в полёте: по нему запрос признаётся зависшим.
     devices_requested_at: Option<Instant>,
     /// Сколько зависших запросов подряд: превышение `MAX_DEAD_REQUESTS` останавливает запросы.
@@ -144,6 +151,7 @@ impl LobbyAudio {
             choice: DeviceChoice::default(),
             audio,
             devices: (Vec::new(), Vec::new()),
+            defaults: (None, None),
             devices_rx: None,
             devices_requested_at: None,
             devices_dead: 0,
@@ -275,7 +283,12 @@ impl LobbyAudio {
                     })
                     .collect(),
             );
-            let _ = tx.send(lists);
+            // Дефолты зондируются тем же фоновым вызовом: UI-поток не блокируется.
+            let defaults = (
+                default_endpoint_id(EndpointFlow::Capture),
+                default_endpoint_id(EndpointFlow::Render),
+            );
+            let _ = tx.send((lists.0, lists.1, defaults.0, defaults.1));
         });
         self.devices_rx = Some(rx);
     }
@@ -303,17 +316,18 @@ impl LobbyAudio {
         }
         let arrived = match &self.devices_rx {
             Some(rx) => match rx.try_recv() {
-                Ok(lists) => Some(lists),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((Vec::new(), Vec::new())),
+                Ok(arrival) => Some(arrival),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((Vec::new(), Vec::new(), None, None)),
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             },
             None => None,
         };
-        if let Some(lists) = arrived {
+        if let Some((microphones, outputs, default_microphone, default_output)) = arrived {
             self.devices_rx = None;
             self.devices_requested_at = None;
             self.devices_dead = 0;
-            self.devices = lists;
+            self.devices = (microphones, outputs);
+            self.defaults = (default_microphone, default_output);
             self.choice.retain(&self.devices.0, &self.devices.1);
         }
         self.poll_output();
@@ -348,6 +362,16 @@ impl LobbyAudio {
     #[must_use]
     pub fn devices(&self) -> &(Vec<Device>, Vec<Device>) {
         &self.devices
+    }
+
+    /// Эффективный выбор для отметки в селектах: явный выбор, а где его нет — системное
+    /// устройство по умолчанию (последний ответ зонда в запросе списков).
+    #[must_use]
+    pub(crate) fn effective_choice(&self) -> (Option<String>, Option<String>) {
+        (
+            self.choice.microphone.clone().or_else(|| self.defaults.0.clone()),
+            self.choice.output.clone().or_else(|| self.defaults.1.clone()),
+        )
     }
 
     /// Запрос списков устройств в полёте: поповер селекта показывает «список обновляется».
@@ -559,5 +583,30 @@ mod tests {
             }
         });
         assert!(!alive.load(Ordering::Relaxed), "отказ тракта остановил микрофон");
+    }
+
+    #[test]
+    fn unchosen_selects_mark_the_system_defaults() {
+        // Явного выбора нет: селекты отмечают системные устройства по умолчанию — те,
+        // с которыми де-факто работает звук. Явный выбор сильнее дефолта.
+        let mut audio = LobbyAudio::start(false, false, None);
+        assert_eq!(
+            audio.effective_choice(),
+            (None, None),
+            "дефолтов без ответа запроса ещё нет"
+        );
+        audio.defaults = (Some("m1".into()), Some("out1".into()));
+        assert_eq!(
+            audio.effective_choice(),
+            (Some("m1".into()), Some("out1".into())),
+            "дефолт отмечен, пока выбор не сделан"
+        );
+        audio.choice.microphone = Some("m2".into());
+        audio.choice.output = Some("out2".into());
+        assert_eq!(
+            audio.effective_choice(),
+            (Some("m2".into()), Some("out2".into())),
+            "явный выбор сильнее дефолта"
+        );
     }
 }
