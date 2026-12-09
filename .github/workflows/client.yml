@@ -1,6 +1,7 @@
 # Сборка клиента Windows: артефакт exe на каждый пуш, а на тег v* — релиз
 # с дельта-патчем от предыдущей версии, подписанным манифестом и заметками
-# из CHANGELOG.md.
+# из CHANGELOG.md. Лишние сборки отсекает job changes (.github/actions/changes):
+# веточный build идёт только при изменениях клиента, release на теге — всегда.
 name: client
 
 on:
@@ -13,7 +14,34 @@ permissions:
   contents: write
 
 jobs:
+  changes:
+    # Гейт сборок: сравнить изменённые файлы с путями клиента и сервиса ссылок.
+    # Клон здесь и ради самого composite action — он приходит из репозитория.
+    runs-on: ubuntu-latest
+    outputs:
+      client: ${{ steps.changes.outputs.client }}
+      link: ${{ steps.changes.outputs.link }}
+    steps:
+      - name: Клон репозитория (sha256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY"
+          git fetch -q origin
+          git checkout --detach "$GITHUB_SHA"
+          # Зачистить токен из .git/config раннера.
+          git remote set-url origin "https://github.com/$GITHUB_REPOSITORY"
+      - id: changes
+        uses: ./.github/actions/changes
+
   build:
+    needs: changes
+    # На тегах релиз собирает release-job, веточный build там лишний; веточная
+    # сборка артефакта — только при изменениях клиента. workflow_dispatch —
+    # ручной прогон: собирать независимо от changes.
+    if: github.ref_type != 'tag' && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.client == 'true')
     runs-on: windows-latest
     steps:
       # actions/checkout@v4 не умеет sha256-репозитории (init sha1) — клонируем сами.

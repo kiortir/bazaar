@@ -1,18 +1,45 @@
 # Образ сервиса ссылок в GHCR. Гейт лицензий (cargo deny check licenses)
 # идёт первым: job image собирает и пушит образ только после его успеха.
+# Лишние сборки отсекает job changes (.github/actions/changes): лицензии и
+# образ идут только при изменениях сервиса ссылок; workflow_dispatch —
+# ручной прогон «всё собрать».
 name: link-image
 
 on:
   push:
     branches: [master, dev]
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
 jobs:
+  changes:
+    # Гейт сборок: сравнить изменённые файлы с путями сервиса ссылок.
+    # Клон здесь и ради самого composite action — он приходит из репозитория.
+    runs-on: ubuntu-latest
+    outputs:
+      link: ${{ steps.changes.outputs.link }}
+    steps:
+      - name: Клон репозитория (sha256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY"
+          git fetch -q origin
+          git checkout --detach "$GITHUB_SHA"
+          # Зачистить токен из .git/config раннера.
+          git remote set-url origin "https://github.com/$GITHUB_REPOSITORY"
+      - id: changes
+        uses: ./.github/actions/changes
+
   licenses:
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.link == 'true'
     runs-on: ubuntu-latest
     steps:
       # actions/checkout@v4 не умеет sha256-репозитории (init sha1) — клонируем сами.
@@ -41,7 +68,10 @@ jobs:
         run: cargo deny check licenses
 
   image:
-    needs: licenses
+    needs: [changes, licenses]
+    # licenses.result == 'success' — не собирать образ поверх упавших лицензий
+    # (явный if отключает автопропуск при skipped-зависимостях).
+    if: needs.licenses.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.link == 'true')
     runs-on: ubuntu-latest
     steps:
       - name: Клон репозитория (sha256)
