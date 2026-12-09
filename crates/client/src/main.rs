@@ -1,3 +1,7 @@
+// Консольное окно — только в debug-сборках: при cargo run логи env_logger видны в терминале.
+// Запуск готового приложения (release) открывает окно без терминала.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Тонкий запуск (conventions.md §8): logger, окно, `App` из фасада `lib.rs`.
 
 fn main() -> eframe::Result<()> {

@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::audio::devices::LevelMeter;
 use crate::audio::tract::MicTract;
-use crate::session::devices::{device_lists, devices_event};
+use crate::session::devices::{DevicesReport, device_lists};
 use crate::session::indicator::{self, Recorders, Signal};
 use crate::session::mic_worker::{MicJob, MicOutcome, spawn_mic_job};
 use crate::session::microphone::{MicAction, drain_level, mic_action, sync_level_tap};
@@ -248,7 +248,10 @@ pub(crate) async fn run(
     // оставляет в комнате «призрака» и делает неработающими команды окна.
     let (devices_tx, mut devices_rx) = mpsc::unbounded_channel::<(Vec<Device>, Vec<Device>)>();
     let mut devices_pending = false;
-    let mut devices_now: (Vec<Device>, Vec<Device>) = (Vec::new(), Vec::new());
+    // Последний отправленный отчёт: состав списков и выбор. Отчёт уходит при изменении
+    // любого из них: состав сам по себе — недостаточное условие, смена выбора при прежнем
+    // составе тоже должна доходить до окна.
+    let mut devices_report = DevicesReport::default();
     // Переключение устройства вывода уходит в сторону по той же причине: ADM-вызов.
     // Последний клик побеждает: пока переключение в полёте, свежий выбор ждёт своей
     // очереди в `output_queued`.
@@ -261,10 +264,7 @@ pub(crate) async fn run(
                 None => {
                     // Подсистемы нет: как в прежнем синхронном пути — один пустой отчёт.
                     let empty: (Vec<Device>, Vec<Device>) = (Vec::new(), Vec::new());
-                    if empty != devices_now {
-                        devices_now = empty;
-                        let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
-                    }
+                    devices_report.send_if_changed(&tx, &empty, microphone.as_deref(), output.as_deref());
                 }
                 Some(audio) => {
                     if !devices_pending {
@@ -1030,15 +1030,12 @@ pub(crate) async fn run(
                     }
                 }
             }
-            // Ответ фоновой задачи со списками устройств: обновляем кэш и окно, только
-            // если состав изменился (не спамим событиями на каждый плановый запрос).
+            // Ответ фоновой задачи со списками устройств: окну уходит отчёт, если изменился
+            // состав списков или выбор (плановые опросы с тем же результатом молчат).
             lists = devices_rx.recv() => {
                 let Some(lists) = lists else { continue };
                 devices_pending = false;
-                if lists != devices_now {
-                    devices_now = lists;
-                    let _ = tx.send(devices_event(&devices_now, microphone.as_deref(), output.as_deref()));
-                }
+                devices_report.send_if_changed(&tx, &lists, microphone.as_deref(), output.as_deref());
             }
             // Ответ переключения устройства вывода; следом применяется отложенный выбор.
             switched = output_rx.recv() => {
@@ -1142,6 +1139,10 @@ pub(crate) async fn run(
                             new_tract.switch_device(Some(device.clone()));
                         }
                         microphone = Some(device);
+                        // Выбор применился в стороне от команды: перечисление вернёт прежний
+                        // состав, и отчёт со сменившимся выбором уйдёт окну сразу, а не с
+                        // плановым тиком.
+                        request_devices!();
                     }
                     if let Some(enhanced) = deferred_enhanced.take()
                         && let Some(new_tract) = &tract
