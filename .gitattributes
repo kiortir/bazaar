@@ -1,3 +1,5 @@
+# Текстовые файлы — LF в репозитории (переводы строк рабочей копии решает core.autocrlf).
+* text=auto
 # Скрипты хуков — только LF: sh не переносит CRLF в shebang.
 .githooks/** text eol=lf
 *.sh text eol=lf
