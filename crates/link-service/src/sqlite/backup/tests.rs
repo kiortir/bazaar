@@ -27,7 +27,7 @@ fn migration_runs_only_on_the_restored_copy_and_includes_committed_wal_pages() {
     assert_eq!(inspect(&Connection::open(&copy).unwrap()).unwrap(), report);
     let restored = SqliteStore::open(&copy).unwrap();
     let after = inspect(&restored.lock()).unwrap();
-    assert_eq!(after.version, 4);
+    assert_eq!(after.version, 5);
     for (table, count) in report.rows {
         assert_eq!(after.rows[&table], count);
     }
@@ -42,7 +42,7 @@ fn invalid_sources_never_publish_a_partial_backup_or_create_a_missing_database()
     assert!(create(&source, &copy).is_err());
     assert!(!source.exists());
     let db = Connection::open(&source).unwrap();
-    for version in [0, 5, 4] {
+    for version in [0, 6, 5, 4] {
         db.pragma_update(None, "user_version", version).unwrap();
         assert!(matches!(create(&source, &copy), Err(Error::Schema)));
     }

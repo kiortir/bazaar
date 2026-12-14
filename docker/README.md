@@ -31,9 +31,9 @@
 Перед обновлением подготовьте закрытый каталог для копий. В контейнере
 служба работает от UID 10001. Команда для тестового стенда с новым именем файла
 
-    docker compose -f docker/compose.yaml exec link kiotalk-admin backup --db /data/link/kiotalk.db --output /data/link/before-v4.db --json
+    docker compose -f docker/compose.yaml exec link kiotalk-admin backup --db /data/link/kiotalk.db --output /data/link/before-v5.db --json
 
-Для базы v3 до обновления используйте **новую** утилиту на узле с доступом к
+Для базы v3 или v4 до обновления используйте **новую** утилиту на узле с доступом к
 исходной базе. Команда `backup` работает без запущенной службы и без миграции.
 Храните проверенный снимок отдельно от рабочего диска с теми же ограничениями
 доступа. [Проверка восстановления и порядок возврата](../docs/superpowers/summaries/2026-12-14-transcription-rollout.md).

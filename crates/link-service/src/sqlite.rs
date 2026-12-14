@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::store::{Store, StoreError, StoredAccount, StoredMember, StoredRoom, StoredServer, StoredSession};
 
 /// Версия схемы в `PRAGMA user_version`: проверяется при старте.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const MEETINGS_SCHEMA: &str = include_str!("sqlite/meetings.sql");
 
 pub mod backup;
@@ -127,15 +127,19 @@ impl SqliteStore {
             tx.execute_batch(MEETINGS_SCHEMA)?;
             tx.pragma_update(None, "user_version", 4)?;
         }
-        // Ранние стендовые v4 не имели одноразовых вызовов.
-        tx.execute_batch(include_str!("sqlite/challenges.sql"))?;
-        tx.execute_batch(include_str!("sqlite/presence.sql"))?;
-        tx.execute_batch(include_str!("sqlite/registration.sql"))?;
-        tx.execute_batch(include_str!("sqlite/workers.sql"))?;
-        tx.execute_batch(include_str!("sqlite/inputs.sql"))?;
-        tx.execute_batch(include_str!("sqlite/history.sql"))?;
-        tx.execute_batch(include_str!("sqlite/originals.sql"))?;
-        tx.execute_batch(include_str!("sqlite/jobs.sql"))?;
+        if version < 5 {
+            // На стендах v4 набор дополнительных таблиц различался.
+            // Достраиваем недостающее и обновляем представления один раз.
+            tx.execute_batch(include_str!("sqlite/challenges.sql"))?;
+            tx.execute_batch(include_str!("sqlite/presence.sql"))?;
+            tx.execute_batch(include_str!("sqlite/registration.sql"))?;
+            tx.execute_batch(include_str!("sqlite/workers.sql"))?;
+            tx.execute_batch(include_str!("sqlite/inputs.sql"))?;
+            tx.execute_batch(include_str!("sqlite/history.sql"))?;
+            tx.execute_batch(include_str!("sqlite/originals.sql"))?;
+            tx.execute_batch(include_str!("sqlite/jobs.sql"))?;
+            tx.pragma_update(None, "user_version", 5)?;
+        }
         tx.commit()?;
         Ok(Self(Mutex::new(conn)))
     }
@@ -663,11 +667,11 @@ mod tests {
                 .create_server(&server("Ab3xYzQwEr12", "Штаб"), &anna.id, 0)
                 .unwrap();
         }
-        // Свежая база сразу схемы v4.
+        // Свежая база сразу схемы v5.
         {
             let probe = Connection::open(&path).unwrap();
             let version: i64 = probe.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-            assert_eq!(version, 4, "свежая база — схема v4");
+            assert_eq!(version, SCHEMA_VERSION, "свежая база — схема v5");
         }
         let reopened = SqliteStore::open(&path).unwrap();
         assert_eq!(
@@ -685,14 +689,17 @@ mod tests {
         let path = temp_path();
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("PRAGMA user_version = 5").unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
         }
         let error = SqliteStore::open(&path).unwrap_err();
-        assert!(error.to_string().contains("версии 5"), "{error}");
+        assert!(
+            error.to_string().contains(&format!("версии {}", SCHEMA_VERSION + 1)),
+            "{error}"
+        );
         let db = Connection::open(&path).unwrap();
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
-            5
+            SCHEMA_VERSION + 1
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))
@@ -747,7 +754,7 @@ mod tests {
         // После шага 2→3 колонки пересозданы: `link_hash` исчезла, `creator_account_id` появилась.
         let probe = Connection::open(&path).unwrap();
         let version: i64 = probe.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, SCHEMA_VERSION);
         let columns: Vec<String> = probe
             .prepare("PRAGMA table_info(servers)")
             .unwrap()
@@ -802,7 +809,7 @@ mod tests {
         assert_eq!(store.server_by_id("srv").unwrap().unwrap().name, "Штаб");
         let probe = Connection::open(&path).unwrap();
         let version: i64 = probe.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 4, "цепочка миграций довела базу до v4");
+        assert_eq!(version, SCHEMA_VERSION, "цепочка миграций довела базу до v5");
         assert_eq!(
             probe
                 .query_row("SELECT COUNT(*) FROM members", [], |row| row.get::<_, i64>(0))

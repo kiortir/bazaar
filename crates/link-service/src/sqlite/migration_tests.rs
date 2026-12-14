@@ -43,7 +43,7 @@ fn v3_preserves_account_session_membership_and_seconds_on_reopen() -> Result {
         let conn = db.lock();
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-            4
+            5
         );
         assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
         assert_eq!(
@@ -51,6 +51,73 @@ fn v3_preserves_account_session_membership_and_seconds_on_reopen() -> Result {
             0
         );
     }
+    Ok(())
+}
+
+fn seed_v4(path: &Path) -> Result {
+    seed(path)?;
+    let db = Connection::open(path)?;
+    db.execute_batch(super::MEETINGS_SCHEMA)?;
+    db.execute_batch("PRAGMA user_version = 4")?;
+    Ok(())
+}
+
+#[test]
+fn partial_v4_snapshot_preserves_rows_and_updates_views_once() -> Result {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("v4.db");
+    let copy = dir.path().join("copy.db");
+    seed_v4(&source)?;
+    let db = Connection::open(&source)?;
+    db.execute_batch(include_str!("challenges.sql"))?;
+    db.execute_batch(
+        "INSERT INTO device_challenges VALUES ('saved','account',zeroblob(32),123);
+         CREATE VIEW available_jobs AS SELECT 0 AS obsolete",
+    )?;
+    assert_eq!(super::backup::create(&source, &copy)?.version, 4);
+    let open = || -> rusqlite::Result<i64> {
+        let store = SqliteStore::open(&copy)?;
+        let conn = store.lock();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?, 5);
+        assert_eq!(
+            conn.query_row("SELECT issued_at_ms FROM device_challenges WHERE id='saved'", [], |r| r
+                .get::<_, i64>(0))?,
+            123
+        );
+        conn.prepare("SELECT role, direct_retry FROM available_jobs")?;
+        assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        conn.query_row("PRAGMA schema_version", [], |r| r.get(0))
+    };
+    let migrated = open()?;
+    assert_eq!(open()?, migrated, "повторный запуск не должен менять схему");
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?, 4);
+    db.prepare("SELECT obsolete FROM available_jobs")?;
+    Ok(())
+}
+
+#[test]
+fn failed_view_upgrade_rolls_back_early_v4_and_can_be_retried() -> Result {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v4.db");
+    seed_v4(&path)?;
+    let db = Connection::open(&path)?;
+    // Ошибка при замене представлений, уже после создания новых таблиц.
+    db.execute_batch("CREATE VIEW available_jobs AS SELECT 1 AS old; CREATE TABLE author_jobs (conflict TEXT)")?;
+    assert!(SqliteStore::open(&path).is_err());
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?, 4);
+    assert_eq!(
+        db.query_row("SELECT old FROM available_jobs", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    assert!(
+        !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='device_challenges'")?
+            .exists([])?
+    );
+    db.execute_batch("DROP TABLE author_jobs")?;
+    let store = SqliteStore::open(&path)?;
+    assert!(store.session_by_token(&[0; 32])?.is_some());
+    db.prepare("SELECT role FROM available_jobs")?;
+    db.prepare("SELECT id FROM device_challenges")?;
     Ok(())
 }
 

@@ -152,7 +152,7 @@ pub(super) fn check(stack: &mut Stack, rt: &tokio::runtime::Runtime, root: &Path
     assert!(agent()["segments"].is_array());
 
     let report = backup::create(&source, &copy).unwrap();
-    assert_eq!(report.version, 4);
+    assert_eq!(report.version, 5);
     assert_eq!(report.rows["transcript_versions"], 2);
     assert!(report.rows["key_boxes"] >= 2);
     verify_copy(&source, &copy, root, &token);
