@@ -4,7 +4,7 @@ use crate::devices::{Failure as DeviceFailure, Session};
 use axum::{
     Json,
     body::Bytes,
-    extract::{OriginalUri, State},
+    extract::{FromRequest, OriginalUri, Request, State},
     http::{HeaderMap, Method, StatusCode, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
 };
@@ -287,11 +287,20 @@ pub(super) async fn publication(
     headers: HeaderMap,
     method: Method,
     OriginalUri(uri): OriginalUri,
-    body: Bytes,
+    raw: Request,
 ) -> Result<Response, Code> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    let id = account(&state, &headers)?;
-    let session = device_session(&state, &headers, &id)?;
+
+    // Извлечение Bytes в аргументах прочитало бы весь результат до проверки сессии.
+    // Даже поиск учётной записи может ждать единственное соединение с базой.
+    let auth = state.clone();
+    let (id, headers) = tokio::task::spawn_blocking(move || {
+        let id = account(&auth, &headers)?;
+        device_session(&auth, &headers, &id)?;
+        Ok::<_, Code>((id, headers))
+    })
+    .await
+    .map_err(|_| Code::Unavailable)??;
     let proof = headers
         .get("x-kiotalk-command")
         .filter(|v| v.len() <= 8192)
@@ -303,57 +312,64 @@ pub(super) async fn publication(
         return Err(Code::BadRequest);
     }
     permitted(state.cfg.rollout, &request.command)?;
-    match &request.command {
-        Command::Downloads if body.is_empty() => {
-            let reply = state.store.download(&session, &request)?;
-            Ok(([(CACHE_CONTROL, "no-store")], Json(reply)).into_response())
+    if let Command::Publish { command_id, .. } = &request.command
+        && headers
+            .get("idempotency-key")
+            .is_none_or(|v| v.as_bytes() != command_id.as_bytes())
+    {
+        return Err(Code::BadRequest);
+    }
+
+    // Сохраняем DefaultBodyLimit каждого маршрута, в том числе для потоковых тел.
+    let body = Bytes::from_request(raw, &state).await.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Code::TooLarge
+        } else {
+            Code::BadRequest
         }
-        Command::AudioGrants { .. } if body.is_empty() => {
-            let grants = state.store.audio_grants(&session, &request)?;
-            Ok(([(CACHE_CONTROL, "no-store")], Json(grants)).into_response())
+    })?;
+    tokio::task::spawn_blocking(move || {
+        // За время загрузки доступ могли отозвать. Подпись и одноразовый вызов
+        // хранилище дополнительно проверяет в самой транзакции.
+        if matches!(request.command, Command::Publish { .. }) && account(&state, &headers)? != id {
+            return Err(Code::Unauthorized);
         }
+        let session = device_session(&state, &headers, &id)?;
+        publication_response(&state, &hub, &session, &request, &body)
+    })
+    .await
+    .map_err(|_| Code::Unavailable)?
+}
+
+// Чтение и сериализация больших зашифрованных версий выполняются вне потока Tokio.
+fn publication_response(
+    state: &AppState,
+    hub: &super::transfers::Hub,
+    session: &Session<'_>,
+    request: &Signed,
+    body: &[u8],
+) -> Result<Response, Code> {
+    fn response(value: impl Serialize) -> Response {
+        ([(CACHE_CONTROL, "no-store")], Json(value)).into_response()
+    }
+
+    let store = &state.store;
+    Ok(match &request.command {
+        Command::Downloads if body.is_empty() => response(store.download(session, request)?),
+        Command::AudioGrants { .. } if body.is_empty() => response(store.audio_grants(session, request)?),
         Command::Transfer { operation, .. } => {
-            let grant = state.store.transfer(&session, &request)?;
-            let reply = hub.handle(grant, operation, &body)?;
-            Ok(([(CACHE_CONTROL, "no-store")], Json(reply)).into_response())
+            let grant = store.transfer(session, request)?;
+            response(hub.handle(grant, operation, body)?)
         }
         Command::History { .. } | Command::Changes { .. } | Command::Detail { .. } if body.is_empty() => {
-            let result = state.store.history(&session, &request)?;
-            Ok(([(CACHE_CONTROL, "no-store")], Json(result)).into_response())
+            response(store.history(session, request)?)
         }
-        Command::Recent if body.is_empty() => {
-            let result = state.store.recent(&session, &request)?;
-            Ok(([(CACHE_CONTROL, "no-store")], Json(result)).into_response())
-        }
-        Command::ReadVersion { .. } if body.is_empty() => {
-            let result = state.store.delivery(&session, &request)?;
-            Ok(([(CACHE_CONTROL, "no-store")], Json(result)).into_response())
-        }
-        Command::Recipients { .. } if body.is_empty() => {
-            let result = state.store.recipients(&session, &request)?;
-            Ok(([(CACHE_CONTROL, "no-store")], Json(result)).into_response())
-        }
-        Command::Publish { command_id, .. }
-            if headers
-                .get("idempotency-key")
-                .is_some_and(|v| v.as_bytes() == command_id.as_bytes()) =>
-        {
-            let hash = session.token_hash;
-            let result = tokio::task::spawn_blocking(move || {
-                let session = Session {
-                    account: &id,
-                    token_hash: hash,
-                    service: state.cfg.public_url.as_deref().ok_or(DeviceFailure::NotFound)?,
-                    now_ms,
-                };
-                state.store.publish(&session, &request, &body)
-            })
-            .await
-            .map_err(|_| Code::Unavailable)??;
-            Ok(([(CACHE_CONTROL, "no-store")], Json(result)).into_response())
-        }
-        _ => Err(Code::BadRequest),
-    }
+        Command::Recent if body.is_empty() => response(store.recent(session, request)?),
+        Command::ReadVersion { .. } if body.is_empty() => response(store.delivery(session, request)?),
+        Command::Recipients { .. } if body.is_empty() => response(store.recipients(session, request)?),
+        Command::Publish { .. } => response(store.publish(session, request, body)?),
+        _ => return Err(Code::BadRequest),
+    })
 }
 
 pub(super) async fn signed_command(

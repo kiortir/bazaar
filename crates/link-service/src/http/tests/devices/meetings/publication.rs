@@ -1,6 +1,7 @@
 //! Подлинные подписанные HTTP-запросы и сбой в последней операции `SQLite`.
 use super::*;
 pub(super) mod audio;
+mod body;
 pub(super) mod transfer;
 use kiotalk_publication::{
     Publication, Recipients,
