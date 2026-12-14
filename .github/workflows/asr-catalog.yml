@@ -43,6 +43,7 @@ jobs:
         shell: pwsh
         run: |
           $sdk = ./scripts/install-vulkan-sdk.ps1
+          if ($sdk -notmatch '^C:\\VulkanSDK\\[\d.]+$') { throw "Неожиданный каталог Vulkan SDK: $sdk" }
           "VULKAN_SDK=$sdk" | Add-Content -Encoding utf8 $env:GITHUB_ENV
           "$sdk/Bin" | Add-Content -Encoding utf8 $env:GITHUB_PATH
       - name: Сборка движков CPU, CUDA, Vulkan и весов
