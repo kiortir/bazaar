@@ -1,14 +1,24 @@
-# Ручная проверка стенда без ключа выпуска и публикации файлов.
+# Сборка без ключей выпуска и публикации артефактов.
 name: asr-stand
 on:
+  pull_request:
+    branches: [dev, master]
   workflow_dispatch:
 permissions:
   contents: read
 
 jobs:
-  cpu:
+  windows:
+    name: ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [client, asr-cpu]
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - name: Клон репозитория (sha256)
         shell: bash
@@ -18,21 +28,40 @@ jobs:
           git init --object-format=sha256 .
           git remote add origin "https://github.com/$GITHUB_REPOSITORY"
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          git -c http.extraHeader="Authorization: Basic $auth" fetch -q origin "$GITHUB_SHA"
+          git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth=1 origin "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
           sed -i '/rustc-wrapper/d' .cargo/config.toml
+      - name: Версия Rust из rust-toolchain.toml
+        run: rustc --version
       - uses: ./.github/actions/setup-webrtc
-      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.suite }}
+      - name: Форматирование
+        if: matrix.suite == 'client'
+        run: cargo fmt --all -- --check
+      - name: Строгая проверка всех целей, включая тесты
+        if: matrix.suite == 'client'
+        run: cargo cl --locked -- -D warnings
+      - name: Сборка клиента Windows
+        if: matrix.suite == 'client'
+        run: cargo build --locked -p kiotalk-client
+      - name: Тесты всех модулей и визуальные эталоны
+        if: matrix.suite == 'client'
+        run: cargo test --workspace --locked --no-fail-fast -- --test-threads=1
       - name: Сборка и тесты проверки каталога
+        if: matrix.suite == 'asr-cpu'
         shell: pwsh
         run: 'cargo test --locked -p kiotalk-client --lib recognition::catalog::'
       - name: Сборка CPU с закреплёнными версиями библиотек и модели
+        if: matrix.suite == 'asr-cpu'
         shell: pwsh
         run: ./scripts/build-asr.ps1 -Backend cpu -Model base
       - name: Одноразовая тестовая подпись и чтение всех файлов
+        if: matrix.suite == 'asr-cpu'
         shell: pwsh
         run: ./scripts/test-asr-catalog.ps1 -Backend cpu -Model base
       - name: Локальная установка CPU и проверка контрольной фразы без сети
+        if: matrix.suite == 'asr-cpu'
         shell: pwsh
         run: cargo test --locked --offline -p kiotalk-client --lib install_staged_cpu -- --ignored
