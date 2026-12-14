@@ -83,6 +83,11 @@ jobs:
           ./scripts/build-asr.ps1 -Backend cuda -Model base
           ./scripts/build-asr.ps1 -Backend vulkan -Model base
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # test-asr-catalog.ps1 запускает тест клиента без сети — зависимости
+      # нужно скачать заранее (в asr-cpu это делает предыдущий шаг с тестами).
+      - name: Загрузка зависимостей клиента
+        if: matrix.suite == 'asr-gpu'
+        run: cargo fetch --locked
       - name: Одноразовая тестовая подпись и чтение всех файлов
         if: matrix.suite == 'asr-gpu'
         shell: pwsh
