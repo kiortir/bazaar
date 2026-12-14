@@ -3472,7 +3472,7 @@ dependencies = [
 
 [[package]]
 name = "kiotalk-client"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
