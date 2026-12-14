@@ -415,7 +415,7 @@ fn check_reader(
     let first = history();
     let waiting = first.update(&session, None, false).unwrap();
     assert!(waiting.snapshot.rows[id].version.is_none());
-    assert!(waiting.notices.is_empty());
+    assert_eq!(waiting.notices.len(), 0);
     let (performer, author_json) = publish(&session);
     store.revoke_account_sessions(author).unwrap();
     let ready = first.update(&session, Some(id), false).unwrap();
@@ -443,7 +443,7 @@ fn check_reader(
     first.close();
     let reopened = std::sync::Arc::new(history());
     let full = reopened.update(&session, None, true).unwrap();
-    assert!(full.notices.is_empty());
+    assert_eq!(full.notices.len(), 0);
     assert!(full.snapshot.text(id).is_some());
     agents::check(
         &reader,
@@ -631,8 +631,8 @@ fn check_original_permissions(
     account: &str,
     volunteer: bool,
 ) -> Option<String> {
-    assert!(author.originals(meeting).unwrap().is_empty());
-    assert!(target.originals(meeting).unwrap().is_empty());
+    assert_eq!(author.originals(meeting).unwrap().len(), 0);
+    assert_eq!(target.originals(meeting).unwrap().len(), 0);
     let one = author.allow_original(meeting, account).unwrap();
     assert_eq!(one.len(), 1);
     assert_eq!(target.originals(meeting).unwrap(), one);
@@ -688,9 +688,9 @@ fn check_original_permissions(
         assert!(prepared.poll().is_err());
         return fresh[0].source_permission.clone();
     }
-    assert!(author.revoke_original(meeting, account).unwrap().is_empty());
+    assert_eq!(author.revoke_original(meeting, account).unwrap().len(), 0);
     assert!(kiotalk_core::recording::seal::open(&received).is_ok());
-    assert!(target.originals(meeting).unwrap().is_empty());
+    assert_eq!(target.originals(meeting).unwrap().len(), 0);
     None
 }
 
@@ -782,10 +782,9 @@ fn process_recording(
         peer.allow_original(&recent[0].meeting_id, participant).unwrap().len(),
         1
     );
-    assert!(
-        peer.revoke_original(&recent[0].meeting_id, participant)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        peer.revoke_original(&recent[0].meeting_id, participant).unwrap().len(),
+        0
     );
     let id = &recent[0].meeting_id;
     let again = peer.retry(id, 1, RetryMode::Rerun).unwrap();

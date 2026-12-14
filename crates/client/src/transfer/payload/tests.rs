@@ -19,8 +19,8 @@ pub(super) struct Script {
     pub(super) lose_ack: bool,
 }
 
-impl protocol::Wire for Script {
-    async fn send(&mut self, data: &[u8]) -> Result<()> {
+impl Script {
+    fn record(&mut self, data: &[u8]) -> Result<()> {
         let frame = Frame::parse(data)?;
         self.sent.push((frame.kind, frame.pos));
         if self.lose_ack && frame.kind == Kind::Stored {
@@ -28,8 +28,15 @@ impl protocol::Wire for Script {
         }
         Ok(())
     }
-    async fn receive(&mut self) -> Result<Vec<u8>> {
-        self.input.pop_front().ok_or(Error::Interrupted)
+}
+
+impl protocol::Wire for Script {
+    fn send(&mut self, data: &[u8]) -> impl Future<Output = Result<()>> + Send {
+        std::future::ready(self.record(data))
+    }
+
+    fn receive(&mut self) -> impl Future<Output = Result<Vec<u8>>> + Send {
+        std::future::ready(self.input.pop_front().ok_or(Error::Interrupted))
     }
 }
 
@@ -258,7 +265,7 @@ async fn explicit_revocation_or_expiry_removes_an_idle_copy_even_after_renewal()
         assert_eq!(result.inventory().err(), Some(Error::Denied));
         let mut bytes = Vec::new();
         assert_eq!(result.0.stream(0, &mut bytes, &cancel), Err(Error::Denied));
-        assert!(bytes.is_empty());
+        assert_eq!(bytes.len(), 0);
     }
 }
 

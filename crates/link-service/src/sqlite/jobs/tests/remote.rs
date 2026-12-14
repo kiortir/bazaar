@@ -42,7 +42,7 @@ fn setup_peer(db: &Connection, helper: bool) {
             .unwrap();
     }
     presence(db, "b", "other", &target(), 200).unwrap();
-    assert!(ready(db, "b", "other", None, None, 201).unwrap().is_empty());
+    assert_eq!(ready(db, "b", "other", None, None, 201).unwrap().len(), 0);
     presence(db, "a", "pc", &source(), 202).unwrap();
     let list = ready(db, "b", "other", None, None, 203).unwrap();
     assert_eq!(list.len(), 1);
@@ -95,7 +95,7 @@ fn stop_during_transfer_survives_restart_and_never_reactivates_the_old_lease() {
     store.configure_processing(stopped, 212).unwrap();
     store.configure_processing(mode, 213).unwrap();
     let db = store.lock();
-    assert!(ready(&db, "b", "other", None, None, 214).unwrap().is_empty());
+    assert_eq!(ready(&db, "b", "other", None, None, 214).unwrap().len(), 0);
     assert_eq!(
         attempt::heartbeat(&db, "b", "other", &beat(Stage::Transferring, 2), 215),
         Err(Failure::Conflict)
@@ -143,7 +143,7 @@ fn disabling_helpers_preserves_participants_and_blocks_previous_worker_consent()
         if helper {
             assert_eq!(result, Err(Failure::Conflict));
             presence(&db, "b", "other", &target(), 212).unwrap();
-            assert!(ready(&db, "b", "other", None, None, 213).unwrap().is_empty());
+            assert_eq!(ready(&db, "b", "other", None, None, 213).unwrap().len(), 0);
             assert!(
                 attempt::claim(
                     &db,
@@ -206,7 +206,7 @@ fn failed_pair_does_not_block_author_and_timeout_is_five_minutes() {
     assert_eq!(ready(&db, "a", "pc", None, None, 211).unwrap().len(), 1);
     presence(&db, "b", "other", &target(), 300_000).unwrap();
     presence(&db, "a", "pc", &source(), 300_000).unwrap();
-    assert!(ready(&db, "b", "other", None, None, 300_209).unwrap().is_empty());
+    assert_eq!(ready(&db, "b", "other", None, None, 300_209).unwrap().len(), 0);
     assert_eq!(ready(&db, "b", "other", None, None, 300_210).unwrap().len(), 1);
 }
 
@@ -409,7 +409,7 @@ fn secondary_source_is_bound_to_one_consent_and_keeps_the_meeting_author() {
     )
     .unwrap();
     let list = || ready(&db, "b", "other", None, None, 300).unwrap();
-    assert!(list().is_empty());
+    assert_eq!(list().len(), 0);
     db.execute("UPDATE original_sources SET until_ms=60100", []).unwrap();
     assert_eq!(list().len(), 1);
     db.execute("UPDATE sources SET available_until_ms=60100", []).unwrap();
@@ -427,15 +427,14 @@ fn secondary_source_is_bound_to_one_consent_and_keeps_the_meeting_author() {
     );
     let pending = || availability::pending(&db, "s", "copy", Some("permission"), 303).unwrap();
     assert_eq!(pending().len(), 1);
-    assert!(availability::pending(&db, "s", "pc", None, 303).unwrap().is_empty());
+    assert_eq!(availability::pending(&db, "s", "pc", None, 303).unwrap().len(), 0);
     db.execute("DELETE FROM original_sources", []).unwrap();
-    assert!(pending().is_empty());
+    assert_eq!(pending().len(), 0);
     db.execute("INSERT INTO original_sources VALUES('g','new',60100)", [])
         .unwrap();
-    assert!(
-        availability::pending(&db, "s", "copy", Some("new"), 304)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        availability::pending(&db, "s", "copy", Some("new"), 304).unwrap().len(),
+        0
     );
     assert_eq!(
         db.query_row("SELECT count(*) FROM active_routes", [], |r| r.get::<_, i64>(0))

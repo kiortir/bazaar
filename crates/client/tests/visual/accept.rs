@@ -360,7 +360,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "проверяем точную разность координат")]
     fn text_overflowing_its_clip_to_the_right_is_reported() {
         let mut texts = frame(&[(INSIDE_A, "длинная строка для переполнения")]);
         assert_eq!(texts.len(), 1, "подпись в кадре");
@@ -397,7 +396,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "проверяем точную разность координат")]
     fn text_outside_viewport_is_reported() {
         let texts = frame(&[(OUTSIDE_A, "A")]);
         let viewport = crate::harness::viewport_rect();

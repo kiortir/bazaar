@@ -317,7 +317,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "проверяем заданные размеры шрифтов")]
     fn install_sets_the_specified_type_scale() {
         let ctx = egui::Context::default();
         install(&ctx);

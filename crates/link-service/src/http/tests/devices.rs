@@ -174,7 +174,7 @@ fn expiry_during_commit_rolls_back_keys_and_spends_the_nonce() {
         }
     };
     assert_eq!(db.change_device(&session, &request), Err(Failure::Rejected));
-    assert!(db.devices(&id).unwrap().is_empty());
+    assert_eq!(db.devices(&id).unwrap().len(), 0);
     session.now_ms = || 1_000_000;
     assert_eq!(db.change_device(&session, &request), Err(Failure::Rejected));
     let next = registration(&keys, db.issue_challenge(&session).unwrap());

@@ -172,7 +172,7 @@ pub(super) fn check(stack: &mut Stack, rt: &tokio::runtime::Runtime, root: &Path
     api.revoke(&key.id);
     let stale = Peer::new(root, &base, &token, author, &control);
     assert!(stale.retry(id, 2, RetryMode::Rerun).is_err());
-    assert!(read_text(&token) == published);
+    assert_eq!(read_text(&token), published);
 
     rt.block_on(stack.restart(&copy, Some(Rollout::default()))).unwrap();
     let local = stack.login("anna").session_token;
@@ -182,5 +182,5 @@ pub(super) fn check(stack: &mut Stack, rt: &tokio::runtime::Runtime, root: &Path
     rt.block_on(stack.restart(&source, None)).unwrap();
     assert!(settings(&local).is_err());
     assert!(settings(&newer).unwrap().unwrap().processing);
-    assert!(read_text(&newer) == published);
+    assert_eq!(read_text(&newer), published);
 }

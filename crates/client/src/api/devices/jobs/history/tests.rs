@@ -146,7 +146,7 @@ fn expired_cursor_rescans_and_applies_revocation_during_paging() {
     assert!(!data.contains("meeting-1", "начинаем"));
     assert_eq!(data.notices(false), ["other"]);
     reconcile(&Gap, &mut data, true).unwrap();
-    assert!(data.notices(false).is_empty());
+    assert_eq!(data.notices(false).len(), 0);
 }
 
 #[test]

@@ -839,7 +839,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "тишина даёт точный ноль")]
     fn level_is_zero_for_silence_and_full_for_loud_frames() {
         assert_eq!(frame_level(&[0i16; 480]), 0.0, "тишина — ноль");
         let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();

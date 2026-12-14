@@ -123,7 +123,7 @@ fn record(root: &Path, db: &Path, mut target: Target, account: &str) {
         .unwrap();
     assert!(view.processing);
     let policy = notice(&base, &token, &target.server_id, &target.room_id).unwrap();
-    assert!(policy.items.is_empty());
+    assert_eq!(policy.items.len(), 0);
     let journal = Journal::new(&root.join("meetings"), &base, account).with_registration(true);
     journal.set_policy(Some(policy.fingerprint));
     target.journal = Some(journal.clone());

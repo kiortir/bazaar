@@ -173,7 +173,7 @@ fn check_worker(base: &str, token: &str, account: &str, seeded: &kiotalk_e2e::st
     let pending = sync(None);
     assert_eq!(pending.offers[0].status, Status::Pending);
     let room = || notice(base, token, &seeded.server_id, &seeded.room_id).unwrap();
-    assert!(room().items.is_empty());
+    assert_eq!(room().items.len(), 0);
     let consent = Command::Consent(Consent {
         server_id: pending.offers[0].server_id.clone(),
         device_id: device.to_string(),
@@ -184,6 +184,6 @@ fn check_worker(base: &str, token: &str, account: &str, seeded: &kiotalk_e2e::st
     assert_eq!(sync(Some(consent)).offers[0].status, Status::Active);
     assert_eq!(room().items[0].display_name, "Анна");
     assert_eq!(cli("revoke-worker", &args("1"))["status"], "unassigned");
-    assert!(sync(None).offers.is_empty());
-    assert!(room().items.is_empty());
+    assert_eq!(sync(None).offers.len(), 0);
+    assert_eq!(room().items.len(), 0);
 }

@@ -129,7 +129,7 @@ async fn leaving_and_rejoining_does_not_revive_consent_or_change_another_team() 
     assert_eq!(decide(&app, &b, Decision::Accept, 1, 0).await.0, StatusCode::OK);
     let first = db.notice("team", &anna, None).unwrap();
     assert_eq!(first.items.len(), 1);
-    assert!(db.notice("other", &anna, None).unwrap().items.is_empty());
+    assert_eq!(db.notice("other", &anna, None).unwrap().items.len(), 0);
     let cmd = Command::Consent(Consent {
         server_id: "other".into(),
         device_id: req.device_id.clone(),
@@ -146,7 +146,7 @@ async fn leaving_and_rejoining_does_not_revive_consent_or_change_another_team() 
     assert!(db.remove_member("team", "boris").unwrap());
     assert_eq!(call(&app, "GET", ROOT, None, Some("b")).await.0, StatusCode::FORBIDDEN);
     db.add_member("team", "boris", 0).unwrap();
-    assert!(db.notice("team", &anna, None).unwrap().items.is_empty());
+    assert_eq!(db.notice("team", &anna, None).unwrap().items.len(), 0);
     assert_eq!(db.notice("other", &anna, None).unwrap(), other);
     assert_eq!(decide(&app, &b, Decision::Accept, 1, 0).await.0, StatusCode::CONFLICT);
     let revoke = Command::Revoke {
@@ -157,5 +157,5 @@ async fn leaving_and_rejoining_does_not_revive_consent_or_change_another_team() 
         send(&app, "b", &signed(&b, challenge(&app, "b").await, revoke)).await.0,
         StatusCode::OK
     );
-    assert!(db.notice("other", &anna, None).unwrap().items.is_empty());
+    assert_eq!(db.notice("other", &anna, None).unwrap().items.len(), 0);
 }

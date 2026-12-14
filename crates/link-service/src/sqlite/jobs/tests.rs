@@ -266,7 +266,7 @@ fn memory_failure_requires_self_test_and_network_backoff_is_enforced() {
     let db = store.lock();
     attempt::claim(&db, "a", "pc", &claim(0), 200).unwrap();
     attempt::release(&db, "a", "pc", &release(Reason::Memory), 205).unwrap();
-    assert!(ready(&db, "a", "pc", None, None, 206).unwrap().is_empty());
+    assert_eq!(ready(&db, "a", "pc", None, None, 206).unwrap().len(), 0);
     presence(
         &db,
         "a",

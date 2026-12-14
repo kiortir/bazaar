@@ -543,7 +543,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "без тракта уровень строго нулевой")]
     fn taking_the_tract_without_one_hands_over_nothing() {
         // Микрофон выключен (`start(false, …)`): тракта нет — передавать нечего, индикатор чист.
         let mut audio = LobbyAudio::start(false, false, None);
@@ -552,7 +551,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::float_cmp, reason = "тишина даёт точный ноль")]
     fn level_of_no_tract_is_zero() {
         // LevelMeter — чистая часть: тракта нет, уровень ноль; кадры тишины его не поднимают.
         let mut meter = LevelMeter::default();

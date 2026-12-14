@@ -76,7 +76,7 @@ fn only_original_device_offers_shared_recovery_and_never_grants_wav_before_seali
     let text = labels(&mut panel, &meeting);
     assert!(text.contains("восстановить для команды") && !text.contains("Доступ к оригиналу"));
     panel.recipient = Some("b".into());
-    assert!(labels(&mut panel, &meeting).is_empty());
+    assert_eq!(labels(&mut panel, &meeting).len(), 0);
 }
 
 #[test]

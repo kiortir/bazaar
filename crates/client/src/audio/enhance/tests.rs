@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 use super::*;
 
 #[test]
-#[expect(clippy::float_cmp, reason = "проверяем заданные константы пресета")]
 fn preset_is_two_stages_up_to_30_db() {
     // Уставка A9: (−10, 30, 30), потолок ослабления 100 = «нет», пост-фильтр выключен.
     let params = a9_runtime_params();
@@ -32,7 +31,6 @@ fn preset_is_two_stages_up_to_30_db() {
 }
 
 #[test]
-#[expect(clippy::float_cmp, reason = "нулевой отсчёт должен остаться нулём")]
 fn pcm_scale_round_trip_is_exact() {
     // 32767 → 32767 (не 0,999…): масштаб ±1 туда и обратно точен (спека A9, раздел 9).
     assert_eq!(pcm_to_normalized(0), 0.0);

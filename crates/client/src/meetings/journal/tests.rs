@@ -29,10 +29,10 @@ fn a_restart_recovers_only_known_files_for_the_current_profile() {
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].recording_id, id);
     assert_eq!(recovered[0].verified_duration_ms, Some(2000));
-    assert!(profile().with_registration(true).read_entries(true).unwrap().is_empty());
+    assert_eq!(profile().with_registration(true).read_entries(true).unwrap().len(), 0);
     assert_eq!(profile().recover().unwrap(), recovered);
-    assert!(Journal::new(root, "other", "a").recover().unwrap().is_empty());
-    assert!(Journal::new(root, "service", "b").recover().unwrap().is_empty());
+    assert_eq!(Journal::new(root, "other", "a").recover().unwrap().len(), 0);
+    assert_eq!(Journal::new(root, "service", "b").recover().unwrap().len(), 0);
     fs::remove_file(recovered[0].folder.join("sealed.json")).unwrap();
     assert_eq!(profile().recover().unwrap()[0].verified_duration_ms, None);
 }
