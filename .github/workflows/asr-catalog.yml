@@ -1,0 +1,76 @@
+# Выпуск каталога распознавания: собирает движки, весы, подписывает index.json
+# ключом обновлений (тот же, что у манифеста клиента) и загружает в выпуски
+# asr-<движок>, asr-<веса>, последним — asr-catalog. Только ручной запуск.
+name: asr-catalog
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Номер версии каталога (только больше выпущенного)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Клон репозитория (sha256)
+        shell: bash
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY"
+          git fetch -q origin
+          git checkout --detach "$GITHUB_SHA"
+          # Зачистить токен из .git/config раннера.
+          git remote set-url origin "https://github.com/$GITHUB_REPOSITORY"
+          sed -i '/rustc-wrapper/d' .cargo/config.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: asr-catalog
+      - name: Пребилд libwebrtc
+        uses: ./.github/actions/setup-webrtc
+      - name: Vulkan SDK с проверкой контрольной суммы
+        shell: pwsh
+        run: |
+          $sdk = ./scripts/install-vulkan-sdk.ps1
+          "VULKAN_SDK=$sdk" | Add-Content -Encoding utf8 $env:GITHUB_ENV
+          "$sdk/Bin" | Add-Content -Encoding utf8 $env:GITHUB_PATH
+      - name: Сборка движков CPU, CUDA, Vulkan и весов
+        shell: pwsh
+        run: |
+          ./scripts/build-asr.ps1 -Backend cpu -Model base -CargoProfile release
+          ./scripts/build-asr.ps1 -Backend cuda -Model small -CargoProfile release
+          ./scripts/build-asr.ps1 -Backend vulkan -Model large-v3-turbo -CargoProfile release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Составить каталог
+        shell: pwsh
+        run: ./scripts/publish-asr.ps1 -Version ${{ inputs.version }}
+      - name: Подписать каталог ключом обновлений
+        shell: pwsh
+        env:
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+        run: |
+          cargo install rsign2 --locked
+          $keyFile = Join-Path $env:RUNNER_TEMP 'release.key'
+          $env:RELEASE_SIGNING_PRIVATE_KEY | Set-Content -NoNewline -Encoding utf8 $keyFile
+          # -W: ключ релизов без пароля; -x: файл подписи сразу с нужным именем.
+          rsign sign -s $keyFile -x index.json.minisig -W target/asr/catalog-release/index.json
+          Remove-Item -LiteralPath $keyFile
+      - name: Проверка подписи, всех файлов и установка CPU без сети
+        shell: pwsh
+        run: |
+          cargo test --locked -p kiotalk-client --lib -- --ignored --test-threads=1 release_
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Загрузить движки, веса и каталог в выпуски
+        shell: pwsh
+        run: ./scripts/publish-asr.ps1 -Version ${{ inputs.version }} -Publish

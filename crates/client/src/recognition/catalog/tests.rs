@@ -16,6 +16,28 @@ fn signed(bytes: &[u8], now: u64, prior: Option<&Checkpoint>) -> Result<Catalog,
     })
 }
 
+/// Проверка подписи выпущенного каталога — вшитым ключом обновлений. Локальная
+/// проба выпуска без закрытого ключа задаёт открытый ключ одноразовой подписи
+/// в `KIOTALK_ASR_TEST_PUB`; в выпуске переменная не задаётся.
+pub(super) fn release_verify(bytes: &[u8], signature: &str) -> bool {
+    match std::env::var("KIOTALK_ASR_TEST_PUB") {
+        Ok(key) => PublicKey::from_base64(key.trim())
+            .ok()
+            .zip(Signature::decode(signature).ok())
+            .is_some_and(|(public, signature)| public.verify(bytes, &signature, false).is_ok()),
+        Err(_) => update::verify_signature(bytes, signature),
+    }
+}
+
+pub(super) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
+}
+
 #[test]
 fn exact_bytes_test_key_expiration_and_rollback_are_checked_before_use() {
     let catalog = signed(BYTES, 1, None).unwrap();

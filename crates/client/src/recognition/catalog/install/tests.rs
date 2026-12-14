@@ -1,5 +1,6 @@
 //! Настоящие подписи и файловый протокол. Для обычных тестов вместо движка
 //! четыре безопасных байта, для отдельного стенда — собранные локально пакеты.
+use super::super::tests::release_verify;
 use super::*;
 use download::{Response, Source};
 use minisign_verify::{PublicKey, Signature};
@@ -211,14 +212,33 @@ fn revocation_in_a_later_index_blocks_even_a_previously_verified_package() {
     assert!(matches!(latest.select(root.path(), CHOICE), Err(Failure::Incompatible)));
 }
 
-struct Local;
+struct Local {
+    catalog: PathBuf,
+    /// Имя файла подписи в папке каталога.
+    signed: &'static str,
+}
+impl Local {
+    fn test() -> Self {
+        Self {
+            catalog: stand().join("catalog-test"),
+            signed: "index.test.minisig",
+        }
+    }
+
+    fn release() -> Self {
+        Self {
+            catalog: stand().join("catalog-release"),
+            signed: "index.json.minisig",
+        }
+    }
+}
 impl Source for Local {
     fn get(&self, url: &str, _partial: Option<(u64, &str)>) -> Result<Response> {
         let name = url.rsplit('/').next().unwrap();
         assert!(super::super::safe_name(name));
         let file = match name {
-            "index.json" => stand().join("catalog-test/index.json"),
-            "index.json.minisig" => stand().join("catalog-test/index.test.minisig"),
+            "index.json" => self.catalog.join("index.json"),
+            _ if name.ends_with(".minisig") => self.catalog.join(self.signed),
             _ if Model::from_weights(name).is_some() => stand().join("models").join(name),
             _ if url.contains("-cuda-") => stand().join("cuda").join(name),
             _ if url.contains("-vulkan-") => stand().join("vulkan").join(name),
@@ -228,19 +248,44 @@ impl Source for Local {
     }
 }
 
-fn local_setup<'a>(store: &'a Store, monitor: &'a Monitor) -> Setup<'a> {
+fn stand_setup<'a>(store: &'a Store, monitor: &'a Monitor, source: &'a dyn Source, verify: Verify) -> Setup<'a> {
     Setup {
         store,
-        source: &Local,
+        source,
         available: files::available,
         monitor,
         probe,
-        verify: |bytes, signature| {
-            let key = fs::read_to_string(stand().join("catalog-test/test.pub")).unwrap();
-            let key = PublicKey::from_base64(key.trim()).unwrap();
-            key.verify(bytes, &Signature::decode(signature).unwrap(), false).is_ok()
-        },
+        verify,
     }
+}
+
+fn local_setup<'a>(store: &'a Store, monitor: &'a Monitor, local: &'a Local) -> Setup<'a> {
+    stand_setup(store, monitor, local, |bytes, signature| {
+        let key = fs::read_to_string(stand().join("catalog-test/test.pub")).unwrap();
+        let key = PublicKey::from_base64(key.trim()).unwrap();
+        key.verify(bytes, &Signature::decode(signature).unwrap(), false).is_ok()
+    })
+}
+
+#[test]
+#[ignore = "Сборка выпуска: подписанный каталог версии в target/asr/catalog-release"]
+fn install_release_cpu_and_check_bundled_phrase_without_network() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let monitor = Monitor::default();
+    let local = Local::release();
+    let setup = stand_setup(&store, &monitor, &local, release_verify);
+    let view = install(&setup);
+    assert!(!view.blocked);
+    assert_eq!(view.current.unwrap().0, CHOICE);
+    assert!(setup.execute(Action::Test).is_ok());
+    assert!(
+        setup
+            .execute(Action::Remove { models: true })
+            .unwrap()
+            .current
+            .is_none()
+    );
 }
 
 #[test]
@@ -249,7 +294,8 @@ fn install_staged_cpu_and_check_bundled_phrase_without_network() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
     let monitor = Monitor::default();
-    let setup = local_setup(&store, &monitor);
+    let local = Local::test();
+    let setup = local_setup(&store, &monitor, &local);
     let view = install(&setup);
     assert!(!view.blocked);
     assert_eq!(view.current.unwrap().0, CHOICE);
@@ -269,7 +315,8 @@ fn switch_staged_turbo_reuses_engine_checks_space_and_rolls_back() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
     let monitor = Monitor::default();
-    let mut setup = local_setup(&store, &monitor);
+    let local = Local::test();
+    let mut setup = local_setup(&store, &monitor, &local);
     let latest = setup.execute(Action::Refresh).unwrap().latest.unwrap();
     let base = Choice {
         backend: Backend::Cuda,
@@ -311,7 +358,8 @@ fn switch_staged_gpu_installations_and_keep_the_last_working_one_on_bad_device()
     let store = Store::open(root.path()).unwrap();
     let install = |backend, device| {
         let monitor = Monitor::default();
-        let setup = local_setup(&store, &monitor);
+        let local = Local::test();
+        let setup = local_setup(&store, &monitor, &local);
         let index = setup.execute(Action::Refresh).unwrap().latest.unwrap();
         setup.execute(Action::Install(
             Choice {
@@ -331,7 +379,8 @@ fn switch_staged_gpu_installations_and_keep_the_last_working_one_on_bad_device()
     assert_eq!(vulkan.current.unwrap().0.backend, Backend::Vulkan);
     assert_eq!(fs::read_dir(&store.weights).unwrap().count(), 1);
     let monitor = Monitor::default();
-    let setup = local_setup(&store, &monitor);
+    let local = Local::test();
+    let setup = local_setup(&store, &monitor, &local);
     setup.execute(Action::Rollback).unwrap();
     assert_eq!(active(&store), old);
     setup.execute(Action::Remove { models: true }).unwrap();
