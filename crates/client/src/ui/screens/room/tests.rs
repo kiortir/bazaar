@@ -753,6 +753,7 @@ fn клик_по_микрофону_при_в_процессе_шлёт_кома
 // ---- экран и курсор (перенесены из прежнего файла) ----
 
 #[test]
+#[expect(clippy::float_cmp, reason = "проверяем точное выравнивание по пикселям")]
 fn screen_rect_maps_the_area_to_whole_device_pixels() {
     let (rect, target) = screen_rect(
         egui::Rect::from_min_size(egui::pos2(100.33, 50.2), egui::vec2(800.0, 600.0)),
@@ -934,6 +935,7 @@ fn zoom_toggle_switches_to_natural_size_and_back() {
 }
 
 #[test]
+#[expect(clippy::float_cmp, reason = "у края координата должна остаться прежней")]
 fn wheel_scrolls_the_zoomed_frame_without_leaving_the_edges() {
     let ctx = egui::Context::default();
     let mut state = room();

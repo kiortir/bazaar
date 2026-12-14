@@ -939,6 +939,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "проверяем заданную частоту кадров")]
     fn publish_options_match_the_specification() {
         let options = publish_options(VideoCodec::VP9);
         assert_eq!(options.source, TrackSource::Screenshare);

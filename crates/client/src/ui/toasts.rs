@@ -161,6 +161,7 @@ mod tests {
     /// идёт по `RawInput::time`, прогон детерминирован. Функция зовётся внутри
     /// каждого кадра — как в реальном `show_at`.
     #[test]
+    #[expect(clippy::float_cmp, reason = "прозрачность на границах равна ровно 0 или 1")]
     fn toast_fades_in_from_zero_on_its_first_frame() {
         let ctx = egui::Context::default();
         let at = Instant::now();

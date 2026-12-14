@@ -187,6 +187,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "у тишины уровень и частота равны нулю")]
     fn measures_level_and_frequency() {
         // Тон 440 Гц, амплитуда 4000, полсекунды: как у синтетического микрофона.
         let samples: Vec<i16> = (0..24_000)

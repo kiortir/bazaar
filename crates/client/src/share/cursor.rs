@@ -242,6 +242,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "координата хранится без изменения")]
     fn state_accepts_only_newer_samples_per_sender() {
         let state = CursorState::default();
         let now = Instant::now();
@@ -376,6 +377,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "координата хранится без изменения")]
     fn stale_entry_accepts_any_seq_after_a_second() {
         let state = CursorState::default();
         let now1 = Instant::now();

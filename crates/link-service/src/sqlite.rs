@@ -1,4 +1,4 @@
-//! SQLite — единственная реализация `Store`. Обычный SQL без особенностей SQLite,
+//! `SQLite` — единственная реализация `Store`. Обычный SQL без особенностей `SQLite`,
 //! время — целые unix-секунды, байты — BLOB: переход на Postgres не тронет запросы.
 
 use std::{
@@ -69,7 +69,7 @@ impl SqliteStore {
     ///
     /// # Errors
     ///
-    /// Возвращает ошибку SQLite, если файл базы не открылся, схема не создаётся
+    /// Возвращает ошибку `SQLite`, если файл базы не открылся, схема не создаётся
     /// или версия схемы в базе новее, чем знает сервис.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         Self::connect(Connection::open(path)?)
@@ -79,13 +79,13 @@ impl SqliteStore {
     ///
     /// # Errors
     ///
-    /// Возвращает ошибку SQLite, если базу в памяти не удалось создать или
+    /// Возвращает ошибку `SQLite`, если базу в памяти не удалось создать или
     /// инициализировать схемой.
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         Self::connect(Connection::open_in_memory()?)
     }
 
-    /// Журнал и синхронизация — по умолчанию SQLite: один файл и полная синхронизация,
+    /// Журнал и синхронизация — по умолчанию `SQLite`: один файл и полная синхронизация,
     /// сбои переживает из коробки.
     fn connect(conn: Connection) -> rusqlite::Result<Self> {
         // Внешние ключи — явное включение: не зависим от флагов сборки SQLite.
@@ -123,7 +123,7 @@ impl SqliteStore {
 
     /// Переход 2→3: `servers` пересоздаётся без `link_hash` и с `creator_account_id`,
     /// заводится состав. Пересоздание, а не `DROP COLUMN`: у `link_hash` было
-    /// ограничение `UNIQUE`, то есть неявный автоиндекс `sqlite_autoindex` — SQLite
+    /// ограничение `UNIQUE`, то есть неявный автоиндекс `sqlite_autoindex` — `SQLite`
     /// отказывается удалять индексированные колонки независимо от версии.
     /// Учётные записи к этому моменту уже есть: внешние ключи состава выполнятся.
     fn migrate_2_to_3(conn: &Connection) -> rusqlite::Result<()> {
@@ -559,7 +559,7 @@ impl SqliteStore {
     ///
     /// # Errors
     ///
-    /// Возвращает ошибку SQLite, если запрос не выполнился.
+    /// Возвращает ошибку `SQLite`, если запрос не выполнился.
     pub fn creator_account_id_of(&self, server_id: &str) -> rusqlite::Result<Option<String>> {
         self.lock()
             .query_row(

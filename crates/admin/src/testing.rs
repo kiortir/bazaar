@@ -1,5 +1,5 @@
 //! Общая тестовая инфраструктура крейта: настоящий сервис в памяти (роутер
-//! с хранилищем SQLite in-memory и заглушкой шлюза комнат).
+//! с хранилищем `SQLite` in-memory и заглушкой шлюза комнат).
 
 use crate::api::AdminApi;
 use crate::transport::RouterTransport;

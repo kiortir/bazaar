@@ -462,6 +462,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "все значения i16 представимы в f32 точно")]
     fn pcm_conversions_are_exact() {
         // Масштаб 16-бит PCM: 32767 -> 32767.0, не 0.999… (спайк: фильтр ждёт именно этот масштаб).
         assert_eq!(pcm_f32(0), 0.0);
@@ -594,6 +595,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "ограничитель должен достичь заданного предела")]
     fn gain_is_capped_at_the_ceiling() {
         // Очень тихая речь RMS ≈ 60: усиление упирается в потолок 16.0, выше не растёт.
         let mut autogain = AutoGain::new();
@@ -652,6 +654,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "крайние состояния гейта дают ровно 0 и 1")]
     fn gate_closes_slowly_after_speech() {
         // После открытого состояния пауза (prob 0.1): линейное падение до 0.0 ровно за 40 кадров.
         let mut gate = SpeechGate::new();
@@ -672,6 +675,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "крайние состояния гейта дают ровно 0 и 1")]
     fn gate_holds_between_thresholds() {
         // Гистерезис: prob между порогами состояние не меняет.
         let mut open = SpeechGate::new();

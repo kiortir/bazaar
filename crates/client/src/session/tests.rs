@@ -382,6 +382,7 @@ fn interruption_notice_names_the_reason_and_the_folder() {
 }
 
 #[test]
+#[expect(clippy::float_cmp, reason = "без кадров индикатор должен дойти до нуля")]
 fn level_follows_the_tap_and_decays_without_frames() {
     let (frames, tap) = std::sync::mpsc::channel();
     let mut meter = LevelMeter::default();
@@ -509,6 +510,7 @@ fn going_on_air_opens_the_missing_tap() {
 }
 
 #[test]
+#[expect(clippy::float_cmp, reason = "кадр тишины даёт точный ноль")]
 fn staying_on_air_keeps_the_open_tap() {
     // Публикация продолжается: живой тап остаётся, новый не открывается.
     let (frames, tap_rx) = std::sync::mpsc::channel::<Vec<i16>>();
@@ -524,6 +526,7 @@ fn staying_on_air_keeps_the_open_tap() {
 }
 
 #[test]
+#[expect(clippy::float_cmp, reason = "сброс обнуляет накопитель")]
 fn going_off_air_closes_the_tap_and_resets_the_meter() {
     // Микрофон выключен, но тракт жив: индикатор показывает то, что в эфире, — ничего.
     let (frames, tap_rx) = std::sync::mpsc::channel::<Vec<i16>>();
