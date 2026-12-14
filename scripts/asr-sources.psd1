@@ -21,6 +21,12 @@
             Hash = '34f872ce724ca1ff0a4afca481853e5ee74250f8cb22153e499f953562846039'
         }
     }
+    # Установщик Vulkan SDK для сборки ggml-vulkan в CI, каталог C:\VulkanSDK\<версия>.
+    VulkanSdk = @{
+        Version = '1.4.313.2'
+        Url = 'https://sdk.lunarg.com/sdk/download/1.4.313.2/windows/vulkansdk-windows-X64-1.4.313.2.exe'
+        Hash = '34A921D951858274CA8E470E9D0A3B7624DB41216B3908CCEA9F73C8A1B7500E'
+    }
     Weights = '5359861c739e955e79d9a303bcbc70fb988958b1'
     Models = @{
         base = '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe'

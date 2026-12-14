@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [client, asr-cpu]
+        suite: [client, asr-cpu, asr-gpu]
     runs-on: windows-2022
     timeout-minutes: 75
     env:
@@ -65,3 +65,30 @@ jobs:
         if: matrix.suite == 'asr-cpu'
         shell: pwsh
         run: cargo test --locked --offline -p kiotalk-client --lib install_staged_cpu -- --ignored
+      # asr-gpu: те же пути сборки, что и у выпуска, но отладочные пакеты; видеокарты
+      # на раннере нет, поэтому проверяются файлы и подпись каталога, а не работа на устройстве.
+      - name: Vulkan SDK с проверкой контрольной суммы
+        if: matrix.suite == 'asr-gpu'
+        shell: pwsh
+        run: |
+          $sdk = ./scripts/install-vulkan-sdk.ps1
+          if ($sdk -notmatch '^C:\\VulkanSDK\\[\d.]+$') { throw "Неожиданный каталог Vulkan SDK: $sdk" }
+          "VULKAN_SDK=$sdk" | Add-Content -Encoding utf8 $env:GITHUB_ENV
+          "$sdk/Bin" | Add-Content -Encoding utf8 $env:GITHUB_PATH
+      - name: Сборка CPU, CUDA и Vulkan с закреплёнными версиями библиотек
+        if: matrix.suite == 'asr-gpu'
+        shell: pwsh
+        run: |
+          ./scripts/build-asr.ps1 -Backend cpu -Model base
+          ./scripts/build-asr.ps1 -Backend cuda -Model base
+          ./scripts/build-asr.ps1 -Backend vulkan -Model base
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # test-asr-catalog.ps1 запускает тест клиента без сети — зависимости
+      # нужно скачать заранее (в asr-cpu это делает предыдущий шаг с тестами).
+      - name: Загрузка зависимостей клиента
+        if: matrix.suite == 'asr-gpu'
+        run: cargo fetch --locked
+      - name: Одноразовая тестовая подпись и чтение всех файлов
+        if: matrix.suite == 'asr-gpu'
+        shell: pwsh
+        run: ./scripts/test-asr-catalog.ps1 -Backend cpu,cuda,vulkan -Model base

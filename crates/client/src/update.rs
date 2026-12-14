@@ -189,9 +189,15 @@ pub fn offer(manifest: &Manifest, current: &str) -> Option<UpdateOffer> {
 /// тихий `None`: проверка обновлений не должна шуметь из-за сети или ключей.
 #[must_use]
 pub fn offer_from_release(manifest_bytes: &[u8], signature_text: &str) -> Option<UpdateOffer> {
+    offer_to(manifest_bytes, signature_text, CLIENT_VERSION)
+}
+
+/// То же для заданной текущей версии: фикстура релиза подписана ключом
+/// выпуска, поэтому тесты не могут перевыпустить её под новую версию пакета.
+fn offer_to(manifest_bytes: &[u8], signature_text: &str, current: &str) -> Option<UpdateOffer> {
     verified_manifest(manifest_bytes, signature_text)
         .ok()
-        .and_then(|manifest| offer(&manifest, CLIENT_VERSION))
+        .and_then(|manifest| offer(&manifest, current))
 }
 
 /// Чем обновляться: патч от текущей версии, иначе полный exe, иначе ничего.
@@ -575,6 +581,8 @@ mod tests {
 
     #[test]
     fn offer_from_release_silent_on_failure() {
+        // Фикстура — релиз 0.2.0, текущая версия в тесте всегда 0.1.0.
+        let offer_from_release = |m: &[u8], s: &str| offer_to(m, s, "0.1.0");
         // Чужая подпись — тихий отказ.
         assert!(offer_from_release(MANIFEST.as_bytes(), SIGNATURE_WRONG_KEY).is_none());
         // Мусор вместо подписи — тихий отказ.

@@ -1,10 +1,12 @@
 //! Только локальный стенд сборки. Ключ существует на время проверки, его
 //! закрытая часть не записывается. У клиента нет пути доверия к этому ключу.
+use super::super::tests::release_verify;
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use blake2::Blake2b512;
 use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
+use std::path::PathBuf;
 
 fn test_signature(bytes: &[u8]) -> (String, String) {
     let key = SigningKey::generate(&mut OsRng);
@@ -18,6 +20,13 @@ fn test_signature(bytes: &[u8]) -> (String, String) {
         public,
         format!("untrusted comment: test only\n{signature}\ntrusted comment: {comment}\n{global}\n"),
     )
+}
+
+fn stand() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/asr")
+        .canonicalize()
+        .unwrap()
 }
 
 fn validate(bytes: &[u8], key: &str, sig: &str, now: u64) -> Result<Catalog, CatalogError> {
@@ -87,45 +96,56 @@ fn old_catalog_has_no_turbo_and_signed_upgrade_selects_distinct_weights() {
     ));
 }
 
-#[test]
-#[ignore = "Отдельная сборка scripts/test-asr-catalog.ps1, реальные файлы в target/asr"]
-fn staged_packages_match_the_signed_index() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/asr")
-        .canonicalize()
-        .unwrap();
-    let dir = root.join("catalog-test");
-    let bytes = fs::read(dir.join("index.json")).unwrap();
-    let (public, signature) = test_signature(&bytes);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    let catalog = validate(&bytes, &public, &signature, u64::try_from(now.as_millis()).unwrap()).unwrap();
-    assert!(matches!(
-        Catalog::verify(&bytes, &signature, 1, None),
-        Err(CatalogError::Signature)
-    ));
+/// Удерживает открытые дескрипторы каждого сочетания движка и модели из каталога.
+fn lock_every_pair(catalog: &Catalog, root: &Path) -> usize {
     let cancel = AtomicBool::new(false);
     let mut checked = 0;
-    for package in &catalog.index.packages {
+    for package in catalog.index.packages.iter().filter(|p| p.backend != "weights") {
         let backend = match package.backend.as_str() {
             "cpu" => Backend::Cpu,
             "cuda" => Backend::Cuda,
             "vulkan" => Backend::Vulkan,
-            other => {
-                assert_eq!(other, "weights");
-                continue;
-            }
+            other => panic!("неизвестный вариант {other}"),
         };
         for weights in catalog.index.packages.iter().filter(|p| p.backend == "weights") {
             let model = Model::from_weights(&weights.files[0].name).unwrap();
-            let profile = catalog.profile(&root, backend, 0, model, Language::Ru).unwrap();
+            let profile = catalog.profile(root, backend, 0, model, Language::Ru).unwrap();
             let handles = profile.lock_package(&cancel).unwrap();
             assert_eq!(handles.len(), package.files.len() + 1);
             checked += 1;
         }
     }
-    assert!(checked > 0);
+    checked
+}
+
+#[test]
+#[ignore = "Сборка выпуска: build-asr -CargoProfile release, publish-asr, подпись ключом обновлений"]
+fn release_catalog_is_trusted_and_matches_every_package() {
+    let root = stand();
+    let dir = root.join("catalog-release");
+    let bytes = fs::read(dir.join("index.json")).unwrap();
+    let signature = fs::read_to_string(dir.join("index.json.minisig")).unwrap();
+    let catalog = Catalog::checked(&bytes, &signature, now_ms(), None, release_verify).unwrap();
+    assert!(release_verify(&bytes, &signature));
+    let engines = catalog.index.packages.iter().filter(|p| p.backend != "weights").count();
+    let weights = catalog.index.packages.len() - engines;
+    assert!(engines >= 1 && weights >= 1);
+    assert_eq!(lock_every_pair(&catalog, &root), engines * weights);
+}
+
+#[test]
+#[ignore = "Отдельная сборка scripts/test-asr-catalog.ps1, реальные файлы в target/asr"]
+fn staged_packages_match_the_signed_index() {
+    let root = stand();
+    let dir = root.join("catalog-test");
+    let bytes = fs::read(dir.join("index.json")).unwrap();
+    let (public, signature) = test_signature(&bytes);
+    let catalog = validate(&bytes, &public, &signature, now_ms()).unwrap();
+    assert!(matches!(
+        Catalog::verify(&bytes, &signature, 1, None),
+        Err(CatalogError::Signature)
+    ));
+    assert!(lock_every_pair(&catalog, &root) > 0);
     fs::write(dir.join("test.pub"), public).unwrap();
     fs::write(dir.join("index.test.minisig"), signature).unwrap();
 }

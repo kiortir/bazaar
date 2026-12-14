@@ -1,7 +1,10 @@
-# Сборка стенда, локальные артефакты только в target/asr. Запускать в PowerShell 7.
+# Сборка стенда или выпуска, локальные артефакты только в target/asr. Запускать в PowerShell 7.
+# debug — отладочный стенд для проверок, release — процесс для каталога выпуска.
+# Для vulkan нужен установленный Vulkan SDK (переменная VULKAN_SDK).
 param(
     [ValidateSet('cpu', 'cuda', 'vulkan')][string]$Backend = 'cpu',
-    [ValidateSet('base', 'small', 'large-v3-turbo')][string]$Model = 'base'
+    [ValidateSet('base', 'small', 'large-v3-turbo')][string]$Model = 'base',
+    [ValidateSet('debug', 'release')][string]$CargoProfile = 'debug'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -43,10 +46,14 @@ Copy-Item "$source/LICENSE" "$package/whisper-LICENSE.txt" -Force
 
 Push-Location $root
 try {
-    # Проверка 1,6 ГБ весов входит в тайм-аут запуска даже на отладочном стенде.
-    & cargo build --locked -p kiotalk-asr --bin kiotalk-asr --config profile.dev.package.sha2.opt-level=3
+    if ($CargoProfile -eq 'release') {
+        & cargo build --locked --release -p kiotalk-asr --bin kiotalk-asr
+    } else {
+        # Проверка 1,6 ГБ весов входит в тайм-аут запуска даже на отладочном стенде.
+        & cargo build --locked -p kiotalk-asr --bin kiotalk-asr --config profile.dev.package.sha2.opt-level=3
+    }
     if ($LASTEXITCODE) { throw 'Не собрался kiotalk-asr' }
-    Copy-Item 'target/debug/kiotalk-asr.exe' $package -Force
+    Copy-Item "target/$CargoProfile/kiotalk-asr.exe" $package -Force
     $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
     $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     $runtime = "$vs/VC/Redist/MSVC/$($pins.RuntimeVersion)/x64"
@@ -75,7 +82,7 @@ try {
     if ($Backend -eq 'vulkan') {
         $vk = Join-Path $cache 'vk-build'
         & cmake.exe -S $source -B $vk -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF -DWHISPER_BUILD_SERVER=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF
-        if ($LASTEXITCODE) { throw 'Требуется локальный Vulkan SDK' }
+        if ($LASTEXITCODE) { throw "Не настроился ggml-vulkan: требуется Vulkan SDK (VULKAN_SDK = $env:VULKAN_SDK)" }
         & cmake.exe --build $vk --target ggml-vulkan
         if ($LASTEXITCODE) { throw 'Не собрался ggml-vulkan' }
         Copy-Item "$vk/bin/ggml-vulkan.dll" $package -Force
