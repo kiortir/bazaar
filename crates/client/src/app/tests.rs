@@ -886,7 +886,7 @@ fn join_failure_routes_forbidden_to_access_lost() {
 #[test]
 fn target_carries_session_context() {
     let (base, request) = serve_once("403 Forbidden", r#"{"error":"forbidden"}"#);
-    let mut app = app_in_lobby();
+    let mut app = lobby_without_pending_requests();
     app.settings.service_url = base;
     app.join_room();
     // Задача сессии прогоняется на runtime окна до исхода: токен связи спрашивается и

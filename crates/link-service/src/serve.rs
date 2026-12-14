@@ -31,10 +31,8 @@ pub struct Running {
 ///
 /// Возвращает текст ошибки, если база не открылась или слушатель не занялся.
 pub async fn start(cfg: Config) -> Result<Running, String> {
-    let store: Arc<dyn Store> = Arc::new(
-        SqliteStore::open(Path::new(&cfg.db))
-            .map_err(|error| format!("не удалось открыть базу {}: {error}", cfg.db))?,
-    );
+    let store = SqliteStore::open(Path::new(&cfg.db))
+        .map_err(|error| format!("не удалось открыть базу {}: {error}", cfg.db))?;
     let gate: Arc<dyn RoomGate> = Arc::new(LiveKitGate {
         api: Arc::new(LiveKitApi::with_api_key(
             &cfg.livekit_api,
@@ -49,6 +47,11 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         .local_addr()
         .map_err(|error| format!("адрес слушателя: {error}"))?;
     let (shutdown, shutdown_rx) = oneshot::channel();
+    // Начинаем менять действующие назначения только после захвата порта.
+    store
+        .configure_processing(cfg.rollout, crate::store::now_ms())
+        .map_err(|_| "не удалось применить режим обработки встреч".to_owned())?;
+    let store: Arc<dyn Store> = Arc::new(store);
     let task = tokio::spawn(async move {
         let identity: Arc<dyn Identity> = Arc::new(PasswordIdentity::new(Arc::clone(&store)));
         let state = AppState {
@@ -63,12 +66,16 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
                 10_000,
             )),
         };
-        // Ошибка приёма после начала работы — не место для паники: запросы уже шли.
-        let _ = axum::serve(listener, router(state))
+        // Остановка сервиса прерывает и опрос состава. Незавершённый снимок не попадает в журнал.
+        let server = axum::serve(listener, router(state.clone()))
             .with_graceful_shutdown(async {
                 let _ = shutdown_rx.await;
             })
-            .await;
+            .into_future();
+        tokio::select! {
+            _ = server => {},
+            () = crate::http::observe::run(&state), if state.cfg.rollout.registration || state.cfg.rollout.claims => {},
+        }
     });
     Ok(Running {
         addr,

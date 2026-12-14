@@ -839,12 +839,10 @@ mod tests {
                         texts.push((text.galley.text().to_string(), text.pos, color));
                     }
                 }
-                egui::Shape::Circle(circle) => {
-                    // Заливки нет — круг контурный (кольца, точки): тестам состава
-                    // нужны только залитые диски аватаров.
-                    if circle.fill != egui::Color32::TRANSPARENT {
-                        disks.push((circle.fill, circle.radius));
-                    }
+                // Заливки нет — круг контурный (кольца, точки): тестам состава
+                // нужны только залитые диски аватаров.
+                egui::Shape::Circle(circle) if circle.fill != egui::Color32::TRANSPARENT => {
+                    disks.push((circle.fill, circle.radius));
                 }
                 _ => {}
             }

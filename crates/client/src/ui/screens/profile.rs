@@ -19,6 +19,10 @@ const OLD_PASSWORD: &str = "Старый пароль";
 const NEW_PASSWORD: &str = "Новый пароль";
 const CHANGE_PASSWORD: &str = "Сменить пароль";
 const CLOSE: &str = "Закрыть";
+#[cfg(windows)]
+const DEVICES: &str = "Устройства";
+#[cfg(windows)]
+const RECOGNITION: &str = "Распознавание";
 
 /// Формулировки отказа (Р17) — клиентские, сервис шлёт только коды. `pub(crate)`:
 /// машина состояний ставит те же строки в ошибки секций.
@@ -36,6 +40,10 @@ const PASSWORD_MAX: usize = 128;
 /// Действие пользователя в диалоге.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileAction {
+    #[cfg(windows)]
+    Recognition,
+    #[cfg(windows)]
+    Devices,
     /// «Сохранить» в секции имени.
     SaveName,
     /// «Сменить пароль» в секции пароля.
@@ -46,7 +54,17 @@ pub enum ProfileAction {
 
 /// Состояние диалога «Профиль» между кадрами: черновики полей и ошибки секций.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "доступность двух диалогов, правка имени и занятость формы независимы"
+)]
 pub struct Profile {
+    /// Номер сборки, отображаемый в нижней части окна.
+    pub version: &'static str,
+    #[cfg(windows)]
+    pub recognition_available: bool,
+    #[cfg(windows)]
+    pub devices_available: bool,
     /// Черновик отображаемого имени; стартует с текущего имени учётной записи.
     pub name: String,
     /// Поле имени менялось: «Сохранить» неактивна, пока нет.
@@ -66,6 +84,11 @@ impl Profile {
     #[must_use]
     pub fn new(display_name: String) -> Self {
         Self {
+            version: env!("CARGO_PKG_VERSION"),
+            #[cfg(windows)]
+            devices_available: false,
+            #[cfg(windows)]
+            recognition_available: false,
             name: display_name,
             name_dirty: false,
             old_password: String::new(),
@@ -177,15 +200,19 @@ pub fn show(ui: &mut egui::Ui, state: &mut Profile) -> Vec<ProfileAction> {
             if widgets::button(ui, CLOSE).clicked() {
                 actions.push(ProfileAction::Close);
             }
+            #[cfg(windows)]
+            if state.devices_available && !state.busy && widgets::button(ui, DEVICES).clicked() {
+                actions.push(ProfileAction::Devices);
+            }
+            #[cfg(windows)]
+            if state.recognition_available && !state.busy && widgets::button(ui, RECOGNITION).clicked() {
+                actions.push(ProfileAction::Recognition);
+            }
         });
         // Версия клиента — в самом низу диалога (§6); мелкая, чтобы диалог и на
         // узком окне (800×600) оставался в пределах вьюпорта.
         ui.separator();
-        ui.label(
-            egui::RichText::new(concat!("Версия ", env!("CARGO_PKG_VERSION")))
-                .small()
-                .weak(),
-        );
+        ui.label(egui::RichText::new(format!("Версия {}", state.version)).small().weak());
     });
     // Фон или Esc — то же, что «Закрыть».
     if response.should_close() {
@@ -197,6 +224,49 @@ pub fn show(ui: &mut egui::Ui, state: &mut Profile) -> Vec<ProfileAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_displays_the_current_package_version_with_recognition_available() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut profile = Profile::new("Дима".into());
+        #[cfg(windows)]
+        {
+            profile.recognition_available = true;
+            profile.devices_available = true;
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut labels = Vec::new();
+        for _ in 0..4 {
+            let frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show(ui, &mut profile);
+                },
+            );
+            labels.clear();
+            for shape in &frame.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    if screen.contains_rect(rect) && shape.clip_rect.contains_rect(rect) {
+                        labels.push(text.galley.text().to_owned());
+                    }
+                }
+            }
+            frame.drop_without_applying_deltas();
+        }
+        assert!(
+            labels
+                .iter()
+                .any(|s| s == concat!("Версия ", env!("CARGO_PKG_VERSION"))),
+            "{labels:?}"
+        );
+        #[cfg(windows)]
+        assert!(labels.iter().any(|s| s == RECOGNITION), "{labels:?}");
+    }
 
     /// Секция имени (Р15): «Сохранить» активна, пока поле менялось и имя в скалярах
     /// 1–64. 64 «я» ок, 65 отклоняет; юникод и пробелы внутри допустимы.

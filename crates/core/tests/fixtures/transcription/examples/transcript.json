@@ -1,0 +1,38 @@
+{
+  "format_version": 1,
+  "meeting_id": "meeting-1",
+  "revision": 1,
+  "input_hash": "5c4da5e1ed02215a8d013a79c78f783954fe66607f9fd9eb8484455b93aca9e4",
+  "server_id": "team-a",
+  "recording_id": "recording-1",
+  "author_id": "person-a",
+  "performer_id": "person-b",
+  "duration_ms": 10000,
+  "status": "ready",
+  "engine": {
+    "build": "example-1",
+    "model": "small",
+    "backend": "vulkan",
+    "language": "ru"
+  },
+  "segments": [
+    {
+      "track_id": "track-a",
+      "account_id": "person-a",
+      "name": "Анна",
+      "segment_index": 0,
+      "start_ms": 900,
+      "end_ms": 1800,
+      "text": "Начинаем?"
+    },
+    {
+      "track_id": "track-b",
+      "account_id": "person-b",
+      "name": "Борис",
+      "segment_index": 0,
+      "start_ms": 1463,
+      "end_ms": 2763,
+      "text": "Да, я здесь."
+    }
+  ]
+}

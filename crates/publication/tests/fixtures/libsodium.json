@@ -1,0 +1,40 @@
+{
+  "header": {
+    "format_version": 1,
+    "meeting_id": "meeting-1",
+    "revision": 1,
+    "input_hash": "5c4da5e1ed02215a8d013a79c78f783954fe66607f9fd9eb8484455b93aca9e4",
+    "job_id": "job-1",
+    "fence": 2,
+    "device_id": "pc-b",
+    "server_id": "team-a",
+    "recording_id": "recording-1",
+    "performer_id": "person-b",
+    "signing_key_id": "b62e867fa2f33afe62d5d6b1642e1621d543307846b2a57b897e710919b76709",
+    "roster_version": 1
+  },
+  "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+  "digest": "60925964586355937294704d055b96edc4cf023a0e1fca44d0d4c0a62e7de54f",
+  "signature": "2TceIuoyz3usqmXhpTxyPidEaLyGIpPbBAsb8yt/CGdAseH7OwgWLsBk5XzQn+D8Jno616lbBsLQ+yjfnaJIDQ==",
+  "ciphertext": "5eBuCuS64txsLULs8XDYjTk0R8vQtz/HXX5KxFzZnDYwWduXY104VOWlnnXtRD0FGNSHe30P2Xtm+PhY4YNmzpBWit9j+AqnAH1EtDIJbYBjInni0mhN9TO9DFWdMx8tAGMALXB1UvHHf0j1HyMwM1Rao9nceQgJqB0yDRql+4991w8sv+g9v/DrXjxok8ey2mYA7nrhW17O034Sq93t1UOF6HOZePKQ80lqcWWU5CGwmtnMMrpmVDjrFpk1Dmjnzgfwm8stLdUVOvh2Ha7eM45L6VyY4EiGK88CcD+KzB63K7LwYmRpdWTHbcItEH3qxDjsYPE53ft9xZqmCJf3vfC0WLJgem06SfTe/D28+qlxVDnFxWLxBriZ87lNTZQpsgH8dVDRr1Dpp/TreI6grQWoRjiQu3i49g2RRj5RHH6vZ0WKPUwP5D/S8rYJoAHp+wN/9CLAkn9z1SNVPNeAz7hsA4w2n2vZWsGZoJNCXl9oOTAZW9XX7YUOS3sfCkcb4tCmeWgvMWu6sAySZR7VdNOLd3e435TO+VhyxQ03z5K65WXOE61rlZ8vftED5V+BqTDi03G8HkHGDsp+QpBuejsfFGKqTbYaNIkNYay77rn3CCKGKSp+CjPR2kWRU/W0nq4jm47VPIEBt36HtazUuXyju0b8wa0u2d+S+yDP5io69kS3hA5FgeCyUdu6JyZ7qncz48vU6KuiO2KBeEk2U6pvMTqbtCWUf3YRuM596EjQAz+D2cbWAdG3mV5ow4rRI+JNzhmAqrmeRGCqxdMr8dUE5V/7hVTDw55f7sfeECtVmcHc7F9Nz2PwM+7YnnVcXjdtperjWzWSAUNIlb7da5FWRJDMTf2q9ZQ9VZAPiEhyGqWpSwbBnyX0A239",
+  "boxes": [
+    {
+      "account_id": "person-a",
+      "device_id": "pc-a",
+      "key_id": "cfa570c653bd212b10a9cb551fd7a1b4789855ee17e99ef2b3a2037feb337a08",
+      "sender_key_id": "b62e867fa2f33afe62d5d6b1642e1621d543307846b2a57b897e710919b76709",
+      "header_hash": "80243ea889f206caa5bb7994b6996a56026dbd195c075e03bf53d19e1228beb8",
+      "sealed_key": "9973KH6uIF16ANKv8vWRdGezmVxSTrztiof7U9Tqczgf7zaPLbZqZjTDm0Tq1VaSeRtiNntXkF3INXic5aRVZ3/Nlz0hL2gX622UbzTPljsNOvHH2ap2i2LMuLsP49FnCvpJzdRhSgp9k9aeXlE9mA==",
+      "signature": "wW9wQDf61F4W8sVyA2pn51KH9Mazxf58Ajkw0cpEqJYe+iMQCetEzzieXdteppB5sIoVgqU8umRIRgy+hvYnDg=="
+    },
+    {
+      "account_id": "person-b",
+      "device_id": "pc-b",
+      "key_id": "99428f8b20c25e950740451df43b4ace5c9d7c382e88e007edfd153cceedf1c5",
+      "sender_key_id": "b62e867fa2f33afe62d5d6b1642e1621d543307846b2a57b897e710919b76709",
+      "header_hash": "80243ea889f206caa5bb7994b6996a56026dbd195c075e03bf53d19e1228beb8",
+      "sealed_key": "qX+GUrMkw9S7TlmZcckPzCQo8udurd1pvrBtek0dZTZXYE1bJ4mr5PyofBBECNRrF3hi3ow+bJgw/pESvRxId+5ZRYn2puAwGPXL3KTuHdGM35A59ZbQgiQdcQt5FpLQzt4RDPR9T5f6gHgTZHJ+vQ==",
+      "signature": "yF8IrchSqoYSQIJskHJwKNsLmJ+Mq65OB6dReXN76+vkp7vB6/ymsU4fDLGRXWnv7LXFqrwVkxi5cyxCBD2iDg=="
+    }
+  ]
+}

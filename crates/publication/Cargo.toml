@@ -1,0 +1,26 @@
+[package]
+name = "kiotalk-publication"
+description = "Подписи и шифрование публикаций встреч kiotalk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kiortir/bazaar"
+
+[dependencies]
+kiotalk-core.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_json_canonicalizer.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+chacha20poly1305 = "0.10"
+crypto_box = { version = "0.9", features = ["seal"] }
+curve25519-dalek = "4"
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+zeroize = "1"
+
+[lints]
+workspace = true

@@ -13,3 +13,7 @@ rtc:
     high_quality: 200ms
 keys:
   devkey: devsecret
+webhook:
+  api_key: devkey
+  urls:
+    - http://127.0.0.1:8080/api/v1/events/livekit

@@ -36,9 +36,6 @@ const DEVICES_REFRESH: Duration = Duration::from_secs(2);
 /// (инцидент 2026-11-27). Не закрылась — бросаем: сигнал всё равно оборвётся при выходе
 /// из приложения, а окно получает `Left` вовремя.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Столько ждём остановки записи при выходе, прежде чем бросить писателя (его Drop
-/// останавливает поток записи сам).
-const RECORD_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Столько ждём снятия показа при выходе, прежде чем бросить захват.
 const SHARE_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Столько ждём перечисления мониторов и окон: захват (WGC) отвечает за доли секунды,
@@ -96,6 +93,8 @@ pub struct Target {
     pub room_id: String,
     pub room_name: String,
     pub server_name: String,
+    /// Локальный журнал профиля. Интеграционный стенд не пишет в профиль пользователя.
+    pub journal: Option<crate::meetings::journal::Journal>,
 }
 
 pub struct JoinParams {
@@ -171,6 +170,8 @@ pub enum RecordingState {
     Active { folder: PathBuf, started_at: Instant },
     /// Запись закончилась; в значении — папка с готовыми файлами.
     Finished(PathBuf),
+    /// Писатель завершился с ошибкой или не подтвердил закрытие вовремя.
+    Incomplete(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

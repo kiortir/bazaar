@@ -7,6 +7,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::files;
 
+mod queue;
+pub use queue::{QueueSettings, TeamModes};
+
 /// Настройки приложения. Хранятся в `%APPDATA%\kiotalk\config.toml`.
 /// Отсутствующие ключи читаются значениями по умолчанию, лишние игнорируются: файл
 /// можно дописывать руками, а файл мира ссылок (`name`, `server_url`,
@@ -21,6 +24,9 @@ use crate::files;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Разрешения привязаны к публичному идентификатору устройства профиля.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub queues: std::collections::BTreeMap<String, QueueSettings>,
     /// Адрес сервиса, как его ввели на «Входе»; без схемы считается `https://`.
     /// Пустой — адрес ещё не вводили, поле «Входа» пустое с подсказкой.
     pub service_url: String,
@@ -46,6 +52,7 @@ impl Default for Settings {
     /// и старый файл без этого ключа.
     fn default() -> Self {
         Self {
+            queues: std::collections::BTreeMap::new(),
             service_url: String::new(),
             session_token: String::new(),
             microphone_on: true,
@@ -215,6 +222,7 @@ mod tests {
         let path = temp_path();
         let settings = Settings {
             service_url: "https://talk.example.com/sub".into(),
+            queues: std::collections::BTreeMap::new(),
             session_token: "s3ss10n-t0ken".into(),
             microphone_on: false,
             enhanced_noise_suppression_on: true,

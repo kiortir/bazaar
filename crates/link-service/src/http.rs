@@ -40,6 +40,65 @@ pub struct AppState {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/api/v1/capabilities", get(v1::capabilities))
+        .route("/api/v1/events/livekit", post(webhook::receive))
+        .route("/api/v1/servers/{server}/meetings", post(v1::signed_command))
+        .route("/api/v1/meetings/{meeting}/finish", post(v1::signed_command))
+        .route("/api/v1/meetings/{meeting}/audio-grants", get(v1::publication))
+        .route(
+            "/api/v1/meetings/{meeting}/audio-grants/{account}",
+            axum::routing::put(v1::signed_command).delete(v1::signed_command),
+        )
+        .route(
+            "/api/v1/meetings/{meeting}/input",
+            get(v1::input_permit).put(v1::signed_command),
+        )
+        .route(
+            "/api/v1/meetings/{meeting}/sources/{device}",
+            axum::routing::put(v1::signed_command).delete(v1::signed_command),
+        )
+        .route("/api/v1/presence/{device}", axum::routing::put(v1::signed_command))
+        .route("/api/v1/jobs", get(v1::jobs))
+        .route("/api/v1/downloads", get(v1::publication))
+        .route("/api/v1/meetings/{meeting}/downloads/{grant}", post(v1::signed_command))
+        .route("/api/v1/meetings", get(v1::publication))
+        .route("/api/v1/meetings/{meeting}", get(v1::publication))
+        .route("/api/v1/meetings/{meeting}/retry", post(v1::signed_command))
+        .route("/api/v1/changes", get(v1::publication))
+        .route(
+            "/api/v1/meetings/{meeting}/transfers",
+            post(v1::publication).layer(axum::extract::DefaultBodyLimit::max(0)),
+        )
+        .route(
+            "/api/v1/transfers/{id}/signals",
+            get(v1::publication)
+                .post(v1::publication)
+                .delete(v1::publication)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/api/v1/meetings/{meeting}/versions/{revision}", get(v1::publication))
+        .route("/api/v1/jobs/{job}/claim", post(v1::signed_command))
+        .route("/api/v1/jobs/{job}/heartbeat", post(v1::signed_command))
+        .route("/api/v1/jobs/{job}/release", post(v1::signed_command))
+        .route("/api/v1/jobs/{job}/recipients", get(v1::publication))
+        .route(
+            "/api/v1/jobs/{job}/result",
+            axum::routing::put(v1::publication).layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
+        .route("/api/v1/devices/challenges", post(v1::challenge))
+        .route("/api/v1/devices", get(v1::list_devices).post(v1::signed_command))
+        .route("/api/v1/devices/{id}/approve", post(v1::signed_command))
+        .route("/api/v1/devices/{id}", delete(v1::signed_command))
+        .route("/api/v1/devices/{id}/workers", get(workers::offers))
+        .route("/api/v1/servers/{server}/workers", get(workers::list))
+        .route(
+            "/api/v1/servers/{server}/workers/{account}",
+            get(workers::candidate).put(workers::assign).delete(workers::assign),
+        )
+        .route(
+            "/api/v1/servers/{server}/workers/me/devices/{id}",
+            axum::routing::put(v1::signed_command).delete(v1::signed_command),
+        )
         .route("/api/login", post(login))
         .route("/api/me", get(me).put(update_me))
         .route("/api/logout", post(logout))
@@ -57,6 +116,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin", get(admin_page))
         .route("/admin/admin.css", get(admin_stylesheet))
         .route("/admin/admin.js", get(admin_script))
+        .layer(axum::Extension(transfers::Hub::default()))
         .with_state(state)
 }
 
@@ -613,6 +673,11 @@ async fn admin_set_password(
 
 pub mod dto;
 pub mod gate;
+pub(crate) mod observe;
+mod transfers;
+mod v1;
+mod webhook;
+mod workers;
 
 #[cfg(test)]
 mod tests;

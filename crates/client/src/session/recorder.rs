@@ -23,7 +23,7 @@ use tokio::{
     task::JoinHandle as Task,
 };
 
-use crate::session::ParticipantRow;
+use crate::session::{ParticipantRow, Target};
 
 /// Так часто писатель сверяет дорожки со временем.
 const TICK: Duration = Duration::from_millis(100);
@@ -38,10 +38,12 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Команда писателю. Не блокирует отправителя.
 enum Message {
     Joined {
+        at: Instant,
         identity: String,
         name: String,
     },
     Left {
+        at: Instant,
         identity: String,
     },
     /// Кадр дорожки: 48 кГц, моно; `at` — когда кадр получен от SDK.
@@ -52,6 +54,7 @@ enum Message {
     },
     /// Заканчивает запись и отвечает, когда файлы закрыты.
     Stop {
+        at: Instant,
         reply: oneshot::Sender<Result<(), RecordingError>>,
     },
 }
@@ -68,6 +71,8 @@ pub struct Recorder {
     tx: Sender<Message>,
     /// Задачи, читающие дорожки; ключ — идентификатор участника.
     captures: HashMap<String, Task<()>>,
+    /// SID меняется при новом входе той же учётки, даже если пропущен выход.
+    connections: HashMap<String, String>,
     /// Чтение СВОЕГО микрофона: подписка на кадры тракта.
     local: Option<LocalReading>,
     /// Идентификатор своего участника: файл микрофона — его первая дорожка.
@@ -94,18 +99,39 @@ impl Recorder {
         room: &Room,
         remotes: &[ParticipantRow],
         parent: &Path,
-        title: &str,
+        target: &Target,
         interrupted: UnboundedSender<Interrupted>,
     ) -> Result<Self, RecordingError> {
         let started = Instant::now();
         let local = room.local_participant();
         // Папка называется по имени сервера; техническое имя комнаты LiveKit уходит только в манифест.
-        let recording = Recording::start(parent, title, &room.name(), SystemTime::now())?;
+        let start_time = SystemTime::now();
+        let recording = Recording::start(parent, &target.server_name, &room.name(), start_time)?;
+        let journal = target.journal.as_ref().map(|profile| {
+            let started_at_ms = start_time
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let entry = profile.entry(
+                &recording,
+                &target.server_id,
+                &target.room_id,
+                room.maybe_sid().map(|id| id.to_string()),
+                u64::try_from(started_at_ms).unwrap_or_default(),
+            );
+            (profile.clone(), entry)
+        });
         let folder = recording.folder().to_path_buf();
         let (tx, rx) = mpsc::channel();
         let stranded = folder.clone();
         let writer = thread::Builder::new().name("recording".to_string()).spawn(move || {
             let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Пишем в том же потоке до обработки Stop. Отказ журнала не прерывает локальную запись.
+                if let Some((profile, entry)) = journal
+                    && let Err(error) = profile.remember(&entry)
+                {
+                    log::warn!("не удалось сохранить начало встречи в журнале ({:?})", error.kind());
+                }
                 write_loop(recording, &rx, started, &interrupted);
             }));
             // Писатель упал: сессия должна узнать, что записи больше нет.
@@ -123,13 +149,14 @@ impl Recorder {
         let mut recorder = Self {
             tx,
             captures: HashMap::new(),
+            connections: HashMap::new(),
             local: None,
             local_identity: local.identity().to_string(),
             folder,
         };
 
         let identity = recorder.local_identity.clone();
-        recorder.joined(&identity, &local.name());
+        recorder.joined_at(&identity, &local.name(), started);
         // Кто в записи, решает комната, а `remotes` задаёт порядок: участник, о котором
         // сессия ещё не успела узнать, тоже должен попасть в файлы.
         let participants = room.remote_participants();
@@ -145,7 +172,7 @@ impl Recorder {
             let participant = participants
                 .get(&ParticipantIdentity::from(identity.as_str()))
                 .expect("взято из карты");
-            recorder.joined(&identity, &participant.name());
+            recorder.observe(&identity, &participant.name(), participant.sid().to_string(), started);
             if let Some(track) = remote_microphone(participant) {
                 recorder.capture(&identity, track.rtc_track());
             }
@@ -157,9 +184,36 @@ impl Recorder {
         &self.folder
     }
 
-    /// Участник появился в записи: для него заводится файл.
-    pub fn joined(&mut self, identity: &str, name: &str) {
+    /// Сверка после перерыва сети также восстанавливает пропущенное подключение.
+    pub(crate) fn present(&mut self, participant: &RemoteParticipant) {
+        let identity = participant.identity().to_string();
+        if self.observe(
+            &identity,
+            &participant.name(),
+            participant.sid().to_string(),
+            Instant::now(),
+        ) && let Some(track) = remote_microphone(participant)
+        {
+            self.capture(&identity, track.rtc_track());
+        }
+    }
+
+    fn observe(&mut self, identity: &str, name: &str, connection: String, at: Instant) -> bool {
+        if self.connections.get(identity) == Some(&connection) {
+            return false;
+        }
+        if self.connections.contains_key(identity) {
+            self.left_at(identity, at);
+        }
+        self.connections.insert(identity.to_owned(), connection);
+        self.joined_at(identity, name, at);
+        true
+    }
+
+    // Затор диска не должен сдвигать начало дорожки и момент выхода участника.
+    fn joined_at(&self, identity: &str, name: &str, at: Instant) {
         let _ = self.tx.send(Message::Joined {
+            at,
             identity: identity.to_string(),
             name: name.to_string(),
         });
@@ -167,8 +221,14 @@ impl Recorder {
 
     /// Участник вышел: его файл заканчивается.
     pub fn left(&mut self, identity: &str) {
+        self.left_at(identity, Instant::now());
+    }
+
+    fn left_at(&mut self, identity: &str, at: Instant) {
+        self.connections.remove(identity);
         self.detach(identity);
         let _ = self.tx.send(Message::Left {
+            at,
             identity: identity.to_string(),
         });
     }
@@ -278,7 +338,14 @@ impl Recorder {
     pub async fn stop(self) -> Result<(), RecordingError> {
         let folder = self.folder.clone();
         let (reply, done) = oneshot::channel();
-        if self.tx.send(Message::Stop { reply }).is_err() {
+        if self
+            .tx
+            .send(Message::Stop {
+                at: Instant::now(),
+                reply,
+            })
+            .is_err()
+        {
             return Err(writer_gone(&folder));
         }
         drop(self);
@@ -388,13 +455,15 @@ fn write_loop(
         };
         if let Some(message) = message {
             let outcome = match message {
-                Message::Joined { identity, name } => recording.participant_joined(&identity, &name, started.elapsed()),
-                Message::Left { identity } => recording.participant_left(&identity, started.elapsed()),
+                Message::Joined { identity, name, at } => {
+                    recording.participant_joined(&identity, &name, at.duration_since(started))
+                }
+                Message::Left { identity, at } => recording.participant_left(&identity, at.duration_since(started)),
                 Message::Audio { identity, at, samples } => {
                     recording.write(&identity, &samples, at.duration_since(started))
                 }
-                Message::Stop { reply } => {
-                    let _ = reply.send(recording.finish(started.elapsed(), Status::Complete, None));
+                Message::Stop { at, reply } => {
+                    let _ = reply.send(recording.finish(at.duration_since(started), Status::Complete, None));
                     return;
                 }
             };
@@ -492,6 +561,28 @@ mod tests {
         assert_eq!(recording_order(&[], &[] as &[String]), Vec::<String>::new());
     }
 
+    #[test]
+    fn a_changed_connection_creates_a_new_track_even_if_the_departure_was_missed() {
+        let (tx, rx) = mpsc::channel();
+        let mut recorder = Recorder {
+            tx,
+            captures: HashMap::new(),
+            connections: HashMap::new(),
+            local: None,
+            local_identity: "author".into(),
+            folder: PathBuf::new(),
+        };
+        let start = Instant::now();
+        let back = start + Duration::from_secs(1);
+        assert!(recorder.observe("a", "Анна", "one".into(), start));
+        assert!(!recorder.observe("a", "Анна", "one".into(), back));
+        assert!(recorder.observe("a", "Анна", "two".into(), back));
+        assert!(matches!(rx.try_recv(),Ok(Message::Joined{at,..}) if at==start));
+        assert!(matches!(rx.try_recv(),Ok(Message::Left{at,..}) if at==back));
+        assert!(matches!(rx.try_recv(),Ok(Message::Joined{at,..}) if at==back));
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn queued_frames_are_written_whole_without_silence() {
         let started = Instant::now();
@@ -502,6 +593,7 @@ mod tests {
         let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();
         let writer = thread::spawn(move || write_loop(recording, &rx, started, &interrupted_tx));
         tx.send(Message::Joined {
+            at: Instant::now(),
             identity: "me".to_string(),
             name: "Я".to_string(),
         })
@@ -516,7 +608,11 @@ mod tests {
             tx.send(audio).unwrap();
         }
         let (reply, done) = oneshot::channel();
-        tx.send(Message::Stop { reply }).unwrap();
+        tx.send(Message::Stop {
+            at: Instant::now(),
+            reply,
+        })
+        .unwrap();
         tokio::time::timeout(STOP_TIMEOUT, done)
             .await
             .unwrap()
@@ -524,7 +620,7 @@ mod tests {
             .unwrap();
         writer.join().unwrap();
 
-        let file = fs::read(folder.join("01_Я.wav")).unwrap();
+        let file = fs::read(folder.join("01_track.wav")).unwrap();
         let data_bytes = u32::from_le_bytes(file[40..44].try_into().unwrap()) as usize;
         assert_eq!(file.len(), 44 + data_bytes, "заголовок сходится с файлом");
         // 50 кадров по 10 мс идут подряд, без тишины между ними. За ними записи может быть
@@ -547,6 +643,7 @@ mod tests {
         let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();
         let writer = thread::spawn(move || write_loop(recording, &rx, Instant::now(), &interrupted_tx));
         tx.send(Message::Joined {
+            at: Instant::now(),
             identity: "me".to_string(),
             name: "Я".to_string(),
         })
@@ -558,7 +655,11 @@ mod tests {
         };
         tx.send(audio(Instant::now())).unwrap();
         let (reply, done) = oneshot::channel();
-        tx.send(Message::Stop { reply }).unwrap();
+        tx.send(Message::Stop {
+            at: Instant::now(),
+            reply,
+        })
+        .unwrap();
         tokio::time::timeout(STOP_TIMEOUT, done)
             .await
             .unwrap()
@@ -566,14 +667,16 @@ mod tests {
             .unwrap();
         writer.join().unwrap();
 
-        let file = fs::read(folder.join("01_Я.wav")).unwrap();
+        let file = fs::read(folder.join("01_track.wav")).unwrap();
         assert!(file.len() >= 44 + 960, "кадр 10 мс записан: {}", file.len());
         let data_bytes = u32::from_le_bytes(file[40..44].try_into().unwrap()) as usize;
         assert_eq!(file.len(), 44 + data_bytes, "заголовок сходится с файлом");
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(folder.join("manifest.json")).unwrap()).unwrap();
+        let verified = kiotalk_core::recording::seal::open(&folder).unwrap();
+        assert_eq!(verified.recording_id, manifest["recording_id"]);
         assert_eq!(manifest["status"], "complete");
-        assert_eq!(manifest["participants"][0]["file"], "01_Я.wav");
+        assert_eq!(manifest["participants"][0]["file"], "01_track.wav");
         fs::remove_dir_all(parent).unwrap();
     }
 }

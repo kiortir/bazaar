@@ -1,9 +1,13 @@
 //! Каталог сцен «экран × состояние» и общий прогон (спека, разделы 3 и 6).
 pub mod lobby;
 pub mod login;
+#[cfg(windows)]
+mod meetings;
 pub mod room;
 pub mod servers;
 pub mod shell;
+#[cfg(windows)]
+mod transcription;
 
 use crate::accept::{no_overlaps, report, text_boxes, text_fits_container, within_viewport};
 use crate::harness::{LOGIN_VIEWPORT, NARROW_VIEWPORT, VIEWPORT, VisualHarness, login_viewport_rect, viewport_rect};
@@ -53,6 +57,10 @@ pub fn inventory() -> Vec<Scene> {
     scenes.extend(lobby::inventory());
     scenes.extend(room::inventory());
     scenes.extend(shell::inventory());
+    #[cfg(windows)]
+    scenes.extend(meetings::inventory());
+    #[cfg(windows)]
+    scenes.extend(transcription::inventory());
     scenes
 }
 
@@ -111,7 +119,15 @@ mod tests {
         sorted.dedup();
         assert_eq!(before, sorted.len(), "дубликаты имён сцен");
         for name in &names {
-            let known = ["login_", "servers_", "lobby_", "room_", "shell_"];
+            let known = [
+                "login_",
+                "servers_",
+                "lobby_",
+                "room_",
+                "shell_",
+                "meetings_",
+                "transcription_",
+            ];
             assert!(
                 known.iter().any(|p| name.starts_with(p)),
                 "сцена `{name}` без префикса экрана"
@@ -141,6 +157,20 @@ mod tests {
     #[test]
     fn visual_servers_scenes_narrow() {
         run_screen_narrow("servers_");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_transcription() {
+        run_screen_narrow("transcription_");
+        run_screen("transcription_");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visual_meetings() {
+        run_screen_narrow("meetings_");
+        run_screen("meetings_");
     }
 
     /// Все сцены экрана лобби.

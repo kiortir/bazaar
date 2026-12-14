@@ -143,6 +143,9 @@ fn shell_user_popover_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
 fn shell_profile_dialog_ui() -> Box<dyn FnMut(&mut egui::Ui) + 'static> {
     let mut chrome = Chrome::default();
     let mut state = Profile::new("Дима".into());
+    // Сцена проверяет вёрстку одного и того же профиля при смене версии пакета.
+    // Подстановку текущей версии проверяет отдельный тест диалога.
+    state.version = "0.1.0";
     Box::new(move |ui| {
         draw_sidebar(ui, &mut chrome);
         let _ = profile::show(ui, &mut state);

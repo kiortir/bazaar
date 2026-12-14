@@ -1,6 +1,9 @@
 //! Тесты HTTP: маршруты, состав участников, ошибки хранилища; `LiveKit` подменяется
 //! заглушкой `RoomGate`.
 
+mod devices;
+mod presence;
+
 use livekit_api::services::{ServerError, ServerErrorCode, ServiceError};
 use livekit_protocol as proto;
 
@@ -32,6 +35,7 @@ const SECOND_ADMIN_ID: &str = "019543c0-0000-7000-8000-000000000003";
 /// Комнаты `LiveKit` подменой: помнит запросы, отдаёт заготовленных участников.
 #[derive(Default)]
 struct FakeGate {
+    instances: Mutex<Vec<gate::Instance>>,
     ensured: AtomicUsize,
     ensure_fails: AtomicBool,
     participants_fail: AtomicBool,
@@ -41,6 +45,11 @@ struct FakeGate {
 }
 
 impl RoomGate for FakeGate {
+    fn instances(&self, _: Vec<String>) -> BoxFut<'static, Result<Vec<gate::Instance>, RoomError>> {
+        let instances = self.instances.lock().unwrap().clone();
+        Box::pin(async move { Ok(instances) })
+    }
+
     fn ensure(&self, room: String) -> BoxFut<'static, Result<(), RoomError>> {
         self.ensured.fetch_add(1, Ordering::SeqCst);
         self.asked.lock().unwrap().push(room);
@@ -67,6 +76,21 @@ impl RoomGate for FakeGate {
 
 /// Приложение с базой в памяти, подменой `LiveKit` и способом входа «пароль».
 fn test_app() -> (Router, Arc<FakeGate>, Arc<SqliteStore>, Arc<LoginLimiter>) {
+    test_app_with_direct(false)
+}
+
+fn test_app_with_direct(direct_transfer: bool) -> (Router, Arc<FakeGate>, Arc<SqliteStore>, Arc<LoginLimiter>) {
+    test_app_with_mode(crate::config::Rollout {
+        history: true,
+        registration: true,
+        claims: true,
+        direct: direct_transfer,
+        workers: direct_transfer,
+        agents: false,
+    })
+}
+
+fn test_app_with_mode(rollout: crate::config::Rollout) -> (Router, Arc<FakeGate>, Arc<SqliteStore>, Arc<LoginLimiter>) {
     let gate = Arc::new(FakeGate::default());
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let cfg = Arc::new(Config {
@@ -76,6 +100,8 @@ fn test_app() -> (Router, Arc<FakeGate>, Arc<SqliteStore>, Arc<LoginLimiter>) {
         livekit_key: "key".to_string(),
         livekit_secret: "secret".to_string(),
         token_ttl_secs: 600,
+        public_url: Some("https://talk.example.com".into()),
+        rollout,
         db: String::new(),
     });
     let limiter = Arc::new(LoginLimiter::new(
@@ -1025,6 +1051,53 @@ async fn failures_slow_down_the_next_attempt_and_success_resets() {
     let (status, _) = login(&app, "anna", PASSWORD).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(limiter.delay("anna"), Duration::ZERO, "успех обнулил счётчик");
+}
+
+#[tokio::test]
+async fn capabilities_default_to_local_recording_even_with_a_coordinator_address() {
+    let (app, _, store, _) = test_app_with_mode(crate::config::Rollout::default());
+    seeded_session(&store, "local", now_unix());
+    let auth = Some("local");
+    let (status, caps) = call(&app, "GET", "/api/v1/capabilities", None, auth).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(caps["features"].as_object().unwrap().values().all(|flag| flag == false));
+    assert_eq!(call(&app, "GET", "/api/me", None, auth).await.1["username"], "anna");
+    for (method, path) in [
+        ("GET", "/api/v1/jobs?device_id=old"),
+        ("GET", "/api/v1/devices"),
+        ("POST", "/api/v1/devices/challenges"),
+        ("GET", "/api/v1/servers/team/workers"),
+        ("GET", "/api/v1/meetings"),
+    ] {
+        assert_eq!(
+            call(&app, method, path, None, auth).await.0,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn capabilities_require_a_session_and_do_not_enable_optional_integrations() {
+    let (app, _, store, _) = test_app();
+    let path = "/api/v1/capabilities";
+    let (status, error) = call(&app, "GET", path, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(error["code"], "unauthorized");
+    assert!(error["retry_after_ms"].is_null());
+    assert!(error["request_id"].is_string());
+    assert!(error.get("detail").is_none());
+    seeded_session(&store, "capabilities", now_unix());
+    let (status, body) = call(&app, "GET", path, None, Some("capabilities")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["api_version"], 1);
+    assert_eq!(body["features"]["transcription"], true);
+    assert_eq!(body["features"]["agents"], false);
+    assert_eq!(body["features"]["direct_transfer"], false);
+    assert_eq!(body["limits"]["block_bytes"], 1_048_576);
+    let (status, me) = call(&app, "GET", "/api/me", None, Some("capabilities")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["username"], "anna");
 }
 
 #[tokio::test]
