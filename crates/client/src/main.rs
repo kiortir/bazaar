@@ -5,6 +5,23 @@
 //! Тонкий запуск (conventions.md §8): logger, окно, `App` из фасада `lib.rs`.
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp")) {
+        // У адаптера отдельный режим без окна, журналирования и запуска звонка.
+        if let Some(dir) = dirs::data_local_dir() {
+            let id = std::env::args_os()
+                .nth(2)
+                .and_then(|s| s.into_string().ok())
+                .unwrap_or_default();
+            let _ = kiotalk_client::meetings::agents::mcp::run(
+                &dir.join(kiotalk_core::APP_NAME),
+                &id,
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            );
+        }
+        return Ok(());
+    }
     env_logger::init();
     let options = eframe::NativeOptions {
         // Вход всегда открывается на «Ваших серверах»: окно 760×600 и уменьшать его нельзя;

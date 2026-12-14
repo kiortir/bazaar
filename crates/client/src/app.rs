@@ -22,7 +22,11 @@ use crate::ui::toasts::Toasts;
 use crate::update::{self, UpdateUi};
 
 pub(crate) mod actions;
+#[cfg(windows)]
+mod devices;
 pub(crate) mod events;
+#[cfg(windows)]
+mod recognition;
 pub(crate) mod window;
 
 #[cfg(test)]
@@ -218,6 +222,10 @@ pub struct App {
     account: Option<Account>,
     /// Открыт диалог «Профиль» (Р15): живёт поверх любого экрана, как вопрос о выходе.
     profile: Option<Profile>,
+    #[cfg(windows)]
+    devices: devices::State,
+    #[cfg(windows)]
+    recognition: Option<recognition::Setup>,
     /// Окно смены пароля (Р15, OW-24): `Changing` — запрос в полёте, `Relogining` —
     /// авто-перелогин. Живёт в `App`, а не в открытом диалоге, — окно не «теряется»,
     /// если диалог закрыли, не дожидаясь ответа.
@@ -287,6 +295,12 @@ impl App {
             .enable_all()
             .build()
             .expect("не удалось запустить tokio");
+        #[cfg(windows)]
+        rt.spawn_blocking(|| {
+            if let Some(dir) = dirs::data_local_dir() {
+                let _ = crate::transfer::payload::cleanup(&dir.join(APP_NAME));
+            }
+        });
         let (tx, rx) = mpsc::unbounded_channel();
         let (api_tx, api_rx) = mpsc::unbounded_channel();
 
@@ -309,6 +323,10 @@ impl App {
             settings_path,
             account: None,
             profile: None,
+            #[cfg(windows)]
+            devices: devices::State::default(),
+            #[cfg(windows)]
+            recognition: None,
             password_window: PasswordWindow::None,
             pending: None,
             leave_ask: None,
@@ -337,6 +355,8 @@ impl App {
             app.toasts.push(error);
         }
         app.spawn_update_check();
+        #[cfg(windows)]
+        app.rt().spawn_blocking(crate::recognition::catalog::install::recover);
         app.launch();
         app
     }
@@ -611,6 +631,8 @@ fn disable_sdk_audio_processing(audio: &livekit::prelude::PlatformAudio) {
 
 impl Drop for App {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.reset_devices();
         // Встреча, зависшая в синхронном вызове ADM (инцидент 2026-11-27), иначе держит
         // выключение runtime вечно — процесс не завершается после закрытия окна. Даём
         // задачам срок на предсказуемый конец (conventions.md §13), остальных бросаем:

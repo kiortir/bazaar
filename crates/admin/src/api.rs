@@ -6,6 +6,8 @@ use crate::error::AdminError;
 use crate::transport::{Request, Response, Transport};
 use serde_json::Value;
 
+mod workers;
+
 /// Клиент под учёткой администратора: stateless, на команду — один цикл
 /// «вход → операция → выход» (спека У3, раздел 3).
 pub struct AdminApi {
@@ -173,7 +175,12 @@ impl AdminApi {
     fn refusal(answer: &Response, had_session: bool) -> AdminError {
         let value: Value = serde_json::from_str(&answer.body).unwrap_or(Value::Null);
         let detail = value["detail"].as_str().unwrap_or_default().to_string();
-        match value["error"].as_str().unwrap_or_default() {
+        match value["error"]
+            .as_str()
+            .or_else(|| value["code"].as_str())
+            .unwrap_or_default()
+        {
+            "conflict" => AdminError::Invalid("Назначение изменилось. Обновите список компьютеров.".into()),
             "unauthorized" if had_session => AdminError::SessionInvalid,
             "unauthorized" => AdminError::BadCredentials,
             "forbidden" => AdminError::Forbidden,

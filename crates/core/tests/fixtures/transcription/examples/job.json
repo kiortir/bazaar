@@ -1,0 +1,16 @@
+{
+  "meeting_id": "meeting-1",
+  "revision": 1,
+  "input_hash": "5c4da5e1ed02215a8d013a79c78f783954fe66607f9fd9eb8484455b93aca9e4",
+  "job_id": "job-1",
+  "fence": 2,
+  "device_id": "pc-b",
+  "server_id": "team-a",
+  "recording_id": "recording-1",
+  "state": "assigned",
+  "lease_until_ms": 1797152471000,
+  "source_device_ids": [
+    "pc-a"
+  ],
+  "bytes": 180000
+}

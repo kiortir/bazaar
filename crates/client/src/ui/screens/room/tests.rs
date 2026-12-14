@@ -432,6 +432,35 @@ fn new_choice_resets_the_screen_and_keeps_the_name() {
 
 // ---- состояния 5.5 без окна ----
 
+#[test]
+fn recording_policy_is_visible_before_start_and_to_a_late_participant() {
+    let ctx = egui::Context::default();
+    let mut state = room();
+    let (_, drawn, _) = show_offscreen(&ctx, &mut state);
+    assert!(!text(&drawn, SHARED_RECORDING));
+    state.shared_recording = true;
+    state.recognition_paused = true;
+    let (_, drawn, _) = show_offscreen(&ctx, &mut state);
+    assert!(text(&drawn, REGISTRATION_ONLY));
+    assert!(!text(&drawn, SHARED_RECORDING));
+    state.recognition_paused = false;
+    let (_, drawn, _) = show_offscreen(&ctx, &mut state);
+    assert!(text(&drawn, SHARED_RECORDING));
+    state.recorders = vec!["Анна".to_string()];
+    let (_, drawn, _) = show_offscreen(&ctx, &mut state);
+    assert!(text(&drawn, SHARED_RECORDING));
+    assert!(text(&drawn, "Запись ведёт Анна"));
+    state.policy_unknown = true;
+    let (_, drawn, _) = show_offscreen(&ctx, &mut state);
+    assert!(text(&drawn, UNKNOWN_POLICY));
+    state.policy_unknown = false;
+    state.helpers.push("Вера · 123456789abc".into());
+    let (_, drawn, _) = show_offscreen(&ctx, &mut state);
+    assert!(text(&drawn, EXTERNAL_RECORDING));
+    assert!(text(&drawn, &format!("{HELPERS} (1)")));
+    assert!(!text(&drawn, SHARED_RECORDING));
+}
+
 /// `#room`: комната без показа.
 #[test]
 fn room_shows_tiles_header_dock_and_the_people_panel() {

@@ -16,7 +16,11 @@
 pub mod api;
 pub mod app;
 pub mod audio;
+pub mod meetings;
+#[cfg(windows)]
+pub mod recognition;
 pub mod session;
 pub mod share;
+pub mod transfer;
 pub mod ui;
 pub mod update;

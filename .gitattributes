@@ -3,3 +3,5 @@
 # Скрипты хуков — только LF: sh не переносит CRLF в shebang.
 .githooks/** text eol=lf
 *.sh text eol=lf
+# Vite удаляет script из шаблона при сборке. На CRLF оставляет лишний CR.
+crates/link-service/admin-ui/index.html text eol=lf

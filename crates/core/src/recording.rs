@@ -2,7 +2,11 @@
 //! (`manifest`); свободное место и папка записи — `folder`.
 
 pub mod folder;
+pub mod legacy;
+pub mod local;
 pub mod manifest;
+pub mod original;
+pub mod seal;
 pub mod wav;
 
 use std::{
@@ -12,9 +16,10 @@ use std::{
 };
 
 use crate::files::{overwrite_in_place, replace_file};
-use crate::recording::folder::{check_free_space, free_space, fresh_folder, safe_file_name};
+use crate::recording::folder::{check_free_space, free_space, fresh_folder};
 use crate::recording::manifest::{AudioFormat, InterruptReason, Manifest, Participant, Status, manifest_text, rfc3339};
-use crate::recording::wav::{Track, WavFile};
+use crate::recording::wav::{Track, WavFile, samples_in};
+use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
@@ -72,19 +77,22 @@ impl Recording {
         let free = free_space(parent).map_err(|error| RecordingError::Folder(parent.to_path_buf(), error))?;
         check_free_space(free)?;
         let folder = fresh_folder(parent, title, started_at)?;
-        fs::create_dir_all(&folder).map_err(|error| RecordingError::Folder(folder.clone(), error))?;
+        fs::create_dir_all(parent).map_err(|error| RecordingError::Folder(parent.to_path_buf(), error))?;
+        fs::create_dir(&folder).map_err(|error| RecordingError::Folder(folder.clone(), error))?;
         let recording = Self {
             folder,
             started_at,
             manifest: Manifest {
-                format_version: 1,
+                format_version: 2,
+                recording_id: Uuid::now_v7().to_string(),
+                duration_ms: 0,
                 room: room.to_string(),
                 status: Status::Recording,
                 interrupted_reason: None,
                 started_at: rfc3339(started_at),
                 ended_at: None,
                 audio: AudioFormat {
-                    format: "wav",
+                    format: "wav".to_string(),
                     sample_rate: SAMPLE_RATE,
                     channels: 1,
                     bits: 16,
@@ -119,7 +127,8 @@ impl Recording {
         if self.live_index(identity).is_some() {
             return Ok(());
         }
-        let file = format!("{:02}_{}.wav", self.tracks.len() + 1, safe_file_name(name));
+        // Имя файла v2 ограничено ASCII. Отображаемое имя хранится только в манифесте.
+        let file = format!("{:02}_track.wav", self.tracks.len() + 1);
         let path = self.folder.join(&file);
         let wav = WavFile::create(&path).map_err(|error| RecordingError::File(path.clone(), error))?;
         self.tracks.push(Track {
@@ -129,8 +138,11 @@ impl Recording {
             wav: Some(wav),
         });
         self.manifest.participants.push(Participant {
+            track_id: Uuid::now_v7().to_string(),
+            offset_samples: samples_in(now),
+            sample_count: 0,
             file,
-            name: name.to_string(),
+            name: if name.trim().is_empty() { identity } else { name }.to_string(),
             identity: identity.to_string(),
             joined_at: rfc3339(self.started_at + now),
             left_at: None,
@@ -152,7 +164,7 @@ impl Recording {
         // прервётся, а выход участника останется отмеченным.
         self.manifest.participants[index].left_at = Some(rfc3339(self.started_at + now));
         // Файл заканчивается моментом выхода: кадры, пришедшие позже, в него не попадают.
-        self.tracks[index].close(now, true)?;
+        self.manifest.participants[index].sample_count = self.tracks[index].close(now, true)?;
         self.write_manifest()
     }
 
@@ -171,6 +183,10 @@ impl Recording {
         let Some(index) = self.live_index(identity) else {
             return Ok(());
         };
+        // Последний кадр прежней подписки мог задержаться до повторного входа.
+        if now < self.tracks[index].joined {
+            return Ok(());
+        }
         self.tracks[index].catch_up(now)?;
         let track = &mut self.tracks[index];
         #[expect(
@@ -215,11 +231,22 @@ impl Recording {
         status: Status,
         reason: Option<InterruptReason>,
     ) -> Result<(), RecordingError> {
-        let tracks = self.close_tracks(|track| track.close(now, false));
+        let tracks = self.close_tracks(now, |track| track.close(now, false));
         self.manifest.status = status;
         self.manifest.interrupted_reason = reason;
-        self.manifest.ended_at = Some(rfc3339(self.started_at + now));
-        self.write_manifest().and(tracks)
+        if let Err(error) = tracks {
+            self.manifest.status = Status::Interrupted;
+            self.manifest.interrupted_reason = Some(match &error {
+                RecordingError::File(_, cause) => InterruptReason::of(cause),
+                _ => InterruptReason::WriteError,
+            });
+            self.write_manifest()?;
+            return Err(error);
+        }
+        if status != Status::Complete || reason.is_some() {
+            return self.write_manifest();
+        }
+        seal::finish(&self.folder, &self.manifest)
     }
 
     /// Закрывает запись после ошибки. Тишина в конец не дописывается, а манифест
@@ -230,10 +257,9 @@ impl Recording {
     /// Дорожку не закрыть, манифест не сериализовать или не перезаписать на месте —
     /// `RecordingError::File`.
     pub fn interrupt(mut self, now: Duration, reason: InterruptReason) -> Result<(), RecordingError> {
-        let tracks = self.close_tracks(Track::close_short);
+        let tracks = self.close_tracks(now, Track::close_short);
         self.manifest.status = Status::Interrupted;
         self.manifest.interrupted_reason = Some(reason);
-        self.manifest.ended_at = Some(rfc3339(self.started_at + now));
         let path = self.manifest_path();
         let text = manifest_text(&self.manifest).map_err(|error| RecordingError::File(path.clone(), error))?;
         overwrite_in_place(&path, &text)
@@ -259,20 +285,39 @@ impl Recording {
     }
 
     /// Закрывает все живые дорожки; возвращается первая ошибка, остальные не мешают закрыть файлы.
-    fn close_tracks(&mut self, close: impl Fn(&mut Track) -> Result<(), RecordingError>) -> Result<(), RecordingError> {
+    fn close_tracks(
+        &mut self,
+        now: Duration,
+        close: impl Fn(&mut Track) -> Result<u64, RecordingError>,
+    ) -> Result<(), RecordingError> {
         let mut first_error = None;
-        for track in &mut self.tracks {
-            first_error = first_error.or(close(track).err());
+        let mut end = samples_in(now);
+        let stopped = rfc3339(self.started_at + now);
+        for (track, participant) in self.tracks.iter_mut().zip(&mut self.manifest.participants) {
+            if track.wav.is_some() {
+                participant.left_at = Some(stopped.clone());
+                match close(track) {
+                    Ok(count) => participant.sample_count = count,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            // Последний полный кадр иногда опережает кнопку остановки. Он остаётся в файле.
+            end = end.max(participant.offset_samples.saturating_add(participant.sample_count));
         }
+        self.manifest.duration_ms = end.div_ceil(u64::from(SAMPLE_RATE) / 1000);
+        self.manifest.ended_at = Some(stopped);
         first_error.map_or(Ok(()), Err)
     }
 
     fn refresh(&mut self) -> Result<(), RecordingError> {
-        for track in &mut self.tracks {
+        for (track, participant) in self.tracks.iter_mut().zip(&mut self.manifest.participants) {
             let Some(wav) = &mut track.wav else {
                 continue;
             };
             let result = wav.update_header();
+            participant.sample_count = wav.samples;
             result.map_err(|error| track.fail(error))?;
         }
         self.write_manifest()

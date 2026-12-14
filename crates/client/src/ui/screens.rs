@@ -2,10 +2,18 @@
 //! (`lobby`), комната (`room`) и общий каркас окна (`shell`).
 
 // Экраны на фасаде: визуальная приёмка в `tests/` собирает их состояния.
+#[cfg(windows)]
+pub(crate) mod devices;
 pub mod leave_ask;
 pub mod lobby;
 pub mod login;
+#[cfg(windows)]
+pub mod meetings;
 pub mod profile;
+#[cfg(windows)]
+pub(crate) mod queue;
+#[cfg(windows)]
+pub(crate) mod recognition;
 pub mod room;
 pub mod servers;
 pub mod shell;

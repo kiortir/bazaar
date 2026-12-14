@@ -26,14 +26,24 @@ pub struct Parts {
 ///
 /// Возвращает текст ошибки от `Config::from_lookup` или `serve::start`.
 pub async fn start(parts: Parts) -> Result<Running, String> {
-    let cfg = kiotalk_link_service::config::Config::from_lookup(|name| match name {
+    kiotalk_link_service::serve::start(config(&parts)?).await
+}
+
+pub(crate) fn config(parts: &Parts) -> Result<kiotalk_link_service::config::Config, String> {
+    kiotalk_link_service::config::Config::from_lookup(|name| match name {
         "KIOTALK_LISTEN" => Some(format!("127.0.0.1:{}", parts.listen_port)),
+        "KIOTALK_COORDINATOR_URL" => Some(format!("http://127.0.0.1:{}", parts.listen_port)),
+        "KIOTALK_HISTORY_READ"
+        | "KIOTALK_RECORDING_REGISTRATION"
+        | "KIOTALK_RECOGNITION_CLAIMS"
+        | "KIOTALK_DIRECT_TRANSFER"
+        | "KIOTALK_TEAM_WORKERS"
+        | "KIOTALK_LOCAL_INTEGRATIONS" => Some("1".into()),
         "KIOTALK_LIVEKIT_URL" => Some(format!("ws://127.0.0.1:{}", parts.livekit_port)),
         "KIOTALK_LIVEKIT_API" => Some(format!("http://127.0.0.1:{}", parts.livekit_port)),
         "KIOTALK_LIVEKIT_KEY" => Some(LIVEKIT_KEY.to_string()),
         "KIOTALK_LIVEKIT_SECRET" => Some(LIVEKIT_SECRET.to_string()),
         "KIOTALK_DB" => Some(parts.db.display().to_string()),
         _ => None,
-    })?;
-    kiotalk_link_service::serve::start(cfg).await
+    })
 }

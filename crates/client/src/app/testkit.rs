@@ -10,7 +10,7 @@ use super::*;
 use crate::api::{Account, Member, RoomInfo, RoomMember, ServerBrief, ServerInfo};
 use crate::session::ParticipantRow;
 use crate::ui::screens::login::Login;
-use crate::ui::screens::servers::{Servers, ServersAction};
+use crate::ui::screens::servers::ServersAction;
 
 pub(super) static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -111,6 +111,10 @@ pub(super) fn app() -> App {
         settings_path: settings_path(),
         account: None,
         profile: None,
+        #[cfg(windows)]
+        devices: devices::State::default(),
+        #[cfg(windows)]
+        recognition: None,
         password_window: PasswordWindow::None,
         pending: None,
         leave_ask: None,
@@ -180,19 +184,12 @@ pub(super) fn app_in_lobby() -> App {
     app
 }
 
-/// Приложение в лобби «Штаба» без задач в очереди runtime: вход и список инъекцией,
-/// как в `signed_in`, но `launch` не звался — фоновой проверки `/api/me` нет. Нужен
-/// тестам, которые прогоняют runtime (`block_on`) ради ответа покидания или фонового
-/// logout: иначе устаревшая проверка запуска ушла бы настоящим запросом на сервис.
+/// Ответы на вход и открытие сервера уже подставлены. Перед `block_on` сбрасываем
+/// все оставшиеся задачи фикстуры, иначе настоящий поздний ответ на запрос списка
+/// серверов может затереть результат проверяемого перехода.
 pub(super) fn lobby_without_pending_requests() -> App {
-    let mut app = app();
-    app.settings.service_url = SERVICE.into();
-    app.settings.session_token = TOKEN.into();
-    app.screen = Screen::Servers(Servers::default());
-    let _ = app.api_tx.send(ApiOutcome::Me(Ok(account())));
-    let _ = app.api_tx.send(ApiOutcome::Servers(Ok(vec![shtab()])));
-    app.pump_events();
-    open_server(&mut app, &shtab());
+    let mut app = app_in_lobby();
+    app.rt = Some(tokio::runtime::Builder::new_current_thread().build().unwrap());
     app
 }
 

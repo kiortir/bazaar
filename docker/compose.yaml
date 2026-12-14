@@ -9,13 +9,20 @@ services:
 
   link:
     build:
-      context: ../..
+      context: ..
       dockerfile: docker/Dockerfile.link-service
     network_mode: host
     restart: unless-stopped
     environment:
       RUST_LOG: info
       KIOTALK_LISTEN: 0.0.0.0:8080
+      KIOTALK_COORDINATOR_URL: ${KIOTALK_COORDINATOR_URL:-http://127.0.0.1:8080}
+      KIOTALK_HISTORY_READ: ${KIOTALK_HISTORY_READ:-0}
+      KIOTALK_RECORDING_REGISTRATION: ${KIOTALK_RECORDING_REGISTRATION:-0}
+      KIOTALK_RECOGNITION_CLAIMS: ${KIOTALK_RECOGNITION_CLAIMS:-0}
+      KIOTALK_DIRECT_TRANSFER: ${KIOTALK_DIRECT_TRANSFER:-0}
+      KIOTALK_TEAM_WORKERS: ${KIOTALK_TEAM_WORKERS:-0}
+      KIOTALK_LOCAL_INTEGRATIONS: ${KIOTALK_LOCAL_INTEGRATIONS:-0}
       KIOTALK_LIVEKIT_URL: ${KIOTALK_LIVEKIT_URL:-ws://127.0.0.1:7880}
       KIOTALK_LIVEKIT_API: http://127.0.0.1:7880
       KIOTALK_LIVEKIT_KEY: devkey

@@ -1,0 +1,15 @@
+{
+  "protocol": 1,
+  "request_id": "request-2",
+  "track_id": "track-b",
+  "type": "result",
+  "language": "ru",
+  "parts": 0,
+  "segments": [
+    {
+      "start_ms": 200,
+      "end_ms": 1500,
+      "text": "Да, я здесь."
+    }
+  ]
+}

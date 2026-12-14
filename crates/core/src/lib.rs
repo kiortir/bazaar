@@ -12,6 +12,7 @@ pub mod files;
 pub mod recording;
 pub mod screen;
 pub mod settings;
+pub mod transcript;
 
 #[cfg(test)]
 mod tests {

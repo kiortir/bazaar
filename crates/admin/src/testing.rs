@@ -4,8 +4,8 @@
 use crate::api::AdminApi;
 use crate::transport::RouterTransport;
 use kiotalk_link_service::auth::{LoginLimiter, PasswordIdentity, hash_password};
-use kiotalk_link_service::config::Config;
-use kiotalk_link_service::http::gate::{BoxFut, RoomError, RoomGate};
+use kiotalk_link_service::config::{Config, Rollout};
+use kiotalk_link_service::http::gate::{BoxFut, Instance, RoomError, RoomGate};
 use kiotalk_link_service::http::{AppState, router};
 use kiotalk_link_service::sqlite::SqliteStore;
 use kiotalk_link_service::store::{Store, StoredAccount};
@@ -19,6 +19,10 @@ pub(crate) const MEMBER_ID: &str = "019543c0-0000-7000-8000-000000000002";
 struct NoGate;
 
 impl RoomGate for NoGate {
+    fn instances(&self, _: Vec<String>) -> BoxFut<'static, Result<Vec<Instance>, RoomError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn ensure(&self, _room: String) -> BoxFut<'static, Result<(), RoomError>> {
         Box::pin(async { Err(RoomError("комнаты не ожидаются".to_string())) })
     }
@@ -53,6 +57,8 @@ pub(crate) fn test_service() -> (axum::Router, Arc<SqliteStore>, &'static str) {
         livekit_key: String::new(),
         livekit_secret: String::new(),
         token_ttl_secs: 600,
+        public_url: None,
+        rollout: Rollout::default(),
         db: String::new(),
     });
     let app = router(AppState {

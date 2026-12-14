@@ -98,7 +98,15 @@ pub enum StoreError {
     Storage(String),
 }
 
-pub trait Store: Send + Sync {
+pub trait Store:
+    Send
+    + Sync
+    + crate::devices::DeviceStore
+    + crate::presence::PresenceStore
+    + crate::workers::WorkerStore
+    + crate::inputs::InputStore
+    + crate::jobs::JobStore
+{
     /// Сервер с комнатами по идентификатору. `None` — сервера нет.
     ///
     /// # Errors
@@ -227,6 +235,14 @@ pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |passed| passed.as_secs())
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

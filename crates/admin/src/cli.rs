@@ -21,6 +21,18 @@ pub struct Cli {
 /// Команды инструмента (спека У3, раздел 6).
 #[derive(Subcommand)]
 pub enum CliCommand {
+    /// Создать и проверить копию базы без миграции и перезаписи файлов
+    Backup {
+        /// Исходная база
+        #[arg(long)]
+        db: PathBuf,
+        /// Новый файл в закрытом каталоге
+        #[arg(long)]
+        output: PathBuf,
+        /// Версия схемы и количество строк по таблицам в JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Создать администратора у базы (сервис может не работать)
     CreateAdmin(LocalCreate),
     /// Сбросить пароль логина у базы и отозвать его сессии
@@ -41,6 +53,53 @@ pub enum CliCommand {
     ListServers(ApiArgs),
     /// Состав сервера по API
     ListMembers(MemberList),
+    /// Подтверждённые компьютеры участников и состояния назначений
+    ListWorkers(MemberList),
+    /// Предложить владельцу компьютера обрабатывать записи команды
+    AssignWorker(WorkerArgs),
+    /// Отозвать конкретное назначение и прекратить работу по нему
+    RevokeWorker(WorkerArgs),
+}
+
+#[derive(Args)]
+pub struct WorkerArgs {
+    #[command(flatten)]
+    pub api: ApiArgs,
+    #[arg(long, allow_hyphen_values = true)]
+    pub server: String,
+    /// Идентификатор учётной записи из list-workers
+    #[arg(long)]
+    pub account: String,
+    /// Идентификатор компьютера из list-workers
+    #[arg(long)]
+    pub device: String,
+    /// Номер назначения из list-workers, для нового компьютера 0
+    #[arg(long)]
+    pub generation: u32,
+}
+
+impl WorkerArgs {
+    fn apply(&self, api: &mut AdminApi, enable: bool) -> Result<Option<String>, AdminError> {
+        let changed = api.set_worker(&self.server, &self.account, &self.device, self.generation, enable)?;
+        Ok(Some(text(self.api.json, &changed, worker_line(&changed))))
+    }
+}
+
+fn worker_line(value: &serde_json::Value) -> String {
+    let status = match value["status"].as_str() {
+        Some("active") => "разрешено",
+        Some("paused") => "на паузе",
+        Some("pending") => "ждём согласия",
+        Some("unassigned") => "не назначен",
+        _ => "?",
+    };
+    format!(
+        "{} · {} · {} · №{} · {status}",
+        value["username"].as_str().unwrap_or("?"),
+        value["account_id"].as_str().unwrap_or("?"),
+        value["device_id"].as_str().unwrap_or("?"),
+        value["generation"]
+    )
 }
 
 /// Общие флаги работы по API.
@@ -105,7 +164,7 @@ pub struct MemberAdd {
     #[command(flatten)]
     pub api: ApiArgs,
     /// Идентификатор сервера
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub server: String,
     /// Логин участника
     #[arg(long)]
@@ -118,7 +177,7 @@ pub struct MemberRemove {
     #[command(flatten)]
     pub api: ApiArgs,
     /// Идентификатор сервера
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub server: String,
     /// Логин участника
     #[arg(long)]
@@ -131,7 +190,7 @@ pub struct MemberList {
     #[command(flatten)]
     pub api: ApiArgs,
     /// Идентификатор сервера
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub server: String,
 }
 
@@ -198,6 +257,18 @@ fn text(json: bool, value: &serde_json::Value, human: String) -> String {
     if json { value.to_string() } else { human }
 }
 
+fn backup(db: &std::path::Path, output: &std::path::Path, json: bool) -> Result<Option<String>, AdminError> {
+    let report = kiotalk_link_service::sqlite::backup::create(db, output)
+        .map_err(|error| AdminError::Invalid(format!("Копия не создана. {error}")))?;
+    let human = format!(
+        "Копия проверена. Версия схемы {}. Таблиц {}. Всего строк {}.",
+        report.version,
+        report.rows.len(),
+        report.rows.values().sum::<i64>()
+    );
+    Ok(Some(text(json, &serde_json::json!(report), human)))
+}
+
 /// Выполнить команду; строка — что печатать, `None` — тишина.
 ///
 /// Локальные команды работают с базой напрямую; API-команды входят под
@@ -209,6 +280,7 @@ fn text(json: bool, value: &serde_json::Value, human: String) -> String {
 /// отказ сервиса или недоступная сеть.
 pub fn dispatch(cli: &Cli, remote: &dyn Fn(&str) -> Box<dyn Transport>) -> Result<Option<String>, AdminError> {
     match &cli.command {
+        CliCommand::Backup { db, output, json } => backup(db, output, *json),
         CliCommand::CreateAdmin(args) => {
             let account = local::create_admin(
                 &args.db,
@@ -278,6 +350,13 @@ pub fn dispatch(cli: &Cli, remote: &dyn Fn(&str) -> Box<dyn Transport>) -> Resul
                     entry["name"].as_str().unwrap_or("?")
                 )
             })))
+        }),
+        CliCommand::ListWorkers(args) => with_session(&args.api, remote, |api| {
+            let list = api.list_workers(&args.server)?;
+            Ok(Some(text_or_lines(args.api.json, &list, &list["items"], worker_line)))
+        }),
+        CliCommand::AssignWorker(args) | CliCommand::RevokeWorker(args) => with_session(&args.api, remote, |api| {
+            args.apply(api, matches!(cli.command, CliCommand::AssignWorker(_)))
         }),
         CliCommand::ListMembers(args) => with_session(&args.api, remote, |api| {
             let listed = api.list_members(&args.server)?;
@@ -358,6 +437,37 @@ mod tests {
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+    #[test]
+    fn base64url_server_id_can_start_with_a_hyphen() {
+        for command in [
+            "list-members",
+            "add-member",
+            "remove-member",
+            "list-workers",
+            "assign-worker",
+            "revoke-worker",
+        ] {
+            let mut args = vec![
+                "kiotalk-admin",
+                command,
+                "--url",
+                "http://unused",
+                "--login",
+                "root",
+                "--server",
+                "-f0_Bar236H9",
+            ];
+            match command {
+                "add-member" | "remove-member" => args.extend(["--username", "anna"]),
+                "assign-worker" | "revoke-worker" => {
+                    args.extend(["--account", "a", "--device", "pc", "--generation", "1"]);
+                }
+                _ => {}
+            }
+            Cli::try_parse_from(args).unwrap();
+        }
+    }
+
     /// Свой файл базы на тест: тесты идут параллельно. К pid и счётчику —
     /// наносекунды: pid в Windows переиспользуется, а файл от убитого процесса
     /// (отмена по fail-fast, сбой сборки) может остаться в temp — совпадение
@@ -413,6 +523,33 @@ mod tests {
         };
         store.create_session(&session).unwrap();
         session.token_hash
+    }
+
+    #[test]
+    fn backup_preserves_the_seeded_account_and_never_overwrites_a_file() {
+        let db = temp_path();
+        let copy = temp_path();
+        seeded_session(&db);
+        let backup = || {
+            run_args(&[
+                "backup",
+                "--db",
+                db.to_str().unwrap(),
+                "--output",
+                copy.to_str().unwrap(),
+                "--json",
+            ])
+        };
+        assert_eq!(backup(), 0);
+        assert_eq!(
+            open(&copy).account_by_username("boris").unwrap().unwrap().display_name,
+            "Борис"
+        );
+        std::fs::write(&copy, b"keep").unwrap();
+        assert_eq!(backup(), 1);
+        assert_eq!(std::fs::read(&copy).unwrap(), b"keep");
+        remove_file_wait(&db);
+        remove_file_wait(&copy);
     }
 
     #[test]

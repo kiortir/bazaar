@@ -28,6 +28,7 @@ import {
   USERNAME_FIELD,
 } from '../messages'
 import { isValidLogin } from '../validate'
+import Workers from './Workers.vue'
 
 const props = defineProps<{ token: string; serverId: string }>()
 const emit = defineEmits<{ (event: 'back'): void }>()
@@ -132,5 +133,6 @@ onMounted(() => {
       <Button :label="ADD_MEMBER_BUTTON" type="submit" />
     </form>
     <p class="message">{{ addError }}</p>
+    <Workers :token="token" :server="serverId" :members="view.members" />
   </template>
 </template>

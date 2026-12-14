@@ -224,7 +224,12 @@ impl eframe::App for App {
             Screen::Servers(state) => {
                 // Строка пользователя внизу — по учётной записи; пока её нет
                 // (молчаливая проверка запуска), строки нет (Р8).
-                servers_actions = crate::ui::screens::servers::show(ui, state, self.account.as_ref());
+                #[cfg(windows)]
+                let history = self.devices.can_sync();
+                #[cfg(not(windows))]
+                let history = false;
+                servers_actions =
+                    crate::ui::screens::servers::show_with_history(ui, state, self.account.as_ref(), history);
             }
             Screen::Server(state) => {
                 // Учётная запись есть всегда, пока открыт сервер: без входа сервер не
@@ -258,6 +263,8 @@ impl eframe::App for App {
         for action in room_actions {
             if let RoomAction::StartRecording = action {
                 if let Some(parent) = pick_recording_folder(frame) {
+                    #[cfg(windows)]
+                    self.devices.freeze_policy();
                     self.send_command(SessionCommand::StartRecording { parent });
                 }
             } else {
@@ -279,8 +286,14 @@ impl eframe::App for App {
             self.answer_pending(matches!(action, LeaveAskAction::Confirm));
         }
         // Диалог «Профиль» — поверх любого экрана (Р15), как вопрос о выходе.
-        if let Some(profile) = self.profile.as_mut() {
-            profile_actions = crate::ui::screens::profile::show(ui, profile);
+        #[cfg(windows)]
+        let devices_open = self.show_meetings(ui, frame) || self.show_recognition(ui) || self.show_devices(ui);
+        #[cfg(not(windows))]
+        let devices_open = false;
+        if !devices_open {
+            if let Some(profile) = self.profile.as_mut() {
+                profile_actions = crate::ui::screens::profile::show(ui, profile);
+            }
         }
         for action in profile_actions {
             self.handle_profile_action(action);

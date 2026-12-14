@@ -27,9 +27,7 @@ use crate::session::participants::{
 };
 use crate::session::reconcile::{ParticipantSnapshot, reconcile};
 use crate::session::recorder::Recorder;
-use crate::session::recording::{
-    Announcer, interruption_is_current, interruption_notice, recording_stopped_notice, stop_recording,
-};
+use crate::session::recording::{Announcer, interruption_is_current, interruption_notice, stop_recording};
 use crate::session::screens::{frames_stalled, local_shares_screen, stop_share, sync_subscriptions};
 use crate::session::stats::{INTERVAL, Journal};
 use crate::share::capture::{self, NOT_CONNECTED, ScreenShare};
@@ -39,8 +37,8 @@ use crate::share::view::{PreviewSink, Viewer, Watch};
 use super::{
     ANNOUNCE, ANNOUNCE_FLUSH, AUDIO_UNAVAILABLE, CHOICE_GRACE, CLOSE_TIMEOUT, CONNECTION_CONNECTED, CONNECTION_LOST,
     CURSOR_REPAINT, DEVICES_REFRESH, DUPLICATE_IDENTITY_NOTICE, Device, JoinParams, LEVEL_TICK, ParticipantRow,
-    RECORD_STOP_TIMEOUT, RecordingState, SHARE_STOP_TIMEOUT, SOURCE_GONE_NOTICE, SOURCES_TIMEOUT,
-    SOURCES_TIMEOUT_NOTICE, SessionCommand, SessionSink, Sharing, Target, UiEvent, WATCH_STALL, WarmMic,
+    RecordingState, SHARE_STOP_TIMEOUT, SOURCE_GONE_NOTICE, SOURCES_TIMEOUT, SOURCES_TIMEOUT_NOTICE, SessionCommand,
+    SessionSink, Sharing, Target, UiEvent, WATCH_STALL, WarmMic,
 };
 
 /// Так часто список участников сверяется со снимком комнаты: расхождение с истиной живёт
@@ -510,6 +508,11 @@ pub(crate) async fn run(
         () => {
             let present = snapshot_present(&room);
             let removed = reconcile(&mut remote_rows, &present);
+            if let Some(recording) = &mut recording {
+                for participant in room.remote_participants().values() {
+                    recording.present(participant);
+                }
+            }
             for identity in removed {
                 // Показывающий ушёл: приём сбрасывается, выбор и последний кадр остаются.
                 if watch.identity() == Some(identity.as_str()) {
@@ -576,10 +579,15 @@ pub(crate) async fn run(
                         send_participants!();
                     }
                     RoomEvent::ParticipantConnected(participant) => {
+                        // Поздний участник получает предупреждение сразу, повтор по таймеру
+                        // останется страховкой, если канал данных ещё не открылся.
+                        if recording.is_some() {
+                            announcer.announce(Signal::Started);
+                        }
                         let identity = participant.identity().to_string();
                         upsert_row(&mut remote_rows, &identity, &participant.name());
                         if let Some(recording) = &mut recording {
-                            recording.joined(&identity, &participant.name());
+                            recording.present(&participant);
                         }
                         send_participants!();
                     }
@@ -898,7 +906,7 @@ pub(crate) async fn run(
                     SessionCommand::SelectOutput(id) => start_output_switch!(id),
                     SessionCommand::StartRecording { parent } => {
                         if recording.is_none() {
-                            match Recorder::start(&room, &remote_rows, &parent, &target.server_name, interrupted_tx.clone()) {
+                            match Recorder::start(&room, &remote_rows, &parent, target, interrupted_tx.clone()) {
                                 Ok(recorder) => {
                                     announcer.announce(Signal::Started);
                                     // Момент старта — от него идёт таймер в окне (6.3).
@@ -1269,7 +1277,7 @@ pub(crate) async fn run(
                     )
                 };
                 announcer.announce(Signal::Stopped);
-                let _ = tx.send(UiEvent::Recording(RecordingState::Finished(folder.clone())));
+                let _ = tx.send(UiEvent::Recording(RecordingState::Incomplete(folder.clone())));
                 let _ = tx.send(UiEvent::Notice(interruption_notice(reason, &folder)));
             }
             _ = devices_tick.tick() => {
@@ -1330,38 +1338,14 @@ pub(crate) async fn run(
     };
 
     // Запись закрывается до выхода из комнаты: участники успевают получить «запись остановлена».
-    let mut notice = match end {
+    let notice = match end {
         End::Left => String::new(),
         End::Lost(notice) => notice,
     };
     if let Some(recorder) = recording.take() {
         announcer.announce(Signal::Stopped);
-        let folder = recorder.folder().to_path_buf();
-        let stopped = tokio::time::timeout(RECORD_STOP_TIMEOUT, recorder.stop()).await;
-        match stopped {
-            Ok(Ok(())) => {
-                // Запись закрылась до выхода: тост уходит раньше `Left`, когда окно ещё в комнате,
-                // но рисуется уже в лобби — отступ тостов выбирается при отрисовке по `in_room()` (решение 23).
-                let _ = tx.send(UiEvent::NoticeFolder {
-                    text: recording_stopped_notice(&folder),
-                    folder,
-                });
-            }
-            Ok(Err(error)) => {
-                log::warn!("запись: {error}");
-                if notice.is_empty() {
-                    notice = format!("Запись остановлена с ошибкой: {error}");
-                }
-            }
-            Err(_) => {
-                // Писатель не закрыл файлы за отведённое время: бросаем Recorder — его Drop
-                // снимает чтение дорожек, писатель закрывает файлы, когда канал опустеет.
-                log::warn!(
-                    "запись не закрылась за {} с: файлы закроет Drop писателя",
-                    RECORD_STOP_TIMEOUT.as_secs()
-                );
-            }
-        }
+        // Остановка кнопкой, выход и разрыв используют один ответ писателя и один тайм-аут.
+        stop_recording(recorder, &tx).await;
     }
     // Показ экрана снимается до выхода из комнаты; захват останавливается вместе с показом.
     if let Some(share) = share.take() {

@@ -1,0 +1,10 @@
+{
+  "protocol": 1,
+  "request_id": "request-2",
+  "track_id": "track-b",
+  "type": "recognize",
+  "input": "handle:41",
+  "language": "ru",
+  "model": "small",
+  "backend": "vulkan"
+}

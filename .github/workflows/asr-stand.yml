@@ -1,0 +1,38 @@
+# Ручная проверка стенда без ключа выпуска и публикации файлов.
+name: asr-stand
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Клон репозитория (sha256)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c http.extraHeader="Authorization: Basic $auth" fetch -q origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          sed -i '/rustc-wrapper/d' .cargo/config.toml
+      - uses: ./.github/actions/setup-webrtc
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Сборка и тесты проверки каталога
+        shell: pwsh
+        run: 'cargo test --locked -p kiotalk-client --lib recognition::catalog::'
+      - name: Сборка CPU с закреплёнными версиями библиотек и модели
+        shell: pwsh
+        run: ./scripts/build-asr.ps1 -Backend cpu -Model base
+      - name: Одноразовая тестовая подпись и чтение всех файлов
+        shell: pwsh
+        run: ./scripts/test-asr-catalog.ps1 -Backend cpu -Model base
+      - name: Локальная установка CPU и проверка контрольной фразы без сети
+        shell: pwsh
+        run: cargo test --locked --offline -p kiotalk-client --lib install_staged_cpu -- --ignored
