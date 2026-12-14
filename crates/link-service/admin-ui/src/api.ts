@@ -91,8 +91,9 @@ async function request<T>(
   if (!response.ok) {
     let code: string | null = null
     try {
-      const parsed = (await response.json()) as { error?: unknown }
-      code = typeof parsed.error === 'string' ? parsed.error : null
+      const parsed = (await response.json()) as { error?: unknown; code?: unknown }
+      const value = parsed.error ?? parsed.code
+      code = typeof value === 'string' ? value : null
     } catch {
       // Ответ не JSON — код не извлечь, карта покажет «Неожиданный ответ сервиса».
     }
@@ -104,6 +105,37 @@ async function request<T>(
   // строке и уводит операцию в «Сервис недоступен».
   const text = await response.text()
   return (text ? JSON.parse(text) : undefined) as T
+}
+
+export interface Worker {
+  account_id: string
+  username: string
+  display_name: string
+  device_id: string
+  generation: number
+  status: 'unassigned' | 'pending' | 'active' | 'paused'
+}
+
+export async function workers(token: string, server: string): Promise<Worker[]> {
+  const items: Worker[] = []
+  const base = `/api/v1/servers/${encodeURIComponent(server)}/workers`
+  let cursor = ''
+  for (;;) {
+    const page = await request<{ items: Worker[]; next_cursor: string | null }>(
+      'GET', base + '?cursor=' + encodeURIComponent(cursor), token,
+    )
+    items.push(...page.items)
+    if (page.next_cursor === null) return items
+    if (!page.next_cursor || page.next_cursor <= cursor) throw new Error(UNEXPECTED_RESPONSE)
+    cursor = page.next_cursor
+  }
+}
+
+export function changeWorker(token: string, server: string, worker: Worker): Promise<Worker> {
+  const path = `/api/v1/servers/${encodeURIComponent(server)}/workers/${encodeURIComponent(worker.account_id)}`
+  return request(worker.status === 'unassigned' ? 'PUT' : 'DELETE', path, token, {
+    device_id: worker.device_id, generation: worker.generation,
+  })
 }
 
 export async function login(

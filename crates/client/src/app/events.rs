@@ -34,6 +34,19 @@ impl App {
         while let Ok(outcome) = self.api_rx.try_recv() {
             self.apply_outcome(outcome);
         }
+        #[cfg(windows)]
+        if self
+            .poll_device_settings()
+            .and_then(|()| self.poll_delivery())
+            .and_then(|()| self.poll_inputs())
+            .and_then(|()| self.poll_queue())
+            .and_then(|()| self.poll_history())
+            .and_then(|()| self.poll_policy())
+            == Err(ApiError::Unauthorized)
+            && self.dispatch_unauthorized() == StaleToken::Expired
+        {
+            self.session_expired();
+        }
     }
 
     /// Ответ сервиса (Р8–Р10): один разбор по вариантам `ApiOutcome`.
@@ -89,6 +102,8 @@ impl App {
         self.settings.service_url = base;
         self.settings.session_token = login.token;
         self.account = Some(login.account);
+        #[cfg(windows)]
+        self.start_devices();
         self.save_settings();
         self.screen = Screen::Servers(Servers::default());
         self.request_server_list();
@@ -104,6 +119,8 @@ impl App {
         if let Ok(login) = result {
             self.settings.session_token = login.token;
             self.account = Some(login.account);
+            #[cfg(windows)]
+            self.start_devices();
             self.save_settings();
             self.profile = None;
             self.toasts.push(PASSWORD_CHANGED.to_string());
@@ -186,6 +203,8 @@ impl App {
         match result {
             Ok(account) => {
                 self.account = Some(account);
+                #[cfg(windows)]
+                self.start_devices();
                 // Список запрашивается там, где его ждут: «Ваши серверы» в загрузке.
                 if matches!(self.screen, Screen::Servers(_)) {
                     self.request_server_list();
@@ -255,6 +274,8 @@ impl App {
     /// и принудительный выход после конца встречи (`meeting_left`); 401 вне входа
     /// приходит через `session_expired`.
     pub(crate) fn sign_out_silently(&mut self) {
+        #[cfg(windows)]
+        self.reset_devices();
         self.settings.session_token.clear();
         self.account = None;
         self.profile = None;
@@ -273,6 +294,8 @@ impl App {
     /// сообщений; без встречи выход происходит сразу. Диалог профиля закрывается
     /// сразу: он о сессии, которой больше нет, — резервного текста в нём не бывает.
     fn session_expired(&mut self) {
+        #[cfg(windows)]
+        self.reset_devices();
         self.profile = None;
         if self.in_room() {
             self.forced_sign_out = true;
@@ -477,11 +500,15 @@ impl App {
                 self.choice = DeviceChoice { microphone, output };
             }
             UiEvent::Recording(state) => {
+                #[cfg(windows)]
+                self.queue_registration(&state);
                 if let Some(view) = self.room_view() {
                     view.recording = state;
                 }
             }
             UiEvent::Recorders(names) => {
+                #[cfg(windows)]
+                self.devices.refresh_policy();
                 if let Some(view) = self.room_view() {
                     let connected = view.connection == CONNECTION_CONNECTED;
                     for name in view.recorders_changed(names, connected) {
@@ -599,7 +626,7 @@ impl App {
             .map(|account| account.display_name.clone())
             .unwrap_or_default();
         // Медиа остаются и у приложения: через них окно и сессия делят кадры показа.
-        let view = Room::new(
+        let mut view = Room::new(
             self.media.clone(),
             info,
             server_name,
@@ -608,6 +635,16 @@ impl App {
             // Кнопка входит в последнем известном состоянии, без мигания до первого события.
             self.settings.microphone_on,
         );
+        #[cfg(windows)]
+        {
+            view.shared_recording = self.devices.room_enabled;
+            view.recognition_paused = self.devices.registration_only();
+            view.policy_unknown = self.devices.workers_supported();
+        }
+        #[cfg(not(windows))]
+        {
+            view.shared_recording = false;
+        }
         if let Screen::Server(state) = &mut self.screen {
             state.view = ServerView::Room(view);
         }

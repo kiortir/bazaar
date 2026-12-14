@@ -15,9 +15,14 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 fs2 = "0.4"
 humantime.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# Только встроенные схемы тестовых сообщений, без загрузки ссылок из сети или файлов.
+jsonschema = { version = "0.33", default-features = false }
+tempfile.workspace = true
 proptest.workspace = true
 criterion.workspace = true
 

@@ -12,8 +12,16 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug)]
 pub struct RoomError(pub String);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instance {
+    pub name: String,
+    pub sid: String,
+}
+
 /// Комнаты на сервере `LiveKit`: создание и участники. В тестах подменяется.
 pub trait RoomGate: Send + Sync {
+    /// Запрашивает экземпляры комнат. Пустой фильтр означает все открытые комнаты.
+    fn instances(&self, names: Vec<String>) -> BoxFut<'static, Result<Vec<Instance>, RoomError>>;
     /// Создаёт комнату или убеждается, что она уже есть.
     fn ensure(&self, room: String) -> BoxFut<'static, Result<(), RoomError>>;
     /// Участники комнаты по Room API. Комнаты `LiveKit` ещё нет — пустой список.
@@ -48,6 +56,24 @@ pub(crate) fn listed(
 }
 
 impl RoomGate for LiveKitGate {
+    fn instances(&self, names: Vec<String>) -> BoxFut<'static, Result<Vec<Instance>, RoomError>> {
+        let api = Arc::clone(&self.api);
+        Box::pin(async move {
+            let rooms = api
+                .room()
+                .list_rooms(names)
+                .await
+                .map_err(|e| RoomError(e.to_string()))?;
+            Ok(rooms
+                .into_iter()
+                .map(|room| Instance {
+                    name: room.name,
+                    sid: room.sid,
+                })
+                .collect())
+        })
+    }
+
     fn ensure(&self, room: String) -> BoxFut<'static, Result<(), RoomError>> {
         let api = Arc::clone(&self.api);
         Box::pin(async move {

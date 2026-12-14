@@ -1,9 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/client", "crates/admin", "crates/link-service", "crates/e2e", "crates/patchgen"]
+members = [
+    "crates/core", "crates/client", "crates/admin", "crates/link-service",
+    "crates/e2e", "crates/patchgen", "crates/asr", "crates/publication",
+]
 
 [workspace.dependencies]
 kiotalk-core = { path = "crates/core" }
+kiotalk-publication = { path = "crates/publication" }
 anyhow = "1"
 # Хеш паролей учётных записей (У1): параметры OWASP — умолчания крейта.
 argon2 = "0.5"
@@ -25,7 +29,9 @@ rpassword = "7"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_json_canonicalizer = "0.4.1"
 sha2 = "0.10"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 # Идентификаторы учётных записей: UUIDv7 упорядочен по времени заводки (У1).

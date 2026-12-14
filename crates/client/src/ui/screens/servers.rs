@@ -15,6 +15,8 @@ use crate::ui::widgets::{ROW_INSET, link_button, server_badge, status_row};
 /// Действие пользователя на экране «Ваших серверов».
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServersAction {
+    #[cfg(windows)]
+    Meetings,
     /// Открыть сервер: клик по строке списка.
     Enter(ServerBrief),
     /// «Повторить» у строки «Сервер недоступен»: проверка сессии и список заново (Р8).
@@ -65,6 +67,15 @@ const STATUS_HEIGHT: f32 = 20.0;
 /// Рисует экран и возвращает действия пользователя за этот кадр. Строка пользователя
 /// внизу — по учётной записи окна; `None` — строки нет (Р8).
 pub fn show(ui: &mut egui::Ui, state: &mut Servers, account: Option<&Account>) -> Vec<ServersAction> {
+    show_with_history(ui, state, account, false)
+}
+
+pub(crate) fn show_with_history(
+    ui: &mut egui::Ui,
+    state: &mut Servers,
+    account: Option<&Account>,
+    history: bool,
+) -> Vec<ServersAction> {
     let mut actions = Vec::new();
 
     // Внизу окна — строка о шифровании (5.1); над ней — весь экран.
@@ -81,7 +92,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut Servers, account: Option<&Account>) -
             // Знак приложения и заголовок (5.1).
             server_badge(ui, kiotalk_core::APP_NAME, 44.0);
             ui.add_space(20.0); // знак отстоит от заголовка на 28 с межвиджетным интервалом
-            ui.heading(HEADING);
+            if history {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading(HEADING);
+                    #[cfg(windows)]
+                    if crate::ui::widgets::button(ui, "Встречи").clicked() {
+                        actions.push(ServersAction::Meetings);
+                    }
+                });
+            } else {
+                ui.heading(HEADING);
+            }
             ui.add_space(14.0); // список на 22 ниже заголовка
             match state.status {
                 ServersStatus::Ready if state.list.is_empty() => {

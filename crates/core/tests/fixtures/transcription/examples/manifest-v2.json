@@ -1,0 +1,38 @@
+{
+  "format_version": 2,
+  "recording_id": "recording-1",
+  "room": "Встреча",
+  "status": "complete",
+  "interrupted_reason": null,
+  "started_at": "2026-12-13T09:00:00Z",
+  "ended_at": "2026-12-13T09:00:10Z",
+  "duration_ms": 10000,
+  "audio": {
+    "format": "wav",
+    "sample_rate": 48000,
+    "channels": 1,
+    "bits": 16
+  },
+  "participants": [
+    {
+      "track_id": "track-a",
+      "file": "a.wav",
+      "name": "Анна",
+      "identity": "person-a",
+      "joined_at": "2026-12-13T09:00:00Z",
+      "left_at": "2026-12-13T09:00:10Z",
+      "offset_samples": 0,
+      "sample_count": 480000
+    },
+    {
+      "track_id": "track-b",
+      "file": "b.wav",
+      "name": "Борис",
+      "identity": "person-b",
+      "joined_at": "2026-12-13T09:00:01Z",
+      "left_at": "2026-12-13T09:00:06Z",
+      "offset_samples": 60600,
+      "sample_count": 240000
+    }
+  ]
+}

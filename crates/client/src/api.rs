@@ -7,6 +7,9 @@ use std::{fmt::Write as _, time::Duration};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::Deserialize;
 
+#[cfg(windows)]
+pub mod devices;
+
 /// Дольше этого запрос к сервису не ждём.
 const TIMEOUT: Duration = Duration::from_secs(10);
 

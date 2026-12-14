@@ -56,10 +56,17 @@ impl Announcer {
 /// Заканчивает запись и сообщает окну, где лежат файлы.
 pub(crate) async fn stop_recording(recorder: Recorder, tx: &mpsc::UnboundedSender<UiEvent>) {
     let folder = recorder.folder().to_path_buf();
-    let finished = UiEvent::Recording(RecordingState::Finished(folder.clone()));
-    match recorder.stop().await {
+    report_stop(folder, recorder.stop().await, tx);
+}
+
+fn report_stop(
+    folder: std::path::PathBuf,
+    result: Result<(), kiotalk_core::recording::RecordingError>,
+    tx: &mpsc::UnboundedSender<UiEvent>,
+) {
+    match result {
         Ok(()) => {
-            let _ = tx.send(finished);
+            let _ = tx.send(UiEvent::Recording(RecordingState::Finished(folder.clone())));
             // Тост с папкой и кнопкой «Перейти» (решение 23).
             let _ = tx.send(UiEvent::NoticeFolder {
                 text: recording_stopped_notice(&folder),
@@ -68,7 +75,7 @@ pub(crate) async fn stop_recording(recorder: Recorder, tx: &mpsc::UnboundedSende
         }
         Err(error) => {
             log::warn!("запись: {error}");
-            let _ = tx.send(finished);
+            let _ = tx.send(UiEvent::Recording(RecordingState::Incomplete(folder)));
             let _ = tx.send(UiEvent::Notice(format!("Запись остановлена с ошибкой: {error}")));
         }
     }
@@ -85,4 +92,22 @@ pub(crate) fn interruption_notice(reason: InterruptReason, folder: &Path) -> Str
 
 pub(crate) fn recording_stopped_notice(folder: &Path) -> String {
     format!("Запись остановлена. Файлы: {}", folder.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_and_writer_errors_never_signal_a_ready_recording() {
+        let folder = std::env::temp_dir().join("unconfirmed");
+        for kind in [std::io::ErrorKind::TimedOut, std::io::ErrorKind::WriteZero] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let error = kiotalk_core::recording::RecordingError::File(folder.clone(), kind.into());
+            report_stop(folder.clone(), Err(error), &tx);
+            assert!(matches!(rx.try_recv(),Ok(UiEvent::Recording(RecordingState::Incomplete(path))) if path==folder));
+            assert!(matches!(rx.try_recv(), Ok(UiEvent::Notice(_))));
+            assert!(rx.try_recv().is_err());
+        }
+    }
 }

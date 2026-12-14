@@ -84,13 +84,24 @@ impl Stack {
     ///
     /// Возвращает текст первой несостоявшейся части: Docker, база, слушатель, заводка.
     pub async fn start() -> Result<Self, String> {
-        let container = tokio::task::spawn_blocking(Container::start)
+        Self::configured(false).await
+    }
+
+    /// Стенд с доставкой событий из контейнера в локальный сервис Docker Desktop.
+    /// # Errors
+    /// Не удалось запустить или подготовить сервис либо контейнер.
+    pub async fn with_events() -> Result<Self, String> {
+        Self::configured(true).await
+    }
+
+    async fn configured(events: bool) -> Result<Self, String> {
+        let listen_port = free_port().await?;
+        let container = tokio::task::spawn_blocking(move || Container::configured(events.then_some(listen_port)))
             .await
             .map_err(|error| format!("задача Docker: {error}"))??;
         let livekit_port = container
             .signaling_port()
             .map_err(|error| format!("контейнер без сигналинга: {error}"))?;
-        let listen_port = free_port().await?;
         let db = temp_db();
         create_admin(&db)?;
         let service = service::start(service::Parts {
@@ -120,6 +131,38 @@ impl Stack {
     #[must_use]
     pub fn db_path(&self) -> &Path {
         &self.db
+    }
+
+    /// Перезапуск на том же адресе с выбранной копией базы и режимом выдачи.
+    /// Без переезда адреса клиент повторно использует ключи устройства.
+    ///
+    /// # Errors
+    /// Не удалось получить порт контейнера или поднять службу на выбранной базе.
+    pub async fn restart(
+        &mut self,
+        db: &Path,
+        mode: Option<kiotalk_link_service::config::Rollout>,
+    ) -> Result<(), String> {
+        let current = self.service.as_mut().ok_or("служба не запущена")?;
+        let mut cfg = service::config(&service::Parts {
+            db: db.to_owned(),
+            listen_port: current.addr.port(),
+            livekit_port: self
+                .container
+                .as_ref()
+                .ok_or("контейнер не запущен")?
+                .signaling_port()?,
+        })?;
+        // Подписанные команды привязаны к адресу клиента. При измерении
+        // трафика это локальный адрес счётчика перед службой.
+        cfg.public_url = Some(self.base.clone());
+        if let Some(mode) = mode {
+            cfg.rollout = mode;
+        }
+        current.stop();
+        current.stopped().await;
+        self.service = Some(kiotalk_link_service::serve::start(cfg).await?);
+        Ok(())
     }
 
     /// Цель входа для [`crate::room::Member::join`]: настоящий логин учётки заводки,
@@ -255,6 +298,7 @@ pub fn login_target(base: &str, username: &str, seeded: &Seeded) -> Result<Targe
         room_id: seeded.room_id.clone(),
         room_name: seeded.room_name.clone(),
         server_name: seeded.server_name.clone(),
+        journal: None,
     })
 }
 

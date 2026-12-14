@@ -3,7 +3,7 @@
 
 use std::io::{Seek, SeekFrom, Write};
 
-use super::folder::folder_name;
+use super::folder::{folder_name, safe_file_name};
 use super::wav::{Sink, WAV_HEADER_BYTES, wav_header};
 use super::*;
 
@@ -261,7 +261,9 @@ fn start_creates_folder_and_manifest() {
     assert_eq!(
         manifest_of(&recording),
         json!({
-            "format_version": 1,
+            "format_version": 2,
+            "recording_id": recording.manifest().recording_id,
+            "duration_ms": 0,
             "room": "aB3xYzQwEr12",
             "status": "recording",
             "interrupted_reason": null,
@@ -298,21 +300,30 @@ fn participants_are_numbered_in_order_of_joining() {
         manifest["participants"],
         json!([
             {
-                "file": "01_Я.wav",
+                "file": "01_track.wav",
+                "track_id": recording.manifest().participants[0].track_id,
+                "offset_samples": 0,
+                "sample_count": 0,
                 "name": "Я",
                 "identity": "me",
                 "joined_at": "2026-11-23T12:00:00Z",
                 "left_at": null
             },
             {
-                "file": "02_Анна.wav",
+                "file": "02_track.wav",
+                "track_id": recording.manifest().participants[1].track_id,
+                "offset_samples": 0,
+                "sample_count": 0,
                 "name": "Анна",
                 "identity": "a",
                 "joined_at": "2026-11-23T12:00:00Z",
                 "left_at": null
             },
             {
-                "file": "03_Борис.wav",
+                "file": "03_track.wav",
+                "track_id": recording.manifest().participants[2].track_id,
+                "offset_samples": 1_440_000,
+                "sample_count": 0,
                 "name": "Борис",
                 "identity": "b",
                 "joined_at": "2026-11-23T12:00:30Z",
@@ -333,19 +344,29 @@ fn returning_participant_gets_a_new_file() {
     recording.participant_left("a", millis(10_000)).unwrap();
     recording.participant_joined("a", "Анна", millis(20_000)).unwrap();
     recording.participant_joined("a", "Анна", millis(25_000)).unwrap();
+    assert_ne!(
+        recording.manifest().participants[0].track_id,
+        recording.manifest().participants[1].track_id
+    );
     let manifest = manifest_of(&recording);
     assert_eq!(
         manifest["participants"],
         json!([
             {
-                "file": "01_Анна.wav",
+                "file": "01_track.wav",
+                "track_id": recording.manifest().participants[0].track_id,
+                "offset_samples": 0,
+                "sample_count": 480_000,
                 "name": "Анна",
                 "identity": "a",
                 "joined_at": "2026-11-23T12:00:00Z",
                 "left_at": "2026-11-23T12:00:10Z"
             },
             {
-                "file": "02_Анна.wav",
+                "file": "02_track.wav",
+                "track_id": recording.manifest().participants[1].track_id,
+                "offset_samples": 960_000,
+                "sample_count": 0,
                 "name": "Анна",
                 "identity": "a",
                 "joined_at": "2026-11-23T12:00:20Z",

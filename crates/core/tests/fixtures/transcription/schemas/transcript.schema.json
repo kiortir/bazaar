@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "kiotalk · transcript",
+  "type": "object",
+  "required": [
+    "format_version",
+    "meeting_id",
+    "revision",
+    "input_hash",
+    "server_id",
+    "recording_id",
+    "author_id",
+    "performer_id",
+    "duration_ms",
+    "status",
+    "engine",
+    "segments"
+  ],
+  "properties": {
+    "format_version": {
+      "const": 1
+    },
+    "meeting_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "input_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "server_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "recording_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "author_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "performer_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "enum": [
+        "ready",
+        "no_speech"
+      ]
+    },
+    "engine": {
+      "type": "object",
+      "required": [
+        "build",
+        "model",
+        "backend",
+        "language"
+      ],
+      "properties": {
+        "build": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "backend": {
+          "enum": [
+            "cuda",
+            "vulkan",
+            "cpu"
+          ]
+        },
+        "language": {
+          "enum": [
+            "ru",
+            "auto"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "track_id",
+          "account_id",
+          "name",
+          "segment_index",
+          "start_ms",
+          "end_ms",
+          "text"
+        ],
+        "properties": {
+          "track_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "account_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "segment_index": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "start_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "end_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8192
+          }
+        },
+        "additionalProperties": false
+      },
+      "minItems": 0
+    }
+  },
+  "additionalProperties": false,
+  "if": {
+    "properties": {
+      "status": {
+        "const": "ready"
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "segments": {
+        "minItems": 1
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "segments": {
+        "maxItems": 0
+      }
+    }
+  }
+}

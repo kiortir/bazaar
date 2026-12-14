@@ -46,10 +46,10 @@ runs:
         files="$(git diff --name-only "$base" "$GITHUB_SHA" | grep -Ev '^Cargo\.lock$' || true)"
         client='false'
         link='false'
-        if grep -Eq '^(crates/client/|crates/core/|crates/patchgen/|Cargo\.toml$|\.cargo/|\.github/actions/|\.github/workflows/client\.yml$)' <<<"$files"; then
+        if grep -Eq '^(crates/(client|core|asr|publication|patchgen)/|Cargo\.toml$|rust-toolchain\.toml$|\.cargo/|\.github/actions/|\.github/workflows/client\.yml$)' <<<"$files"; then
           client='true'
         fi
-        if grep -Eq '^(crates/link-service/|docker/|Cargo\.toml$|\.cargo/|\.github/workflows/link-image\.yml$)' <<<"$files"; then
+        if grep -Eq '^(crates/(link-service|admin|core|publication)/|docker/|Cargo\.toml$|rust-toolchain\.toml$|\.cargo/|\.github/workflows/link-image\.yml$)' <<<"$files"; then
           link='true'
         fi
         echo "Изменённых файлов с базы $base: $(wc -l <<<"$files"); client=$client link=$link"

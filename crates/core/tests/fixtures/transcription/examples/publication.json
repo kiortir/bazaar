@@ -1,0 +1,40 @@
+{
+  "header": {
+    "format_version": 1,
+    "meeting_id": "meeting-1",
+    "revision": 1,
+    "input_hash": "5c4da5e1ed02215a8d013a79c78f783954fe66607f9fd9eb8484455b93aca9e4",
+    "job_id": "job-1",
+    "fence": 2,
+    "device_id": "pc-b",
+    "server_id": "team-a",
+    "recording_id": "recording-1",
+    "performer_id": "person-b",
+    "signing_key_id": "sign-b",
+    "roster_version": 1
+  },
+  "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "ciphertext": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+  "boxes": [
+    {
+      "account_id": "person-a",
+      "device_id": "pc-a",
+      "key_id": "key-a",
+      "sender_key_id": "sign-b",
+      "header_hash": "7204f735e7560d7ff6243357405dbbc52690685a9804037508071e161a629b90",
+      "sealed_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    },
+    {
+      "account_id": "person-b",
+      "device_id": "pc-b",
+      "key_id": "key-b",
+      "sender_key_id": "sign-b",
+      "header_hash": "7204f735e7560d7ff6243357405dbbc52690685a9804037508071e161a629b90",
+      "sealed_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    }
+  ]
+}

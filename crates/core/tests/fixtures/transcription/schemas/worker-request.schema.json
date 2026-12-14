@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "kiotalk · worker-request",
+  "type": "object",
+  "required": [
+    "protocol",
+    "request_id",
+    "type",
+    "track_id",
+    "input",
+    "language",
+    "model",
+    "backend"
+  ],
+  "properties": {
+    "protocol": {
+      "const": 1
+    },
+    "request_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "type": {
+      "const": "recognize"
+    },
+    "track_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "input": {
+      "type": "string",
+      "pattern": "^handle:[0-9]+$"
+    },
+    "language": {
+      "enum": [
+        "ru",
+        "auto"
+      ]
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "backend": {
+      "enum": [
+        "cuda",
+        "vulkan",
+        "cpu"
+      ]
+    }
+  },
+  "additionalProperties": false
+}

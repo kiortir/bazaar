@@ -53,6 +53,13 @@ impl App {
         let warm = lobby.audio.as_mut().and_then(LobbyAudio::take_tract);
         // Цель входа: сессия учётной записи (адрес, токен) и комната открытого сервера.
         // Личность и имя в `LiveKit` ставит сервис в токене связи.
+        #[cfg(windows)]
+        let shared = {
+            self.devices.room_enabled = self.devices.meetings_supported();
+            self.devices.room_enabled
+        };
+        #[cfg(not(windows))]
+        let shared = false;
         let target = Target {
             service_url: self.settings.service_url.clone(),
             session_token: self.settings.session_token.clone(),
@@ -60,7 +67,16 @@ impl App {
             room_id: lobby.room.id.clone(),
             room_name: lobby.room.name.clone(),
             server_name: state.name.clone(),
+            journal: self.account.as_ref().and_then(|account| {
+                let root = dirs::data_local_dir()?.join(kiotalk_core::APP_NAME).join("meetings");
+                Some(
+                    crate::meetings::journal::Journal::new(&root, &self.settings.service_url, &account.id)
+                        .with_registration(shared),
+                )
+            }),
         };
+        #[cfg(windows)]
+        self.devices.join_policy(target.journal.clone());
         let (commands, receiver) = mpsc::unbounded_channel();
         self.commands = Some(commands);
         // Медиа остаются и у приложения: через них окно и сессия делят кадры показа.
@@ -220,6 +236,8 @@ impl App {
             }
             // Строка пользователя на «Ваших серверах» (Р14).
             ServersAction::User(action) => self.handle_user_line_action(action),
+            #[cfg(windows)]
+            ServersAction::Meetings => self.open_meetings(),
         }
     }
 
@@ -316,6 +334,10 @@ impl App {
     pub(crate) fn handle_profile_action(&mut self, action: ProfileAction) {
         match action {
             ProfileAction::Close => self.profile = None,
+            #[cfg(windows)]
+            ProfileAction::Devices => self.open_devices(),
+            #[cfg(windows)]
+            ProfileAction::Recognition => self.open_recognition(),
             ProfileAction::SaveName => {
                 let Some(profile) = self.profile.as_mut() else {
                     return;

@@ -1,7 +1,7 @@
 [package]
 name = "kiotalk-client"
 description = "Клиент kiotalk: egui + tokio + LiveKit"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 # Двойная лицензия; cargo-deny гейтит совместимость (deny.toml)
@@ -13,7 +13,9 @@ name = "kiotalk"
 path = "src/main.rs"
 
 [dependencies]
+rand.workspace = true
 kiotalk-core.workspace = true
+chrono = {version="0.4", default-features=false, features=["clock","std"]}
 anyhow.workspace = true
 base64.workspace = true
 dirs = "7"
@@ -32,7 +34,7 @@ log.workspace = true
 eframe = "0.37"
 egui = "0.37"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 # SHA-256 скачанных активов обновлений (update.rs).
 sha2.workspace = true
@@ -43,11 +45,22 @@ zstd.workspace = true
 tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+kiotalk-publication.workspace = true
+chacha20poly1305 = "0.10"
+url = "2"
+tempfile.workspace = true
+zeroize = "1"
+kiotalk-asr = { path = "../asr" }
 # Захватчику экрана нужен COM в потоке захвата: через него работает Windows Graphics Capture.
 # Захвату своего микрофона (capture) нужен COM, WASAPI и события потоков.
-windows-sys = { version = "0.61", features = ["Win32_System_Com", "Win32_Media_Audio", "Win32_System_Threading", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Com", "Win32_Media_Audio", "Win32_System_Threading", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
+# Одноразовая тестовая подпись стенда. В поставку клиента не входит.
+blake2 = "0.10"
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+tempfile.workspace = true
 proptest.workspace = true
 # Бенчи горячих путей аудио (OPEN_WORK, «Инструментальные практики»).
 criterion.workspace = true
@@ -58,6 +71,10 @@ egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
 [[bench]]
 name = "audio"
 harness = false
+
+[[example]]
+name = "transfer_probe"
+test = true
 
 # cargo-machete не видит использование deep_filter: его lib-цель называется `df`
 # (`use df::tract::…` в dfn.rs), а не deep_filter.

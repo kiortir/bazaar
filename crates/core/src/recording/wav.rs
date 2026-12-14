@@ -38,7 +38,7 @@ pub(crate) struct WavFile<S: Sink = File> {
 
 impl WavFile<File> {
     pub(crate) fn create(path: &Path) -> io::Result<Self> {
-        Self::open(File::create(path)?)
+        Self::open(File::create_new(path)?)
     }
 }
 
@@ -105,7 +105,10 @@ impl<S: Sink> WavFile<S> {
 
     fn patch_header(&mut self) -> io::Result<()> {
         // Поле размера 32-битное. Дорожка занимает 346 МБ за час, запаса хватает на 12 часов.
-        let data_bytes = u32::try_from(self.samples * 2).unwrap_or(u32::MAX);
+        let data_bytes = u32::try_from(self.samples * 2)
+            .ok()
+            .filter(|n| *n <= u32::MAX - 36)
+            .ok_or_else(|| io::Error::other("превышен размер WAV"))?;
         let file = self.file.get_mut();
         file.seek(SeekFrom::Start(4))?;
         file.write_all(&data_bytes.saturating_add(36).to_le_bytes())?;
@@ -136,13 +139,9 @@ pub(crate) fn wav_header(sample_rate: u32, data_bytes: u32) -> [u8; 44] {
 }
 
 /// Позиция на шкале записи в отсчётах.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "микросекунды `Duration` в `u64` не усекаются ни для какой реальной записи: \
-              `u64` микросекунд — это 584 тысячи лет"
-)]
-fn samples_in(duration: Duration) -> u64 {
-    duration.as_micros() as u64 * u64::from(SAMPLE_RATE) / 1_000_000
+pub(super) fn samples_in(duration: Duration) -> u64 {
+    let frames = duration.as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000;
+    u64::try_from(frames).unwrap_or(u64::MAX)
 }
 
 /// Файл одного появления участника в записи.
@@ -181,23 +180,29 @@ impl Track {
 
     /// Заканчивает файл моментом `now`: дополняет тишиной до него и обновляет заголовок.
     /// С `cut_tail` записанное после `now` обрезается — так кончается файл вышедшего участника.
-    pub(crate) fn close(&mut self, now: Duration, cut_tail: bool) -> Result<(), RecordingError> {
-        let end = samples_in(now.saturating_sub(self.joined));
+    pub(crate) fn close(&mut self, now: Duration, cut_tail: bool) -> Result<u64, RecordingError> {
+        let end = samples_in(now).saturating_sub(samples_in(self.joined));
         let Some(mut wav) = self.wav.take() else {
-            return Ok(());
+            return Ok(0);
         };
         // Заголовок обновляется и тогда, когда тишину дописать не удалось: например, диск полон.
         let padded = wav.pad_to(end);
         let cut = if cut_tail { wav.truncate(end) } else { Ok(()) };
         let header = wav.update_header();
-        padded.and(cut).and(header).map_err(|error| self.fail(error))
+        padded
+            .and(cut)
+            .and(header)
+            .and_then(|()| wav.file.get_ref().sync_all())
+            .map_err(|error| self.fail(error))?;
+        Ok(wav.samples)
     }
 
     /// Закрывает файл без тишины в конце: на переполненном диске её дописать не выйдет.
-    pub(crate) fn close_short(&mut self) -> Result<(), RecordingError> {
+    pub(crate) fn close_short(&mut self) -> Result<u64, RecordingError> {
         let Some(mut wav) = self.wav.take() else {
-            return Ok(());
+            return Ok(0);
         };
-        wav.update_header().map_err(|error| self.fail(error))
+        wav.update_header().map_err(|error| self.fail(error))?;
+        Ok(wav.samples)
     }
 }

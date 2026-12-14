@@ -38,12 +38,19 @@ impl Container {
     /// Возвращает текст: Docker не отвечает, образ не вытянулся, контейнер не
     /// запустился или сигналинг не открылся.
     pub fn start() -> Result<Self, String> {
+        Self::configured(None)
+    }
+
+    pub(crate) fn configured(events: Option<u16>) -> Result<Self, String> {
         docker(&["info"]).map_err(|error| {
             format!("Docker не отвечает: поднимите Docker Desktop и дождитесь зелёного статуса ({error})")
         })?;
         // Первый запуск образа может качать сотни мегабайт: отдельно, чтобы тайм-ауты
         // готовности не зависели от сети.
         docker(&["pull", "--quiet", IMAGE]).map_err(|error| format!("не удалось вытянуть {IMAGE}: {error}"))?;
+        let config = events.map_or_else(|| "{}".to_owned(),|port|format!(
+            "keys: {{devkey: secret}}\nwebhook:\n  api_key: devkey\n  urls: [http://host.docker.internal:{port}/api/v1/events/livekit]"
+        ));
         let id = docker(&[
             "run",
             "--rm",
@@ -56,6 +63,8 @@ impl Container {
             &format!("{UDP_FIRST}-{UDP_LAST}:{UDP_FIRST}-{UDP_LAST}/udp"),
             IMAGE,
             "--dev",
+            "--config-body",
+            &config,
             "--node-ip=127.0.0.1",
             // `--node-ip` в v1.13 задаёт и адрес слушателя: без `--bind` сервер слушает
             // контейнерный loopback, до которого проброс портов не достаёт (первый живой

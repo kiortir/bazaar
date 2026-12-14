@@ -1,0 +1,28 @@
+{
+  "api_version": 1,
+  "meeting_id": "meeting-1",
+  "revision": 1,
+  "server_id": "team-a",
+  "status": "ready",
+  "segments": [
+    {
+      "track_id": "track-a",
+      "account_id": "person-a",
+      "name": "Анна",
+      "segment_index": 0,
+      "start_ms": 900,
+      "end_ms": 1800,
+      "text": "Начинаем?"
+    },
+    {
+      "track_id": "track-b",
+      "account_id": "person-b",
+      "name": "Борис",
+      "segment_index": 0,
+      "start_ms": 1463,
+      "end_ms": 2763,
+      "text": "Да, я здесь."
+    }
+  ],
+  "next_cursor": null
+}

@@ -34,6 +34,12 @@ pub enum Zoom {
 
 /// Идентификатор панели управления.
 const DOCK_ID: &str = "room-dock";
+const SHARED_RECORDING: &str = "Расшифровать запись смогут участники встречи. Каждый получит весь текст.";
+const REGISTRATION_ONLY: &str = "Встреча появится в истории. Распознавание сейчас приостановлено.";
+pub(crate) const LOCAL_RECORDING_ONLY: &str = "Запись сохранится на этом компьютере. Общая расшифровка недоступна.";
+const HELPERS: &str = "Доверенные компьютеры";
+const EXTERNAL_RECORDING: &str = "Участники получат весь текст записи. Обработку может выполнить доверенный компьютер команды. Его владелец может сохранить аудио и промежуточный текст.";
+const UNKNOWN_POLICY: &str = "Участники получат весь текст. Проверяем список доверенных компьютеров. Их владельцы могут сохранить аудио и промежуточный текст.";
 const RECONNECTING: &str = "Связь с комнатой потеряна. Переподключение…";
 const DEVICES_HINT: &str = "Устройства";
 const STARTING_HINT: &str = "Показ вот-вот начнётся";
@@ -124,6 +130,10 @@ pub struct Room {
     /// Уровень сигнала своего микрофона 0…1.
     pub mic_level: f32,
     pub recording: RecordingState,
+    pub shared_recording: bool,
+    pub recognition_paused: bool,
+    pub helpers: Vec<String>,
+    pub policy_unknown: bool,
     /// Кто из остальных участников пишет встречу.
     pub recorders: Vec<String>,
     pub sharing: Sharing,
@@ -178,6 +188,10 @@ impl Room {
             mic_pending: false,
             mic_level: 0.0,
             recording: RecordingState::Idle,
+            shared_recording: false,
+            recognition_paused: false,
+            helpers: Vec::new(),
+            policy_unknown: false,
             recorders: Vec::new(),
             sharing: Sharing::Idle,
             watching: None,
@@ -580,6 +594,18 @@ pub fn show(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut Room, account: &
         .exact_size(shell::HEADER_HEIGHT)
         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0)))
         .show(ui, |ui| actions.extend(header(ui, state)));
+    if state.shared_recording {
+        egui::Panel::top("recording-policy")
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(16, 6)),
+            )
+            .show(ui, |ui| {
+                recording_policy(ui, state);
+            });
+    }
     // Панель управления возвращает «▾» — якорь поповера устройств.
     let caret = egui::Panel::bottom(DOCK_ID)
         .resizable(false)
@@ -740,6 +766,28 @@ fn person_row(
             }
         }
     });
+}
+
+fn recording_policy(ui: &mut egui::Ui, state: &Room) {
+    let text = if state.policy_unknown {
+        UNKNOWN_POLICY
+    } else if state.recognition_paused {
+        REGISTRATION_ONLY
+    } else if state.helpers.is_empty() {
+        SHARED_RECORDING
+    } else {
+        EXTERNAL_RECORDING
+    };
+    ui.label(egui::RichText::new(text).small().color(theme::TEXT_SECONDARY));
+    if !state.helpers.is_empty() {
+        ui.collapsing(format!("{HELPERS} ({})", state.helpers.len()), |ui| {
+            egui::ScrollArea::vertical().max_height(96.0).show(ui, |ui| {
+                for name in &state.helpers {
+                    ui.label(name);
+                }
+            });
+        });
+    }
 }
 
 /// Шапка (5.4): слева — состояние основной области, справа — метка чужой записи, действие
@@ -1141,12 +1189,14 @@ fn dock(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>) -> e
             Some(widgets::clock(started_at.elapsed())),
             Tone::Record,
         ),
-        RecordingState::Idle | RecordingState::Finished(_) => (Icon::Record, "Запись", None, Tone::Plain),
+        RecordingState::Idle | RecordingState::Finished(_) | RecordingState::Incomplete(_) => {
+            (Icon::Record, "Запись", None, Tone::Plain)
+        }
     };
     // Путь к папке записи — в подсказке кнопки (6.3).
     let folder = match &state.recording {
         RecordingState::Active { folder, .. } => Some(folder.display().to_string()),
-        RecordingState::Idle | RecordingState::Finished(_) => None,
+        RecordingState::Idle | RecordingState::Finished(_) | RecordingState::Incomplete(_) => None,
     };
     let container = egui::Frame::new()
         .fill(theme::SURFACE)
@@ -1191,6 +1241,8 @@ fn dock(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>) -> e
                 }
                 if let Some(folder) = folder {
                     let _ = record.on_hover_text(folder);
+                } else if !state.shared_recording {
+                    let _ = record.on_hover_text(LOCAL_RECORDING_ONLY);
                 }
                 // Разделитель перед выходом.
                 ui.add_space(4.0);
