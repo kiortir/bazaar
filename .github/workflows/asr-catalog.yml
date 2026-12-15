@@ -65,7 +65,13 @@ jobs:
           $keyFile = Join-Path $env:RUNNER_TEMP 'release.key'
           $env:RELEASE_SIGNING_PRIVATE_KEY | Set-Content -NoNewline -Encoding utf8 $keyFile
           # -W: ключ релизов без пароля; -x: файл подписи сразу с нужным именем.
-          rsign sign -s $keyFile -x index.json.minisig -W target/asr/catalog-release/index.json
+          rsign sign -s $keyFile -x target/asr/catalog-release/index.json.minisig -W target/asr/catalog-release/index.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-ChildItem target/asr/catalog-release | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+          if (!(Test-Path -LiteralPath target/asr/catalog-release/index.json.minisig)) {
+            Write-Host '::error::подпись каталога не создана'
+            exit 1
+          }
           Remove-Item -LiteralPath $keyFile
       - name: Проверка подписи, всех файлов и установка CPU без сети
         shell: pwsh
