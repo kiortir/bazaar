@@ -66,8 +66,11 @@ impl ScreenTexture {
         // Очередь пуста — показанного экрана в окне быть не должно: прежний кадр не остаётся
         // в текстуре, пока выбор не вернулся.
         if frames.is_empty() {
-            self.clear();
-            target.set(None);
+            // Пока ждём первый кадр своего показа, сохраняем заданный окном размер.
+            if self.texture.is_some() {
+                self.clear();
+                target.set(None);
+            }
             return;
         }
         let Some(frame) = frames.newer(self.loaded) else {

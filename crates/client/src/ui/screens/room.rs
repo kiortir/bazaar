@@ -907,6 +907,19 @@ fn pill(ui: &mut egui::Ui, text: &str) {
 
 fn main_area(ui: &mut egui::Ui, state: &mut Room, actions: &mut Vec<RoomAction>) {
     let area = ui.available_rect_before_wrap();
+    // Первому кадру уже нужен размер области. Когда придёт изображение,
+    // ScreenTexture::show уточнит размер с учётом пропорций источника.
+    if state.shows_preview() && state.preview.size().is_none() {
+        let (_, size) = kiotalk_core::screen::area_in_pixels(
+            (area.left(), area.top()),
+            (area.width(), area.height()),
+            ui.ctx().pixels_per_point(),
+        );
+        state
+            .media
+            .preview_target
+            .set((size.0 > 0 && size.1 > 0).then_some(size));
+    }
     let watched = watched(state);
     let has_frame = state.screen.size().is_some();
     let failed = state.screen_error.is_some();
