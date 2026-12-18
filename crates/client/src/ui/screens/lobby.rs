@@ -431,7 +431,7 @@ fn device_row(ui: &mut egui::Ui, state: &mut Lobby, actions: &mut Vec<LobbyActio
         .audio
         .as_ref()
         .and_then(|audio| audio.output_error().map(str::to_string));
-    let level = state.audio.as_mut().map_or(0.0, LobbyAudio::poll_level);
+    let level = state.audio.as_ref().map_or(0.0, LobbyAudio::poll_level);
     let microphone_on = state.audio.as_ref().is_some_and(LobbyAudio::microphone_on);
     // Отметка в селектах: явный выбор, а где его нет — системное устройство по умолчанию,
     // с которым де-факто работает звук.

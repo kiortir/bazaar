@@ -6,7 +6,7 @@
 //! нельзя — при уничтожении инстанса livekit отключает аудиоподсистему целиком, и
 //! следующий синхронный запрос устройств зависает навсегда (инцидент 2026-11-27,
 //! «вис при выходе из комнаты»). Тракт микрофона лобби — без публикации: нужен только
-//! ради тапа обработанных кадров для индикатора; на входе в комнату он передаётся сессии
+//! для индикатора уровня; на входе в комнату он передаётся сессии
 //! живым (`take_tract`) — прогрев переиспользуется, а выбор устройств (`DeviceChoice`)
 //! живёт, пока открыто приложение, и в `config.toml` не пишется (решение 10).
 
@@ -20,9 +20,9 @@ use livekit::prelude::{PlatformAudio, PlayoutDeviceId};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::audio::capture::{EndpointFlow, default_endpoint_id};
+use crate::audio::level::LevelMeter;
 use crate::audio::tract::MicTract;
 use crate::session::{Device, WarmMic};
-use crate::ui::widgets::frame_level;
 
 /// Выбор устройств участника. `None` — системное устройство по умолчанию.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,38 +48,6 @@ impl DeviceChoice {
         if !listed(outputs, &self.output) {
             self.output = None;
         }
-    }
-}
-
-/// Падение уровня индикатора за кадр 10 мс: полный спад 1…0 за секунду.
-const LEVEL_DECAY: f32 = 0.01;
-
-/// Накопитель уровня микрофона: уровень последнего громкого кадра, между кадрами
-/// линейно затухает — индикатор живой, а не мигает.
-#[derive(Default)]
-pub(crate) struct LevelMeter {
-    level: f32,
-}
-
-impl LevelMeter {
-    /// Учитывает кадр и возвращает текущий уровень. Громкий кадр поднимает уровень сразу,
-    /// тишина (и пустой срез — когда кадров не было) даёт линейное затухание.
-    /// Пустой срез — законный способ продвинуть затухание без кадра: так делает
-    /// `session::drain_level`, когда из тапа за кадр ничего не пришло.
-    pub(crate) fn push(&mut self, samples: &[i16]) -> f32 {
-        let fresh = frame_level(samples);
-        self.level = if fresh >= self.level {
-            fresh
-        } else {
-            (self.level - LEVEL_DECAY).max(fresh)
-        };
-        self.level
-    }
-
-    /// Текущий уровень 0…1.
-    #[must_use]
-    pub(crate) fn level(&self) -> f32 {
-        self.level
     }
 }
 
@@ -134,10 +102,7 @@ pub struct LobbyAudio {
     tract: Option<MicTract>,
     /// Тракт жив: задача отказов сбрасывает флаг, когда захват или источник отказали.
     alive: Arc<AtomicBool>,
-    /// Тап тракта — обработанные кадры для индикатора уровня.
-    tap: Option<std::sync::mpsc::Receiver<Vec<i16>>>,
-    /// Накопитель уровня из кадров тапа.
-    meter: LevelMeter,
+    meter: Option<Arc<LevelMeter>>,
 }
 
 impl LobbyAudio {
@@ -161,8 +126,7 @@ impl LobbyAudio {
             output_error: None,
             tract: None,
             alive: Arc::new(AtomicBool::new(true)),
-            tap: None,
-            meter: LevelMeter::default(),
+            meter: None,
         };
         lobby.request_devices();
         if microphone_on {
@@ -171,7 +135,7 @@ impl LobbyAudio {
         lobby
     }
 
-    /// Стартует тракт с выбранным микрофоном и открывает тап. Не открылся — причина
+    /// Стартует тракт с выбранным микрофоном и подключает индикатор. Не открылся — причина
     /// в журнале, лобби остаётся без тракта до следующего входа в комнату.
     fn start_tract(&mut self, enhanced: bool) {
         // Свежий флаг на каждый запуск: запоздалый отказ прежнего тракта сбрасывает свой
@@ -183,7 +147,7 @@ impl LobbyAudio {
         log_failures(failures_rx, enhanced_failures_rx, Arc::clone(&self.alive));
         match MicTract::start(self.choice.microphone.clone(), enhanced, failures, enhanced_failures) {
             Ok(tract) => {
-                self.tap = Some(tract.add_tap());
+                self.meter = Some(tract.level_meter());
                 self.tract = Some(tract);
             }
             Err(error) => log::warn!("микрофон лобби: {error}"),
@@ -200,14 +164,12 @@ impl LobbyAudio {
     }
 
     /// Отдаёт живой тракт с устройством, на котором он стоит (передача сессии на входе
-    /// в комнату), и закрывает индикатор: тап и метр следуют за трактом, лобби уходит.
+    /// в комнату), и отключает индикатор лобби.
     /// Мёртвый или не стартовавший тракт роняется здесь — сессия откроет свой.
     pub fn take_tract(&mut self) -> Option<WarmMic> {
         let alive = self.alive.load(Ordering::Relaxed);
         let tract = self.tract.take();
-        // Тап и метр следуют за трактом: их место — в сессии.
-        self.tap = None;
-        self.meter = LevelMeter::default();
+        self.meter = None;
         // Свежий флаг на следующий запуск: запоздалый отказ переданного тракта сбрасывает
         // свой флаг, а не флаг нового.
         self.alive = Arc::new(AtomicBool::new(true));
@@ -221,12 +183,6 @@ impl LobbyAudio {
                 None
             }
         }
-    }
-
-    /// Общее платформенное аудио для сессии комнаты: клон `Arc`, подсистема не роняется.
-    #[must_use]
-    pub fn audio(&self) -> Option<Arc<PlatformAudio>> {
-        self.audio.clone()
     }
 
     /// Подсистемы нет: селекты пусты, приложение повторяет подъём (кулдаун в `App`).
@@ -433,22 +389,10 @@ impl LobbyAudio {
         self.output_rx = Some(rx);
     }
 
-    /// Текущий уровень микрофона 0…1 из тапа тракта. Тракта нет — ноль.
-    pub fn poll_level(&mut self) -> f32 {
-        let mut frames = 0;
-        if let Some(tap) = &self.tap {
-            // Сливаем тап целиком: за один опрос могли накопиться десятки кадров.
-            while let Ok(samples) = tap.try_recv() {
-                self.meter.push(&samples);
-                frames += 1;
-            }
-        }
-        if frames == 0 {
-            // Кадров не было (тракт молчит или остановился): уровень продолжает спадать,
-            // индикатор не замирает посреди шкалы.
-            self.meter.push(&[]);
-        }
-        self.meter.level()
+    /// Текущий уровень микрофона 0…1. Тракта нет — ноль.
+    #[must_use]
+    pub fn poll_level(&self) -> f32 {
+        self.meter.as_ref().map_or(0.0, |meter| meter.poll())
     }
 
     /// Стартовал ли тракт микрофона и жив ли он: с живым трактом лобби рисует селект «Микрофон»
@@ -548,15 +492,6 @@ mod tests {
         let mut audio = LobbyAudio::start(false, false, None);
         assert!(audio.take_tract().is_none());
         assert_eq!(audio.poll_level(), 0.0);
-    }
-
-    #[test]
-    fn level_of_no_tract_is_zero() {
-        // LevelMeter — чистая часть: тракта нет, уровень ноль; кадры тишины его не поднимают.
-        let mut meter = LevelMeter::default();
-        assert_eq!(meter.push(&[0i16; 480]), 0.0);
-        let loud: Vec<i16> = (0..480).map(|i| if i % 2 == 0 { 32_767 } else { -32_768 }).collect();
-        assert!(meter.push(&loud) > 0.9);
     }
 
     #[test]

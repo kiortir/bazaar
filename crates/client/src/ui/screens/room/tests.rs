@@ -381,6 +381,51 @@ fn people_panel_is_hidden_on_narrow_windows_by_default() {
 }
 
 #[test]
+fn own_preview_starts_without_a_frame_and_resumes_after_watching_another_screen() {
+    use crate::share::view::PreviewSink;
+    use livekit::webrtc::video_frame::I420Buffer;
+
+    let ctx = egui::Context::default();
+    let mut state = room();
+    state.participants = vec![me(), anna()];
+    for (name, width) in [("Монитор 1", 320), ("Окно", 160)] {
+        let sink = PreviewSink::new(
+            state.media.preview.clone(),
+            state.media.preview_target.clone(),
+            ctx.clone(),
+        );
+        let mut buffer = I420Buffer::new_black(width, 90);
+        state.sharing = Sharing::Active(name.into());
+        let (_, _, shapes) = show_offscreen(&ctx, &mut state);
+        assert!(image_rect(&shapes).is_none(), "до первого кадра видны плитки");
+        assert!(
+            state.media.preview_target.get().is_some(),
+            "захват уже знает размер области"
+        );
+        sink.publish(&mut buffer);
+        let (_, _, shapes) = show_offscreen(&ctx, &mut state);
+        assert!(image_rect(&shapes).is_some());
+        assert_eq!(state.preview.size(), Some((width as usize, 90)));
+        let first = state.media.preview.newer(None).expect("первый кадр").serial;
+
+        state.watching = Some("a".into());
+        show_offscreen(&ctx, &mut state);
+        sink.publish(&mut buffer);
+        assert!(state.media.preview.newer(Some(first)).is_none());
+        state.watching = None;
+        show_offscreen(&ctx, &mut state);
+        sink.publish(&mut buffer);
+        assert!(state.media.preview.newer(Some(first)).is_some());
+
+        state.sharing = Sharing::Idle;
+        state.media.preview.clear();
+        show_offscreen(&ctx, &mut state);
+        assert_eq!(state.preview.size(), None);
+        assert_eq!(state.media.preview_target.get(), None);
+    }
+}
+
+#[test]
 fn preview_is_fed_only_while_it_is_shown() {
     let ctx = egui::Context::default();
     let mut state = room();

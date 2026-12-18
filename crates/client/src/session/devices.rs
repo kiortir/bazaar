@@ -9,12 +9,7 @@ use super::{Device, UiEvent};
 
 /// Списки устройств и системные дефолты. Дефолты — идентификаторы устройств, с которыми
 /// де-факто работает звук, пока явный выбор не сделан; отчёт отмечает их в комнате.
-pub(crate) fn device_lists(
-    audio: Option<&PlatformAudio>,
-) -> (Vec<Device>, Vec<Device>, Option<String>, Option<String>) {
-    let Some(audio) = audio else {
-        return (Vec::new(), Vec::new(), None, None);
-    };
+pub(crate) fn device_lists(audio: &PlatformAudio) -> (Vec<Device>, Vec<Device>, Option<String>, Option<String>) {
     let microphones = audio
         .recording_devices()
         .map(|device| Device {

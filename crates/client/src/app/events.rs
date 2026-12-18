@@ -530,10 +530,14 @@ impl App {
                     view.picker.thumbnail(kind, id, image);
                 }
             }
-            UiEvent::Sharing { state, generation } => {
+            UiEvent::Sharing {
+                session,
+                state,
+                generation,
+            } => {
                 // Событие прежнего поколения применяться не должно целиком — включая очистку
                 // превью: это состояние показа, которого уже нет.
-                if generation >= self.sharing_generation {
+                if session == self.session_seq && generation >= self.sharing_generation {
                     self.sharing_generation = generation;
                     // Показа нет: кадры своего превью больше не нужны.
                     if !matches!(state, Sharing::Active(_) | Sharing::Starting) {
@@ -550,9 +554,15 @@ impl App {
                     view.watching_changed(identity);
                 }
             }
-            UiEvent::ShareFailed { reason } => {
+            UiEvent::ShareFailed {
+                session,
+                generation,
+                reason,
+            } => {
                 // Показ не начался: «Что показать» открывается снова с причиной (раздел 8).
-                if let Some(view) = self.room_view()
+                if session == self.session_seq
+                    && generation == self.sharing_generation
+                    && let Some(view) = self.room_view()
                     && view.sharing == Sharing::Idle
                 {
                     view.picker.failed(reason);

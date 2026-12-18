@@ -445,7 +445,7 @@ impl Capture {
             .name("screen-capture".to_string())
             .spawn({
                 let stop = stop.clone();
-                move || capture_loop(&target, id, &slot, &stop, first_tx, &failed, preview)
+                move || capture_loop(&target, id, &slot, &stop, first_tx, &failed, &preview)
             })
             .map_err(|error| format!("не удалось запустить захват: {error}"))?;
         Ok((
@@ -539,8 +539,7 @@ fn capture_loop(
     stop: &Arc<AtomicBool>,
     first: oneshot::Sender<First>,
     failed: &UnboundedSender<CaptureFailed>,
-    // PreviewSink должен владеться: замыкание кадра SDK требует 'static.
-    preview: PreviewSink,
+    preview: &PreviewSink,
 ) {
     prepare_thread();
     let Some(mut capturer) = capturer(target.kind) else {
@@ -563,6 +562,7 @@ fn capture_loop(
         let seen = seen.clone();
         let slot = slot.clone();
         let last = last.clone();
+        let preview = preview.clone();
         move |result| on_frame(result, &seen, &slot, &last, &preview)
     });
 
@@ -648,7 +648,7 @@ fn capture_loop(
                 Duration::from_secs(1).as_secs_f32() / period.as_secs_f32()
             );
         }
-        repeat_if_static(&mut last_new_frame_at, &last, slot);
+        repeat_if_static(&mut last_new_frame_at, &last, slot, preview);
         // Отставший цикл не наверстывает упущенное: следующий кадр идёт через полный период.
         next = next.max(Instant::now()) + period;
         if !sleep_until(stop, next) {
@@ -664,17 +664,21 @@ fn repeat_if_static(
     last_new_frame_at: &mut Instant,
     last: &Mutex<Option<LastFrame>>,
     slot: &OnceLock<NativeVideoSource>,
+    preview: &PreviewSink,
 ) {
     if last_new_frame_at.elapsed() < REPEAT_FRAME_AFTER {
         return;
     }
     let snapshot = last.lock().unwrap_or_else(PoisonError::into_inner).clone();
     if let (Some(source), Some(frame)) = (slot.get(), snapshot) {
+        // Неподвижное окно могло прислать кадр до открытия области превью.
+        let mut buffer = frame.buffer();
+        preview.publish(&mut buffer);
         source.capture_frame(&VideoFrame {
             rotation: VideoRotation::VideoRotation0,
             timestamp_us: 0,
             frame_metadata: None,
-            buffer: frame.buffer(),
+            buffer,
         });
         *last_new_frame_at = Instant::now();
     }

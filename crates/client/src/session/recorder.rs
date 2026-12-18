@@ -585,15 +585,16 @@ mod tests {
 
     #[tokio::test]
     async fn queued_frames_are_written_whole_without_silence() {
-        let started = Instant::now();
         let parent = temp_parent();
         let recording = Recording::start(&parent, "Штаб", "room1", SystemTime::now()).unwrap();
         let folder = recording.folder().to_path_buf();
         let (tx, rx) = mpsc::channel();
         let (interrupted_tx, _interrupted_rx) = tokio::sync::mpsc::unbounded_channel();
-        let writer = thread::spawn(move || write_loop(recording, &rx, started, &interrupted_tx));
+        // Одна шкала времени для входа, звука и остановки. Иначе при медленном
+        // создании файлов первые синтетические кадры окажутся раньше входа.
+        let started = Instant::now();
         tx.send(Message::Joined {
-            at: Instant::now(),
+            at: started,
             identity: "me".to_string(),
             name: "Я".to_string(),
         })
@@ -609,10 +610,12 @@ mod tests {
         }
         let (reply, done) = oneshot::channel();
         tx.send(Message::Stop {
-            at: Instant::now(),
+            at: started + Duration::from_millis(500),
             reply,
         })
         .unwrap();
+        // К началу чтения все кадры уже ждут в очереди, как после затора.
+        let writer = thread::spawn(move || write_loop(recording, &rx, started, &interrupted_tx));
         tokio::time::timeout(STOP_TIMEOUT, done)
             .await
             .unwrap()
@@ -623,10 +626,9 @@ mod tests {
         let file = fs::read(folder.join("01_track.wav")).unwrap();
         let data_bytes = u32::from_le_bytes(file[40..44].try_into().unwrap()) as usize;
         assert_eq!(file.len(), 44 + data_bytes, "заголовок сходится с файлом");
-        // 50 кадров по 10 мс идут подряд, без тишины между ними. За ними записи может быть
-        // тишина до момента остановки: тест не зависит от того, как быстро работала машина.
+        // 50 кадров по 10 мс идут подряд, без тишины между ними.
         let tone = 2 * 50 * 480;
-        assert!(data_bytes >= tone, "полсекунды звука на месте, а их {data_bytes} байт");
+        assert_eq!(data_bytes, tone, "ровно полсекунды звука");
         assert!(
             file[44..44 + tone].chunks(2).all(|pair| pair == [7, 0]),
             "тишины между кадрами нет"

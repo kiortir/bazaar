@@ -105,6 +105,9 @@ pub struct JoinParams {
 
 use crate::audio::tract::MicTract;
 
+/// Общая подсистема может запуститься уже после входа в комнату.
+pub type RoomAudio = tokio::sync::oneshot::Receiver<Arc<PlatformAudio>>;
+
 /// Живой тракт микрофона, переданный лобби сессии на входе в комнату: устройство, на котором
 /// он стоит, и сам тракт. Сессия публикует его без старта захвата — прогрев лобби (захват,
 /// обработка, сошедшиеся автогейн и `DFN`) переиспользуется.
@@ -288,10 +291,10 @@ pub enum UiEvent {
         id: u64,
         image: egui::ColorImage,
     },
-    /// Состояние показа с поколением: `generation` растёт с каждым принятым стартом
-    /// показа; позднее событие прежнего поколения («Idle» от снятия старого показа,
-    /// доехавшее после нового старта) окно отбрасывает (OW-13).
+    /// Поколение показа растёт только в пределах одной встречи. Запоздалое
+    /// завершение предыдущей встречи отбрасываем до сравнения поколений.
     Sharing {
+        session: u64,
         state: Sharing,
         generation: u64,
     },
@@ -304,6 +307,8 @@ pub enum UiEvent {
     MicLevel(f32),
     /// Показ не начался не из-за связи; окно открывает «Что показать» снова с причиной.
     ShareFailed {
+        session: u64,
+        generation: u64,
         reason: String,
     },
     /// Экран выбранного участника не принимается; основная область сообщает имя и причину.
@@ -368,7 +373,7 @@ pub fn spawn(
     microphone_on: bool,
     enhanced_noise_suppression_on: bool,
     warm: Option<WarmMic>,
-    audio: Option<Arc<PlatformAudio>>,
+    audio: Option<RoomAudio>,
     sink: SessionSink,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
     session: u64,

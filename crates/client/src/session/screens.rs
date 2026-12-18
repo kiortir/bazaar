@@ -71,6 +71,7 @@ pub(crate) fn local_shares_screen(local: &LocalParticipant) -> bool {
 pub(crate) async fn stop_share(
     local: &LocalParticipant,
     share: ScreenShare,
+    session: u64,
     generation: u64,
     tx: &mpsc::UnboundedSender<UiEvent>,
 ) {
@@ -78,6 +79,7 @@ pub(crate) async fn stop_share(
         log::warn!("показ экрана: {error}");
     }
     let _ = tx.send(UiEvent::Sharing {
+        session,
         state: Sharing::Idle,
         generation,
     });
