@@ -16,12 +16,11 @@ use livekit::e2ee::{
 use livekit::prelude::*;
 use tokio::sync::mpsc;
 
-use crate::audio::devices::LevelMeter;
 use crate::audio::tract::MicTract;
 use crate::session::devices::{DevicesReport, device_lists};
 use crate::session::indicator::{self, Recorders, Signal};
 use crate::session::mic_worker::{MicJob, MicOutcome, spawn_mic_job};
-use crate::session::microphone::{MicAction, drain_level, mic_action, sync_level_tap};
+use crate::session::microphone::{MicAction, mic_action, sync_level_tap};
 use crate::session::participants::{
     codec_name, note_screen, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
 };
@@ -124,9 +123,7 @@ pub(crate) async fn run(
     let mut microphone: Option<String> = warm_device;
     let mut tract: Option<MicTract> = warm_tract;
     let mut enhanced_noise_suppression = enhanced_noise_suppression_on;
-    // Уровень своего микрофона: тап обработанных кадров тракта и накопитель уровня.
-    let mut level_tap: Option<std::sync::mpsc::Receiver<Vec<i16>>> = None;
-    let mut level_meter = LevelMeter::default();
+    let mut level_meter = None;
     let mut level_sent = 0.0f32;
     // Ошибки тракта приходят из его задачи: захват не открылся, устройство исчезло на ходу.
     let (tract_failed_tx, mut tract_failed_rx) = mpsc::unbounded_channel::<String>();
@@ -184,12 +181,7 @@ pub(crate) async fn run(
         }
     };
     let _ = initial_mic_tx.send(initial_job);
-    sync_level_tap(
-        tract.as_ref(),
-        published.is_some() && !mic_muted,
-        &mut level_tap,
-        &mut level_meter,
-    );
+    sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_meter);
 
     for notice in notices {
         let _ = tx.send(UiEvent::Notice(notice));
@@ -676,7 +668,7 @@ pub(crate) async fn run(
                             if let Some(recording) = &mut recording {
                                 recording.detach(&local_identity);
                             }
-                            sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
+                            sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_meter);
                         }
                         send_participants!();
                     }
@@ -702,7 +694,7 @@ pub(crate) async fn run(
                             // Эфир вернулся и по эху сервера: запоздалое «Muted» от заглушенной
                             // публикации могло закрыть тап уровня уже после включения — зеркалим
                             // ветвь `TrackMuted`, иначе индикатор молчит до смены эфира.
-                            sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
+                            sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_meter);
                         }
                         send_participants!();
                     }
@@ -756,7 +748,6 @@ pub(crate) async fn run(
                             sync_level_tap(
                                 Some(tract),
                                 published.is_some() && !mic_muted,
-                                &mut level_tap,
                                 &mut level_meter,
                             );
                         }
@@ -782,7 +773,6 @@ pub(crate) async fn run(
                         sync_level_tap(
                             tract.as_ref(),
                             published.is_some() && !mic_muted,
-                            &mut level_tap,
                             &mut level_meter,
                         );
                     }
@@ -872,7 +862,7 @@ pub(crate) async fn run(
                     SessionCommand::Leave => break End::Left,
                     SessionCommand::SetMicrophone(on) => {
                         apply_microphone!(on);
-                        sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
+                        sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_meter);
                         send_participants!();
                     }
                     SessionCommand::SelectMicrophone(id) => {
@@ -1132,7 +1122,7 @@ pub(crate) async fn run(
                     // Факт заглушки читаем из публикации: работник ставил её по приказу.
                     mic_muted = local.get_track_publication(&sid).is_some_and(|p| p.is_muted());
                     published = Some(sid);
-                    sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
+                    sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_meter);
                     // Событие SDK о публикации могло обогнать исход работника: тракта тогда
                     // ещё не было, и запись своего микрофона не началась. Здесь обе части
                     // на месте — запись начинается сразу, не дожидаясь републикации.
@@ -1171,7 +1161,7 @@ pub(crate) async fn run(
                 // Слив очереди мог передвинуть заглушку (включение при занятом работнике):
                 // тап уровня следует за эфиром, как и тап записи, который ставит сама
                 // ветвь «Unmute». Без него индикатор молчит до следующей смены эфира.
-                sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
+                sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_meter);
                 // Строки участников — после слива очереди: слитый Mute/Unmute передвигает
                 // заглушку уже после строк исхода; без изменений дифф-макрос — no-op.
                 send_participants!();
@@ -1196,7 +1186,7 @@ pub(crate) async fn run(
                 tract = None;
                 // Заглушки без публикации не бывает: следующее включение публикует заново.
                 mic_muted = false;
-                sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_tap, &mut level_meter);
+                sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_meter);
                 let _ = tx.send(UiEvent::Notice(format!("Микрофон недоступен: {error}")));
                 // Кнопка могла остаться «в процессе» или включённой: тракта нет — выключена.
                 send_microphone!();
@@ -1324,7 +1314,7 @@ pub(crate) async fn run(
             }
             // Уровень своего микрофона: окно показывает его в поповере устройств.
             _ = level_tick.tick() => {
-                let level = drain_level(level_tap.as_ref(), &mut level_meter);
+                let level = level_meter.as_ref().map_or(0.0, |meter| meter.poll());
                 #[expect(
                     clippy::float_cmp,
                     reason = "уровень каждый тик считается одним и тем же детерминированным путём: точное равенство и означает «не изменился»"

@@ -3,60 +3,33 @@
 //! (`mic_worker`); «выключение» — мгновенная заглушка публикации: трек остаётся
 //! в комнате, включение снимает заглушку тем же путём.
 
+use std::sync::Arc;
+
 use livekit::options::AudioEncoding;
 use livekit::prelude::*;
 
-use crate::audio::devices::LevelMeter;
+use crate::audio::level::LevelMeter;
 use crate::audio::tract::MicTract;
 
-/// Сливает кадры тапа тракта в накопитель уровня и возвращает уровень 0…1. Кадров не было —
-/// уровень продолжает спадать (индикатор не замирает); тапа нет — ноль.
-pub(crate) fn drain_level(tap: Option<&std::sync::mpsc::Receiver<Vec<i16>>>, meter: &mut LevelMeter) -> f32 {
-    let mut frames = 0;
-    if let Some(tap) = tap {
-        while let Ok(samples) = tap.try_recv() {
-            meter.push(&samples);
-            frames += 1;
-        }
-    }
-    if frames == 0 {
-        meter.push(&[]);
-    }
-    meter.level()
-}
-
-/// Тап уровня следует за эфиром, а не за трактом: «выключение» оставляет и тракт,
-/// и публикацию, но индикатор показывает то, что в эфире. Вызывается после каждой
-/// смены публикации, заглушки или тракта.
-#[expect(
-    clippy::expect_used,
-    reason = "инвариант: публикация без живого тракта не бывает — разбор в тестах level_tap_follows"
-)]
-pub(crate) fn sync_level_tap(
-    tract: Option<&MicTract>,
-    published: bool,
-    tap: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>,
-    meter: &mut LevelMeter,
-) {
-    level_tap_follows(published, tap, meter, || {
-        tract.expect("публикация есть — тракт жив").add_tap()
+/// Индикатор следит только за эфиром. Заглушка оставляет тракт живым,
+/// но закрывает индикатор, чтобы после включения уровень начинался с нуля.
+#[expect(clippy::expect_used, reason = "инвариант: публикация без живого тракта не бывает")]
+pub(crate) fn sync_level_tap(tract: Option<&MicTract>, published: bool, meter: &mut Option<Arc<LevelMeter>>) {
+    level_tap_follows(published, meter, || {
+        tract.expect("публикация есть — тракт жив").level_meter()
     });
 }
 
-/// Ядро «тап следует за публикацией» без самого тракта (настоящий тракт для теста требует захват
-/// аудиоустройства): тап переоткрывается, когда микрофон в эфире, а тапа нет; вне эфира тапа нет,
-/// накопитель сброшен.
+/// Повторное подтверждение публикации не должно сбрасывать уровень.
 pub(crate) fn level_tap_follows(
     published: bool,
-    tap: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>,
-    meter: &mut LevelMeter,
-    open: impl FnOnce() -> std::sync::mpsc::Receiver<Vec<i16>>,
+    meter: &mut Option<Arc<LevelMeter>>,
+    open: impl FnOnce() -> Arc<LevelMeter>,
 ) {
-    if !published {
-        *tap = None;
-        *meter = LevelMeter::default();
-    } else if tap.is_none() {
-        *tap = Some(open());
+    if published {
+        meter.get_or_insert_with(open);
+    } else {
+        *meter = None;
     }
 }
 

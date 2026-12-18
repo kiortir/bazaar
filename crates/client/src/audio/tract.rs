@@ -24,7 +24,7 @@
 
 use nnnoiseless::DenoiseState;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource, native::NativeAudioSource};
@@ -33,6 +33,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::audio::capture::Capture;
 use crate::audio::enhance::DfnFilter;
 use crate::audio::enhance::stage::ThreadStage;
+use crate::audio::level::LevelMeter;
 
 /// Частота тракта, Гц — как у записи.
 const RATE: u32 = 48_000;
@@ -65,8 +66,7 @@ enum Control {
 /// после чего тракт надо считать остановленным.
 pub(crate) struct MicTract {
     control: UnboundedSender<Control>,
-    /// Приёмники обработанных кадров (запись). Мёртвые убираются при отправке.
-    taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
+    taps: Arc<Mutex<Taps>>,
     source: NativeAudioSource,
 }
 
@@ -97,7 +97,7 @@ impl MicTract {
         // Синхронное ожидание старта WASAPI занимает миллисекунды; блокировать рабочий
         // поток tokio на дольше нечему.
         let capture = Capture::start(device, frames_tx.clone(), ended_tx.clone())?;
-        let taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>> = Arc::default();
+        let taps = Arc::<Mutex<Taps>>::default();
         rt_spawn(TractWiring {
             source: source.clone(),
             capture,
@@ -147,11 +147,20 @@ impl MicTract {
             .map_err(|_| "тракт микрофона мёртв: перепривязать каналы отказов нельзя".to_string())
     }
 
+    /// При передаче микрофона из лобби в комнату индикатор начинает с нуля.
+    pub(crate) fn level_meter(&self) -> Arc<LevelMeter> {
+        self.taps.lock().expect("мьютекс подписок не отравлен").level_meter()
+    }
+
     /// Приёмник обработанных кадров для записи. Вызывается один раз на публикацию;
     /// отвалить подписку можно, только бросив приёмник — тракт сам уберёт мёртвый канал.
     pub(crate) fn add_tap(&self) -> std::sync::mpsc::Receiver<Vec<i16>> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.taps.lock().expect("мьютокс тапов не отравлен").push(tx);
+        self.taps
+            .lock()
+            .expect("мьютекс подписок не отравлен")
+            .recordings
+            .push(tx);
         rx
     }
 }
@@ -167,7 +176,7 @@ struct TractWiring {
     control_rx: UnboundedReceiver<Control>,
     ended_tx: UnboundedSender<String>,
     ended_rx: UnboundedReceiver<String>,
-    taps: Arc<Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>>,
+    taps: Arc<Mutex<Taps>>,
     enhanced_noise_suppression: bool,
     failures: UnboundedSender<String>,
     enhanced_failures: UnboundedSender<String>,
@@ -274,7 +283,7 @@ async fn run_tract(wiring: TractWiring) {
                                 let _ = failures.send("источник микрофона закрылся".to_string());
                                 return;
                             }
-                            publish_to_taps(&taps, &air);
+                            taps.lock().expect("мьютекс подписок не отравлен").publish(&air);
                         }
                         // Ошибка нити DFN не останавливает тракт: воздух уже на RNNoise.
                         // Причина уходит в сессию — та пишет её в журнал и показывает окну
@@ -294,10 +303,27 @@ async fn run_tract(wiring: TractWiring) {
     }
 }
 
-/// Отдаёт обработанные кадры подписчикам записи; отваленные каналы убирает.
-fn publish_to_taps(taps: &Mutex<Vec<std::sync::mpsc::Sender<Vec<i16>>>>, samples: &[i16]) {
-    let mut taps = taps.lock().expect("мьютокс тапов не отравлен");
-    taps.retain(|tap| tap.send(samples.to_vec()).is_ok());
+/// Индикатор один на тракт. Когда окно закрывает лобби или микрофон заглушён,
+/// владелец отпускает индикатор и тракт перестаёт вычислять уровень.
+#[derive(Default)]
+struct Taps {
+    level: Weak<LevelMeter>,
+    recordings: Vec<std::sync::mpsc::Sender<Vec<i16>>>,
+}
+
+impl Taps {
+    fn level_meter(&mut self) -> Arc<LevelMeter> {
+        let meter = Arc::default();
+        self.level = Arc::downgrade(&meter);
+        meter
+    }
+
+    fn publish(&mut self, samples: &[i16]) {
+        if let Some(meter) = self.level.upgrade() {
+            meter.push(samples);
+        }
+        self.recordings.retain(|tap| tap.send(samples.to_vec()).is_ok());
+    }
 }
 
 /// Отсчёт i16 в масштабе 16-бит PCM: фильтр ждёт ±32768, а не нормализованный float.
@@ -460,6 +486,35 @@ impl AutoGain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paused_meter_keeps_only_the_current_level_and_recording_gets_every_frame() {
+        let mut taps = Taps::default();
+        let meter = taps.level_meter();
+        let loud = [i16::MAX; FRAME];
+        for _ in 0..10_000 {
+            taps.publish(&loud);
+        }
+        assert!(taps.recordings.is_empty(), "индикатор не подписывается на копии звука");
+        let (tx, rx) = std::sync::mpsc::channel();
+        taps.recordings.push(tx);
+        let silence = [0; FRAME];
+        for _ in 0..150 {
+            taps.publish(&silence);
+        }
+        assert_eq!(meter.poll(), 0.0, "за время паузы старый пик успел погаснуть");
+        taps.publish(&loud);
+        assert!(meter.poll() > 0.9);
+        drop(meter);
+        assert!(taps.level.upgrade().is_none());
+        taps.publish(&silence);
+        for _ in 0..150 {
+            assert_eq!(rx.try_recv().unwrap(), silence);
+        }
+        assert_eq!(rx.try_recv().unwrap(), loud);
+        assert_eq!(rx.try_recv().unwrap(), silence);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn pcm_conversions_are_exact() {
