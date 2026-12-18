@@ -462,6 +462,7 @@ pub(crate) async fn run(
         () => {
             share = None;
             let _ = tx.send(UiEvent::Sharing {
+                session,
                 state: Sharing::Idle,
                 generation: share_generation,
             });
@@ -966,6 +967,7 @@ pub(crate) async fn run(
                         if let Some(active) = &share {
                             // Показ уже идёт: окно получает ответ и не остаётся в «запускается».
                             let _ = tx.send(UiEvent::Sharing {
+                                session,
                                 state: Sharing::Active(active.label.clone()),
                                 generation: share_generation,
                             });
@@ -973,12 +975,13 @@ pub(crate) async fn run(
                             // Запуск уже идёт: новое нажатие его не отменяет и второй не начинает.
                             stop_share_when_started = false;
                             let _ = tx.send(UiEvent::Sharing {
+                                session,
                                 state: Sharing::Starting,
                                 generation: share_generation,
                             });
                         } else if room.connection_state() != ConnectionState::Connected {
                             // Показ нельзя начать во время переподключения: трек ушёл бы в мёртвую комнату.
-                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Idle, generation: share_generation });
+                            let _ = tx.send(UiEvent::Sharing { session, state: Sharing::Idle, generation: share_generation });
                             let _ = tx.send(UiEvent::Notice(format!("Не удалось начать показ экрана: {NOT_CONNECTED}")));
                         } else {
                             // Новый показ — новое поколение: поздние события прежнего показа
@@ -993,6 +996,7 @@ pub(crate) async fn run(
                                 let _ = started_tx.send(ScreenShare::start(&local, target, failed, preview).await);
                             }));
                             let _ = tx.send(UiEvent::Sharing {
+                                session,
                                 state: Sharing::Starting,
                                 generation: share_generation,
                             });
@@ -1003,11 +1007,11 @@ pub(crate) async fn run(
                             // Снятие публикации уходит в сторону: цикл событий не ждёт сеть.
                             let lp = room.local_participant();
                             let tx = tx.clone();
-                            tokio::spawn(async move { stop_share(&lp, started, share_generation, &tx).await });
+                            tokio::spawn(async move { stop_share(&lp, started, session, share_generation, &tx).await });
                         } else if share_starting.is_some() {
                             // Запуск ещё идёт: когда он закончится, свежий показ сразу остановится.
                             stop_share_when_started = true;
-                            let _ = tx.send(UiEvent::Sharing { state: Sharing::Idle, generation: share_generation });
+                            let _ = tx.send(UiEvent::Sharing { session, state: Sharing::Idle, generation: share_generation });
                         }
                     }
                     SessionCommand::Watch(choice) => {
@@ -1210,7 +1214,7 @@ pub(crate) async fn run(
                     // Снятие уходит в сторону — цикл событий не ждёт сеть.
                     let lp = room.local_participant();
                     let tx = tx.clone();
-                    tokio::spawn(async move { stop_share(&lp, started, share_generation, &tx).await });
+                    tokio::spawn(async move { stop_share(&lp, started, session, share_generation, &tx).await });
                 }
             }
             // Запуск показа закончился в стороне: трек опубликован или захватчик отказал.
@@ -1223,10 +1227,11 @@ pub(crate) async fn run(
                         // Снятие уходит в сторону — цикл событий не ждёт сеть.
                         let lp = room.local_participant();
                         let tx = tx.clone();
-                        tokio::spawn(async move { stop_share(&lp, started, share_generation, &tx).await });
+                        tokio::spawn(async move { stop_share(&lp, started, session, share_generation, &tx).await });
                     }
                     Some(Ok(started)) => {
                         let _ = tx.send(UiEvent::Sharing {
+                            session,
                             state: Sharing::Active(started.label.clone()),
                             generation: share_generation,
                         });
@@ -1234,8 +1239,8 @@ pub(crate) async fn run(
                     }
                     Some(Err(text)) => {
                         log::warn!("показ экрана не начался: {text}");
-                        let _ = tx.send(UiEvent::Sharing { state: Sharing::Idle, generation: share_generation });
-                        let _ = tx.send(UiEvent::ShareFailed { reason: text });
+                        let _ = tx.send(UiEvent::Sharing { session, state: Sharing::Idle, generation: share_generation });
+                        let _ = tx.send(UiEvent::ShareFailed { session, generation: share_generation, reason: text });
                     }
                     None => {}
                 }

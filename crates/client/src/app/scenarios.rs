@@ -221,10 +221,18 @@ fn join_failure_recovers_with_retry() {
     );
 }
 
+fn confirm_share(app: &mut App, monitor: &CaptureTarget) {
+    let view = app.room_view().unwrap();
+    view.picker.choose(monitor);
+    let target = view.picker.confirm().expect("источник выбран");
+    app.start_share(target);
+}
+
 #[test]
 fn screen_share_starts_stops_and_survives_failure() {
     let mut app = app_in_lobby();
     let mut rx = join(&mut app);
+    let session = app.session_seq;
     let monitor = CaptureTarget {
         kind: CaptureKind::Screen,
         id: 1,
@@ -248,12 +256,7 @@ fn screen_share_starts_stops_and_survives_failure() {
     );
 
     // «Показывать»: выбор и подтверждение — как это делает `ui()` через `show_what_to_show`.
-    let target = {
-        let view = app.room_view().unwrap();
-        view.picker.choose(&monitor);
-        view.picker.confirm().expect("источник выбран")
-    };
-    app.start_share(target);
+    confirm_share(&mut app, &monitor);
     assert_eq!(app.room_view().unwrap().sharing, Sharing::Starting);
     assert_eq!(
         drain(&mut rx),
@@ -266,6 +269,7 @@ fn screen_share_starts_stops_and_survives_failure() {
     feed(
         &mut app,
         UiEvent::Sharing {
+            session,
             state: Sharing::Active("Монитор 1".to_string()),
             generation: 1,
         },
@@ -281,6 +285,7 @@ fn screen_share_starts_stops_and_survives_failure() {
     feed(
         &mut app,
         UiEvent::Sharing {
+            session,
             state: Sharing::Idle,
             generation: 1,
         },
@@ -291,12 +296,7 @@ fn screen_share_starts_stops_and_survives_failure() {
     app.handle_room_action(RoomAction::PickScreenSource);
     assert_eq!(drain(&mut rx), vec![SessionCommand::ListCaptureSources]);
     feed(&mut app, UiEvent::CaptureSources(Ok(vec![monitor.clone()])));
-    let target = {
-        let view = app.room_view().unwrap();
-        view.picker.choose(&monitor);
-        view.picker.confirm().expect("источник выбран")
-    };
-    app.start_share(target);
+    confirm_share(&mut app, &monitor);
     assert_eq!(
         drain(&mut rx),
         vec![SessionCommand::StartScreenShare {
@@ -309,13 +309,16 @@ fn screen_share_starts_stops_and_survives_failure() {
     feed(
         &mut app,
         UiEvent::Sharing {
+            session,
             state: Sharing::Idle,
-            generation: 1,
+            generation: 2,
         },
     );
     feed(
         &mut app,
         UiEvent::ShareFailed {
+            session,
+            generation: 2,
             reason: "захватчик не смог начать захват".to_string(),
         },
     );
