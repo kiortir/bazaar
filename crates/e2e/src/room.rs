@@ -22,6 +22,8 @@ use kiotalk_client::share::view::{LatestFrame, ScreenTarget};
 pub struct Member {
     commands: tokio::sync::mpsc::UnboundedSender<SessionCommand>,
     events: tokio::sync::mpsc::UnboundedReceiver<UiEvent>,
+    /// Последний декодированный кадр позволяет отличить объявленный показ от работающего.
+    pub frame: Arc<LatestFrame>,
     /// Runtime живёт вместе с участником: задача сессии крутится в нём.
     rt: tokio::runtime::Runtime,
 }
@@ -72,10 +74,11 @@ impl Member {
     fn start_session(target: Target, microphone_on: bool, warm: Option<WarmMic>, rt: tokio::runtime::Runtime) -> Self {
         let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
         let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let frame = Arc::new(LatestFrame::default());
         let sink = SessionSink {
             events: events_tx,
             repaint: Context::default(),
-            frame: Arc::new(LatestFrame::default()),
+            frame: Arc::clone(&frame),
             screen: Arc::new(ScreenTarget::default()),
             cursor: Arc::new(CursorState::default()),
             preview: Arc::new(LatestFrame::default()),
@@ -94,7 +97,12 @@ impl Member {
             0,
             rt.handle(),
         ));
-        Self { commands, events, rt }
+        Self {
+            commands,
+            events,
+            frame,
+            rt,
+        }
     }
 
     /// Шлёт команду сессии.

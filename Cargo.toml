@@ -1,9 +1,15 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/livekit"]
 members = [
     "crates/core", "crates/client", "crates/admin", "crates/link-service",
     "crates/e2e", "crates/patchgen", "crates/asr", "crates/publication",
 ]
+
+# OW-36. Освобождаем видеопередатчик при остановке показа. Условия
+# возврата на опубликованный SDK и исходная версия в vendor/livekit/KIOTALK.md.
+[patch.crates-io]
+livekit = { path = "vendor/livekit" }
 
 [workspace.dependencies]
 kiotalk-core = { path = "crates/core" }

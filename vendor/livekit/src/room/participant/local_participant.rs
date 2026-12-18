@@ -736,10 +736,17 @@ impl LocalParticipant {
         let publication = self.remove_publication(sid);
         if let Some(TrackPublication::Local(publication)) = publication {
             let track = publication.track().unwrap();
-            let remove_result = {
-                let sender = track.transceiver().unwrap().sender();
-                self.inner.rtc_engine.remove_track(sender)
-            };
+            let transceiver = track.transceiver().unwrap();
+            let remove_result = self.inner.rtc_engine.remove_track(transceiver.sender());
+            // Kiotalk OW-36. Для каждого показа SDK создаёт новый передатчик.
+            // Без stop() старый держит кодировщик до выхода из комнаты.
+            // Останавливаем до согласования. Если соединение уже закрылось,
+            // всё равно освобождаем публикацию и уведомляем подписчиков.
+            if remove_result.is_ok() && track.source() == TrackSource::Screenshare {
+                if let Err(error) = transceiver.stop() {
+                    log::warn!("Не удалось остановить передатчик экрана: {error:?}");
+                }
+            }
 
             // The peer connection may already be closed after a server-initiated
             // disconnect. Always release the local publication/track graph even

@@ -3801,8 +3801,6 @@ checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 [[package]]
 name = "livekit"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9282be49908ca8027d7339538887d5f32b2a012b6b767754496bb778c61eee00"
 dependencies = [
  "bmrng",
  "bytes",
