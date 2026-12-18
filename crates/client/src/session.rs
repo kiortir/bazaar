@@ -105,6 +105,9 @@ pub struct JoinParams {
 
 use crate::audio::tract::MicTract;
 
+/// Общая подсистема может запуститься уже после входа в комнату.
+pub type RoomAudio = tokio::sync::oneshot::Receiver<Arc<PlatformAudio>>;
+
 /// Живой тракт микрофона, переданный лобби сессии на входе в комнату: устройство, на котором
 /// он стоит, и сам тракт. Сессия публикует его без старта захвата — прогрев лобби (захват,
 /// обработка, сошедшиеся автогейн и `DFN`) переиспользуется.
@@ -368,7 +371,7 @@ pub fn spawn(
     microphone_on: bool,
     enhanced_noise_suppression_on: bool,
     warm: Option<WarmMic>,
-    audio: Option<Arc<PlatformAudio>>,
+    audio: Option<RoomAudio>,
     sink: SessionSink,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
     session: u64,

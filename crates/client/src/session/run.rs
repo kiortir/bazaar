@@ -35,9 +35,9 @@ use crate::share::view::{PreviewSink, Viewer, Watch};
 
 use super::{
     ANNOUNCE, ANNOUNCE_FLUSH, AUDIO_UNAVAILABLE, CHOICE_GRACE, CLOSE_TIMEOUT, CONNECTION_CONNECTED, CONNECTION_LOST,
-    CURSOR_REPAINT, DEVICES_REFRESH, DUPLICATE_IDENTITY_NOTICE, Device, JoinParams, LEVEL_TICK, ParticipantRow,
-    RecordingState, SHARE_STOP_TIMEOUT, SOURCE_GONE_NOTICE, SOURCES_TIMEOUT, SOURCES_TIMEOUT_NOTICE, SessionCommand,
-    SessionSink, Sharing, Target, UiEvent, WATCH_STALL, WarmMic,
+    CURSOR_REPAINT, DEVICES_REFRESH, DUPLICATE_IDENTITY_NOTICE, JoinParams, LEVEL_TICK, ParticipantRow, RecordingState,
+    SHARE_STOP_TIMEOUT, SOURCE_GONE_NOTICE, SOURCES_TIMEOUT, SOURCES_TIMEOUT_NOTICE, SessionCommand, SessionSink,
+    Sharing, Target, UiEvent, WATCH_STALL, WarmMic,
 };
 
 /// Так часто список участников сверяется со снимком комнаты: расхождение с истиной живёт
@@ -59,7 +59,7 @@ pub(crate) async fn run(
     microphone_on: bool,
     enhanced_noise_suppression_on: bool,
     warm: Option<WarmMic>,
-    audio: Option<std::sync::Arc<PlatformAudio>>,
+    mut waiting_audio: Option<super::RoomAudio>,
     sink: SessionSink,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
     session: u64,
@@ -94,16 +94,9 @@ pub(crate) async fn run(
         .context("не удалось подключиться к серверу")?;
     room.e2ee_manager().set_enabled(true);
 
-    // Платформенное аудио приходит из приложения (`App::shared_audio`, одно на всё
-    // приложение) и переживает сессию: ронять его здесь нельзя — teardown отключает
-    // аудиоподсистему целиком, и лобби зависает на следующем запросе устройств
-    // (инцидент 2026-11-27). Без неё встреча продолжается, но без микрофона.
-    // Сообщения о старте копятся и уходят окну после `Connected`: пока встреча не открылась,
-    // окно их не показывает.
-    let mut notices: Vec<String> = Vec::new();
-    if audio.is_none() {
-        notices.push("Аудиоустройства недоступны: списки устройств и вывод звука не работают".to_string());
-    }
+    // Подсистема живёт в приложении. Сессия получит свою ссылку через select,
+    // не задерживая вход, команды и публикацию микрофона.
+    let mut audio: Option<std::sync::Arc<PlatformAudio>> = None;
 
     // Идентификатор публикации трека микрофона. Трек публикуется всегда (решение 7.1:
     // «выключено» — это заглушка, а не снятие трека), нет публикации — публикация ещё
@@ -183,10 +176,6 @@ pub(crate) async fn run(
     let _ = initial_mic_tx.send(initial_job);
     sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_meter);
 
-    for notice in notices {
-        let _ = tx.send(UiEvent::Notice(notice));
-    }
-
     let local = room.local_participant();
     let local_identity = local.identity().to_string();
     let local_name = local.name();
@@ -236,8 +225,7 @@ pub(crate) async fn run(
     // обслуживается навсегда (инцидент 2026-11-27, два дампа). Петля встречи не может
     // стоять в нём: в ней живут участники, команды и выход — иначе зависший запрос
     // оставляет в комнате «призрака» и делает неработающими команды окна.
-    let (devices_tx, mut devices_rx) =
-        mpsc::unbounded_channel::<(Vec<Device>, Vec<Device>, Option<String>, Option<String>)>();
+    let (devices_tx, mut devices_rx) = mpsc::unbounded_channel();
     let mut devices_pending = false;
     // Последний отправленный отчёт: состав списков и выбор. Отчёт уходит при изменении
     // любого из них: состав сам по себе — недостаточное условие, смена выбора при прежнем
@@ -251,34 +239,22 @@ pub(crate) async fn run(
     let mut output_queued: Option<String> = None;
     macro_rules! request_devices {
         () => {
-            match &audio {
-                None => {
-                    // Подсистемы нет: как в прежнем синхронном пути — один пустой отчёт.
-                    let empty: (Vec<Device>, Vec<Device>) = (Vec::new(), Vec::new());
-                    devices_report.send_if_changed(&tx, &empty, microphone.as_deref(), output.as_deref());
-                }
-                Some(audio) => {
-                    if !devices_pending {
-                        devices_pending = true;
-                        let audio = std::sync::Arc::clone(audio);
-                        let devices_tx = devices_tx.clone();
-                        tokio::spawn(async move {
-                            let arrival = tokio::task::spawn_blocking(move || device_lists(Some(&audio)))
-                                .await
-                                .unwrap_or_else(|error| {
-                                    log::warn!("перечисление устройств прервано: {error}");
-                                    (Vec::new(), Vec::new(), None, None)
-                                });
-                            let _ = devices_tx.send(arrival);
-                        });
-                    }
-                }
+            // До готовности не сбрасываем сохранённый выбор пустым отчётом.
+            if let Some(audio) = &audio && !devices_pending {
+                devices_pending = true;
+                let audio = std::sync::Arc::clone(audio);
+                let devices_tx = devices_tx.clone();
+                tokio::spawn(async move {
+                    let arrival = tokio::task::spawn_blocking(move || device_lists(&audio)).await;
+                    let _ = devices_tx.send(arrival);
+                });
             }
         };
     }
     macro_rules! start_output_switch {
         ($id:expr) => {
             match &audio {
+                None if waiting_audio.is_some() => output_queued = Some($id),
                 None => {
                     let _ = tx.send(UiEvent::Notice(format!(
                         "Не удалось переключить устройство вывода: {AUDIO_UNAVAILABLE}"
@@ -306,8 +282,6 @@ pub(crate) async fn run(
             }
         };
     }
-    request_devices!();
-
     // Список участников уходит в UI диффом: `last_sent` — то, что окно уже видело.
     // `send_participants!` шлёт событие, только если список изменился; `force` —
     // форс-откат оптимистичной строки, дифф его не видит; оба запоминают отправленное.
@@ -530,6 +504,20 @@ pub(crate) async fn run(
 
     let end = loop {
         tokio::select! {
+            ready = async { waiting_audio.as_mut()?.await.ok() }, if waiting_audio.is_some() => {
+                waiting_audio = None;
+                if let Some(ready) = ready {
+                    audio = Some(ready);
+                    if let Some(id) = output_queued.take() {
+                        start_output_switch!(id);
+                    }
+                    request_devices!();
+                } else {
+                    let _ = tx.send(UiEvent::Notice(
+                        "Не удалось загрузить список аудиоустройств".to_string(),
+                    ));
+                }
+            }
             event = events.recv() => {
                 let Some(event) = event else {
                     break End::Lost(CONNECTION_LOST.to_string());
@@ -1032,12 +1020,20 @@ pub(crate) async fn run(
             // Ответ фоновой задачи со списками устройств: окну уходит отчёт, если изменился
             // состав списков или выбор (плановые опросы с тем же результатом молчат).
             lists = devices_rx.recv() => {
-                let Some((microphones, outputs, default_microphone, default_output)) = lists else { continue };
+                devices_pending = false;
+                let Some(result) = lists else { continue };
+                let (microphones, outputs, default_microphone, default_output) = match result {
+                    Ok(lists) => lists,
+                    Err(error) => {
+                        // При сбое опроса сохраняем последние устройства до следующей попытки.
+                        log::warn!("перечисление устройств прервано: {error}");
+                        continue;
+                    }
+                };
                 // Дефолт подставляется там, где явного выбора нет: поповер отмечает
                 // устройство, с которым де-факто работает звук.
                 let microphone = microphone.as_deref().or(default_microphone.as_deref());
                 let output = output.as_deref().or(default_output.as_deref());
-                devices_pending = false;
                 devices_report.send_if_changed(&tx, &(microphones, outputs), microphone, output);
             }
             // Ответ переключения устройства вывода; следом применяется отложенный выбор.

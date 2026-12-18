@@ -2349,6 +2349,90 @@ fn audio_action_spawns_when_due_and_idle() {
 }
 
 #[test]
+fn entering_a_room_before_audio_starts_does_not_cancel_device_discovery() {
+    let mut app = app_in_room();
+    let now = Instant::now();
+    assert!(matches!(app.audio_action(now), AudioAction::SpawnAttempt));
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.audio_attempt = Some(rx);
+    assert!(matches!(app.audio_action(now), AudioAction::WaitForAttempt));
+    tx.send(Err("временный отказ".into())).unwrap();
+    app.poll_audio();
+    assert!(matches!(app.audio_action(now), AudioAction::RetryLater));
+    assert!(matches!(
+        app.audio_action(Instant::now() + AUDIO_RETRY_AFTER),
+        AudioAction::SpawnAttempt
+    ));
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "нужны аудиоустройства Windows и неизменный набор устройств в течение проверки"]
+fn late_audio_reaches_the_room_and_survives_repeated_connection_teardown() {
+    use livekit::{prelude::PlatformAudio, rtc_engine::lk_runtime::LkRuntime};
+
+    let mut app = app_in_room();
+    let mut room_audio = app.audio_for_room();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.audio_attempt = Some(rx);
+    tx.send(Ok(Arc::new(PlatformAudio::new().expect("аудиоустройства Windows"))))
+        .unwrap();
+    app.poll_audio();
+    let audio = room_audio.try_recv().expect("подсистема пришла в уже открытый звонок");
+    let devices = || {
+        // Проверяем границу до collect. Раньше код ошибки -1 превращался в usize::MAX.
+        let inputs = audio.recording_devices();
+        let outputs = audio.playout_devices();
+        for count in [inputs.size_hint().1, outputs.size_hint().1] {
+            assert!(
+                count.is_some_and(|n| i16::try_from(n).is_ok()),
+                "ошибка вместо числа устройств"
+            );
+        }
+        let ids = (
+            inputs.map(|d| d.id).collect::<Vec<_>>(),
+            outputs.map(|d| d.id).collect::<Vec<_>>(),
+        );
+        assert!(
+            !ids.0.is_empty() && !ids.1.is_empty(),
+            "нужны микрофон и устройство вывода"
+        );
+        ids
+    };
+    let before = devices();
+    for _ in 0..3 {
+        let peer = LkRuntime::instance()
+            .pc_factory()
+            .create_peer_connection(livekit::webrtc::prelude::RtcConfiguration::default())
+            .expect("создание локального соединения");
+        peer.close();
+        drop(peer);
+        assert_eq!(devices(), before);
+        let next = app
+            .audio_for_room()
+            .try_recv()
+            .expect("следующий звонок получает аудио сразу");
+        assert!(Arc::ptr_eq(&audio, &next));
+    }
+}
+
+#[test]
+fn only_the_latest_room_waits_for_devices_until_the_final_failure() {
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    let mut app = app_in_lobby();
+    let mut old = app.audio_for_room();
+    let mut current = app.audio_for_room();
+    assert!(matches!(old.try_recv(), Err(TryRecvError::Closed)));
+    for _ in 0..MAX_DEAD_ATTEMPTS {
+        assert!(matches!(current.try_recv(), Err(TryRecvError::Empty)));
+        app.fail_attempt("отказ");
+        app.poll_audio();
+    }
+    assert!(matches!(current.try_recv(), Err(TryRecvError::Closed)));
+}
+
+#[test]
 fn audio_action_waits_while_attempt_in_flight_even_when_due() {
     // Попытка в полёте (имитация — канал с брошенным отправителем, FFI не трогаем):
     // вторую кадр не заводит, что бы ни показывал кулдаун.

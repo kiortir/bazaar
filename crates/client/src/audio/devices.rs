@@ -185,12 +185,6 @@ impl LobbyAudio {
         }
     }
 
-    /// Общее платформенное аудио для сессии комнаты: клон `Arc`, подсистема не роняется.
-    #[must_use]
-    pub fn audio(&self) -> Option<Arc<PlatformAudio>> {
-        self.audio.clone()
-    }
-
     /// Подсистемы нет: селекты пусты, приложение повторяет подъём (кулдаун в `App`).
     #[must_use]
     pub fn needs_audio(&self) -> bool {

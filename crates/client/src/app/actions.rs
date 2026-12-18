@@ -49,7 +49,6 @@ impl App {
         // `App::shared_audio`): сессия пользуется им по `Arc` — teardown инстанса отключает
         // подсистему целиком, и лобби виснет на следующем запросе устройств (инцидент
         // 2026-11-27).
-        let audio = lobby.audio.as_ref().and_then(LobbyAudio::audio);
         let warm = lobby.audio.as_mut().and_then(LobbyAudio::take_tract);
         // Цель входа: сессия учётной записи (адрес, токен) и комната открытого сервера.
         // Личность и имя в `LiveKit` ставит сервис в токене связи.
@@ -100,7 +99,7 @@ impl App {
             self.settings.microphone_on,
             self.settings.enhanced_noise_suppression_on,
             warm,
-            audio,
+            Some(self.audio_for_room()),
             sink,
             receiver,
             session,

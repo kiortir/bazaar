@@ -69,7 +69,7 @@ impl AudioRetry {
     }
 }
 
-/// Что кадру делать с лобби без подсистемы.
+/// Подключение аудиоустройств в лобби и комнате.
 enum AudioAction {
     /// Подсистема уже есть в `App` — подключить к лобби.
     AttachExisting,
@@ -251,6 +251,8 @@ pub struct App {
     /// аудиоподсистему целиком, и следующий запрос устройств зависает навсегда
     /// (инцидент 2026-11-27, «вис при выходе из комнаты»).
     shared_audio: Option<Arc<livekit::prelude::PlatformAudio>>,
+    /// Быстрый вход мог опередить запуск аудио. Подсистему ждёт только текущая встреча.
+    room_audio: Option<tokio::sync::oneshot::Sender<Arc<livekit::prelude::PlatformAudio>>>,
     /// Момент следующей разрешённой попытки подъёма аудиоподсистемы.
     audio_retry: AudioRetry,
     /// Приёмник фоновой попытки `PlatformAudio::new`; `None` — попытки в полёте нет.
@@ -335,6 +337,7 @@ impl App {
             screen: Screen::Login(Login::default()),
             choice: DeviceChoice::default(),
             shared_audio: None,
+            room_audio: None,
             audio_retry: AudioRetry {
                 next_at: Instant::now(),
             },
@@ -439,17 +442,37 @@ impl App {
         self.shared_audio.as_ref().map(Arc::clone)
     }
 
-    /// Что этому кадру делать с подсистемой. Ответ попытки собирает `poll_audio`
-    /// независимо от экрана; вне лобби ничего нового не заводится (`RetryLater`).
+    /// Сессия может начать работу до готовности аудио. Выход или новый вход
+    /// закрывает прежний канал, не затрагивая общую подсистему.
+    fn audio_for_room(&mut self) -> crate::session::RoomAudio {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.room_audio = Some(tx);
+        self.deliver_room_audio();
+        rx
+    }
+
+    fn deliver_room_audio(&mut self) {
+        if let Some(audio) = &self.shared_audio {
+            if let Some(tx) = self.room_audio.take() {
+                let _ = tx.send(audio.clone());
+            }
+        } else if self.audio_dead >= MAX_DEAD_ATTEMPTS {
+            // Закрытие канала сообщает сессии об окончательном отказе.
+            self.room_audio = None;
+        }
+    }
+
+    /// Продолжаем начатую в лобби попытку и повторы после входа в комнату.
     fn audio_action(&self, now: Instant) -> AudioAction {
-        let lobby_needs_audio = match &self.screen {
+        let needs_audio = match &self.screen {
             Screen::Server(state) => match &state.view {
-                ServerView::Lobby(lobby) => lobby.audio.as_ref().is_some_and(LobbyAudio::needs_audio),
-                ServerView::Room(_) => false,
+                // Во время входа тракт уже передан встрече. Второй микрофон лобби не нужен.
+                ServerView::Lobby(lobby) if !lobby.joining => lobby.audio.as_ref().is_some_and(LobbyAudio::needs_audio),
+                ServerView::Lobby(_) | ServerView::Room(_) => self.shared_audio.is_none(),
             },
             Screen::Servers(_) | Screen::Login(_) => false,
         };
-        if !lobby_needs_audio {
+        if !needs_audio {
             return AudioAction::RetryLater;
         }
         if self.audio_attempt.is_some() {
@@ -499,6 +522,7 @@ impl App {
                 }
             }
         }
+        self.deliver_room_audio();
         // 3. Действие кадра.
         match self.audio_action(Instant::now()) {
             AudioAction::AttachExisting => {
@@ -565,6 +589,7 @@ impl App {
     /// Аудио лобби: тракт стартует в tokio-контексте поверх общего платформенного аудио.
     /// Выбор устройств восстанавливается — он живёт, пока открыто приложение (решение 10).
     fn lobby_audio(&mut self) -> LobbyAudio {
+        self.room_audio = None;
         // Новое лобби — новая серия попыток: счётчик зависших сбрасывается.
         self.audio_dead = 0;
         let audio = self.platform_audio();

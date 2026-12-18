@@ -309,6 +309,12 @@ lazy_static! {
 /// When the first PlatformAudio is created, the Platform ADM is acquired.
 /// When the last PlatformAudio is dropped, the Platform ADM is released.
 struct PlatformAdmHandle {
+    // Kiotalk OW-30. Последнее закрытое соединение WebRTC завершает работу
+    // модуля аудиоустройств Windows. AdmProxy::Init при следующем входе
+    // его не запускает. Один локальный PeerConnection без треков и обмена
+    // SDP держит модуль живым между звонками и удаляется до runtime.
+    #[cfg(target_os = "windows")]
+    _audio_lifetime: libwebrtc::peer_connection::PeerConnection,
     runtime: Arc<LkRuntime>,
 }
 
@@ -489,7 +495,19 @@ impl PlatformAudio {
             playout_count
         );
 
-        let handle = Arc::new(PlatformAdmHandle { runtime });
+        #[cfg(target_os = "windows")]
+        let audio_lifetime = runtime
+            .pc_factory()
+            .create_peer_connection(Default::default())
+            .map_err(|error| {
+                runtime.release_platform_adm();
+                AudioError::OperationFailed(format!("Не удалось сохранить аудиоустройства: {error}"))
+            })?;
+        let handle = Arc::new(PlatformAdmHandle {
+            #[cfg(target_os = "windows")]
+            _audio_lifetime: audio_lifetime,
+            runtime,
+        });
         *handle_ref = Arc::downgrade(&handle);
 
         let audio = Self { handle };
@@ -608,12 +626,14 @@ impl PlatformAudio {
         (0..count).filter_map(move |index| self.playout_device_info(index))
     }
 
+    // Kiotalk OW-30. При отказе WebRTC возвращает -1. Приведение через as
+    // превращало ошибку в usize::MAX и практически бесконечное перечисление.
     fn recording_device_count(&self) -> usize {
-        self.handle.runtime.recording_devices() as usize
+        usize::try_from(self.handle.runtime.recording_devices()).unwrap_or_default()
     }
 
     fn playout_device_count(&self) -> usize {
-        self.handle.runtime.playout_devices() as usize
+        usize::try_from(self.handle.runtime.playout_devices()).unwrap_or_default()
     }
 
     fn recording_device_info(&self, index: usize) -> Option<RecordingDeviceInfo> {

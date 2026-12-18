@@ -123,6 +123,7 @@ pub(super) fn app() -> App {
         screen: Screen::Login(Login::default()),
         choice: DeviceChoice::default(),
         shared_audio: None,
+        room_audio: None,
         audio_retry: AudioRetry {
             next_at: Instant::now(),
         },
