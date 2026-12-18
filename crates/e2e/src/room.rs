@@ -24,6 +24,9 @@ pub struct Member {
     events: tokio::sync::mpsc::UnboundedReceiver<UiEvent>,
     /// Последний декодированный кадр позволяет отличить объявленный показ от работающего.
     pub frame: Arc<LatestFrame>,
+    /// Собственное изображение и размер области предпросмотра в окне отправителя.
+    pub preview: Arc<LatestFrame>,
+    pub preview_target: Arc<ScreenTarget>,
     /// Runtime живёт вместе с участником: задача сессии крутится в нём.
     rt: tokio::runtime::Runtime,
 }
@@ -75,14 +78,16 @@ impl Member {
         let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
         let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let frame = Arc::new(LatestFrame::default());
+        let preview = Arc::new(LatestFrame::default());
+        let preview_target = Arc::new(ScreenTarget::default());
         let sink = SessionSink {
             events: events_tx,
             repaint: Context::default(),
             frame: Arc::clone(&frame),
             screen: Arc::new(ScreenTarget::default()),
             cursor: Arc::new(CursorState::default()),
-            preview: Arc::new(LatestFrame::default()),
-            preview_target: Arc::new(ScreenTarget::default()),
+            preview: Arc::clone(&preview),
+            preview_target: Arc::clone(&preview_target),
         };
         // Handle не держится — как в окне (`app/actions.rs`): конец приходит событием.
         // Номер встречи 0: у приёмки одна сессия на клиента, тег ни с чем не путается.
@@ -101,6 +106,8 @@ impl Member {
             commands,
             events,
             frame,
+            preview,
+            preview_target,
             rt,
         }
     }
