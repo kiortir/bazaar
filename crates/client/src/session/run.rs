@@ -20,7 +20,7 @@ use crate::audio::tract::MicTract;
 use crate::session::devices::{DevicesReport, device_lists};
 use crate::session::indicator::{self, Recorders, Signal};
 use crate::session::mic_worker::{MicJob, MicOutcome, spawn_mic_job};
-use crate::session::microphone::{MicAction, mic_action, sync_level_tap};
+use crate::session::microphone::{MicAction, mic_action, mic_echo_matches, sync_level_tap};
 use crate::session::participants::{
     codec_name, note_screen, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
 };
@@ -644,12 +644,12 @@ pub(crate) async fn run(
                     RoomEvent::TrackMuted { publication, participant } => {
                         let identity = participant.identity().to_string();
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), false);
-                        // Эхо подтверждает, а не командует: факт заглушки читаем из публикации
-                        // (образец — ветвь републикации). Позднее эхо уже снятого мьюта не
-                        // двигает флаг, и строка участников не листает «выключен» до `TrackUnmuted`.
+                        let sid = publication.sid();
                         if identity == local_identity
                             && publication.source() == TrackSource::Microphone
-                            && local.get_track_publication(&publication.sid()).is_some_and(|p| p.is_muted())
+                            && mic_echo_matches(
+                                published.as_ref(), &sid, local.get_track_publication(&sid).map(|p| p.is_muted()), true,
+                            )
                         {
                             mic_muted = true;
                             // Эфир кончился и по эху сервера (мьют мог прийти не по кнопке):
@@ -665,12 +665,14 @@ pub(crate) async fn run(
                         let active = !publication.is_muted();
                         let identity = participant.identity().to_string();
                         set_microphone_state(&mut remote_rows, &identity, publication.source(), active);
-                        // Эхо обрабатывается, только если публикация на месте: после её снятия
-                        // запоздалое «Unmuted» заново открывало бы тап записи — микрофон
-                        // «в эфире» без эфира.
+                        // После быстрого выключения позднее «Unmuted» не должно
+                        // возобновить запись уже заглушенного микрофона.
+                        let sid = publication.sid();
                         if identity == local_identity
                             && publication.source() == TrackSource::Microphone
-                            && published.is_some()
+                            && mic_echo_matches(
+                                published.as_ref(), &sid, local.get_track_publication(&sid).map(|p| p.is_muted()), false,
+                            )
                         {
                             mic_muted = false;
                             // Эфир вернулся: запись своего микрофона продолжается тем же
@@ -680,9 +682,6 @@ pub(crate) async fn run(
                                     log::warn!("запись своего микрофона: {error}");
                                 }
                             }
-                            // Эфир вернулся и по эху сервера: запоздалое «Muted» от заглушенной
-                            // публикации могло закрыть тап уровня уже после включения — зеркалим
-                            // ветвь `TrackMuted`, иначе индикатор молчит до смены эфира.
                             sync_level_tap(tract.as_ref(), published.is_some() && !mic_muted, &mut level_meter);
                         }
                         send_participants!();

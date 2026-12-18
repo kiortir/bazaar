@@ -1,11 +1,11 @@
 //! Тесты сессии: проводка событий, участники, устройства, подписки, запись.
 use std::{collections::HashSet, path::Path};
 
-use livekit::prelude::{DisconnectReason, TrackSource};
+use livekit::prelude::{DisconnectReason, TrackSid, TrackSource};
 
 use super::devices::{DevicesReport, devices_event};
 use super::mic_worker::{MicJob, MicOutcome, supervise, tract_failed};
-use super::microphone::{MicAction, level_tap_follows, mic_action, microphone_publish_options};
+use super::microphone::{MicAction, level_tap_follows, mic_action, mic_echo_matches, microphone_publish_options};
 use super::participants::{
     codec_name, participants_diff, participants_list, set_microphone_state, set_screen_state, upsert_row,
 };
@@ -379,6 +379,19 @@ fn interruption_notice_names_the_reason_and_the_folder() {
         interruption_notice(InterruptReason::WriteError, &folder),
         "Запись остановлена: ошибка записи. Файлы: C:/Записи/встреча"
     );
+}
+
+#[test]
+fn mic_echo_after_a_quick_toggle_or_republication_cannot_reverse_the_last_choice() {
+    let current = TrackSid::try_from("TR_current".to_string()).unwrap();
+    let old = TrackSid::try_from("TR_old".to_string()).unwrap();
+    for muted in [true, false] {
+        assert!(mic_echo_matches(Some(&current), &current, Some(muted), muted));
+        assert!(!mic_echo_matches(Some(&current), &current, Some(muted), !muted));
+        assert!(!mic_echo_matches(Some(&current), &old, Some(muted), muted));
+        assert!(!mic_echo_matches(Some(&current), &current, None, muted));
+        assert!(!mic_echo_matches(None, &current, Some(muted), muted));
+    }
 }
 
 #[test]

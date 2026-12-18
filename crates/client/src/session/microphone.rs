@@ -11,6 +11,17 @@ use livekit::prelude::*;
 use crate::audio::level::LevelMeter;
 use crate::audio::tract::MicTract;
 
+/// События приходят с задержкой. Сверяем и дорожку, и её состояние в комнате
+/// перед изменением записи и индикатора своего микрофона.
+pub(crate) fn mic_echo_matches(
+    published: Option<&TrackSid>,
+    event_sid: &TrackSid,
+    current_muted: Option<bool>,
+    event_muted: bool,
+) -> bool {
+    published == Some(event_sid) && current_muted == Some(event_muted)
+}
+
 /// Индикатор следит только за эфиром. Заглушка оставляет тракт живым,
 /// но закрывает индикатор, чтобы после включения уровень начинался с нуля.
 #[expect(clippy::expect_used, reason = "инвариант: публикация без живого тракта не бывает")]
